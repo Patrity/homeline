@@ -65,7 +65,7 @@ function integerIn(name: string, value: number, min: number, max: number): void 
 }
 
 /** Validates the resulting state and returns it with recipients normalised. */
-function validate(state: Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt'>): Recipient[] {
+function validate(state: CallerState): Recipient[] {
   if (!NAME.test(state.name)) throw new CallerError('invalid', 'name must be 1 to 64 characters of letters, digits, space, dot, underscore or hyphen')
   // Caller ids start with 'clr_'; a name that looks like one could be mistaken for another caller's id.
   if (state.name.startsWith('clr_')) throw new CallerError('invalid', 'name must not start with clr_')
@@ -100,6 +100,25 @@ function validate(state: Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUs
     seen.set(recipientKey(normalised), normalised)
   }
   return [...seen.values()]
+}
+
+type CallerState = Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt'>
+
+/**
+ * What a caller can do, for the audit entry of the change that made it so. It never holds the key, its hash,
+ * the prefix text or a recipient's address: counts and flags are enough to review a grant.
+ */
+function grantDetail(state: CallerState, recipients: readonly Recipient[]): Record<string, unknown> {
+  return {
+    permissions: [...state.permissions],
+    anyone: state.anyone,
+    recipientCount: recipients.length,
+    ratePerMinute: state.ratePerMinute,
+    dailyCap: state.dailyCap,
+    maxLength: state.maxLength,
+    hasPrefix: state.prefix !== null,
+    expiresAt: state.expiresAt === null ? null : state.expiresAt.toISOString(),
+  }
 }
 
 function writeRecipients(core: Core, id: string, recipients: Recipient[]): void {
@@ -149,7 +168,7 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
         createdAt: core.clock().getTime(),
       }).run()
       writeRecipients(core, id, recipients)
-      recordAudit(core, { actor: { kind: 'system' }, action: 'caller.create', result: 'ok', detail: { name: state.name, kind: state.kind } })
+      recordAudit(core, { actor: { kind: 'system' }, action: 'caller.create', result: 'ok', detail: { callerId: id, name: state.name, kind: state.kind, ...grantDetail(state, recipients) } })
     })
   } catch (error) {
     if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
@@ -174,7 +193,7 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
     expiresAt: patch.expiresAt === undefined ? current.expiresAt : patch.expiresAt,
   }
   const recipients = validate(state)
-  const fields = Object.keys(patch).filter(k => patch[k as keyof typeof patch] !== undefined)
+  const changed = Object.keys(patch).filter(k => patch[k as keyof typeof patch] !== undefined)
   core.db.transaction(() => {
     core.db.update(callers).set({
       permissions: JSON.stringify([...state.permissions]),
@@ -186,7 +205,7 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
       expiresAt: state.expiresAt?.getTime() ?? null,
     }).where(eq(callers.id, id)).run()
     writeRecipients(core, id, recipients)
-    recordAudit(core, { actor: { kind: 'system' }, action: 'caller.update', result: 'ok', detail: { name: current.name, fields } })
+    recordAudit(core, { actor: { kind: 'system' }, action: 'caller.update', result: 'ok', detail: { callerId: id, name: current.name, ...grantDetail(state, recipients), changed } })
   })
   return load(core, eq(callers.id, id))!
 }
@@ -197,7 +216,7 @@ export function revokeCaller(core: Core, id: string): Caller {
   if (current.revokedAt === null) {
     core.db.transaction(() => {
         core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
-        recordAudit(core, { actor: { kind: 'system' }, action: 'caller.revoke', result: 'ok', detail: { name: current.name } })
+        recordAudit(core, { actor: { kind: 'system' }, action: 'caller.revoke', result: 'ok', detail: { callerId: id, name: current.name } })
     })
   }
   return load(core, eq(callers.id, id))!

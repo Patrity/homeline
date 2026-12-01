@@ -5,6 +5,7 @@ import { messages } from '../db/schema'
 import { newId } from '../ids'
 import { recipientKey } from '../addresses'
 import { recheckBeforeAttempt } from '../callers/limits'
+import { recordAudit } from '../audit/audit'
 import type { SendOutcome } from '../backend/types'
 import type { Message, Recipient } from '../types'
 
@@ -81,6 +82,31 @@ function updateClaimed(core: Core, id: string, claimedAt: number, set: Changes):
   return core.db.update(messages).set(set)
     .where(and(eq(messages.id, id), eq(messages.status, 'sending'), eq(messages.claimedAt, claimedAt)))
     .run().changes > 0
+}
+
+/**
+ * Moves a message to 'failed' and records that in the audit log, as one unit: the accepted send is in the log as
+ * "ok", so every failure needs its own entry. The entry carries no text; the send's entry already holds it.
+ * `held` is the state this caller expects the row to be in ('queued', or 'sending' under the claim it made);
+ * when the row is no longer in it, nothing changes and nothing is recorded. Returns whether the message failed.
+ */
+function fail(core: Core, row: MessageRow, held: 'queued' | { claimedAt: number }, reason: string, extra: Changes = {}): boolean {
+  return core.db.transaction(() => {
+    const set: Changes = { ...extra, status: 'failed', failureReason: reason }
+    const changed = held === 'queued' ? updateQueued(core, row.id, set) : updateClaimed(core, row.id, held.claimedAt, set)
+    if (changed) {
+      recordAudit(core, {
+        actor: { kind: 'system' },
+        action: 'message.failed',
+        result: 'error',
+        reason,
+        messageId: row.id,
+        to: recipientOf(row),
+        detail: { callerId: row.callerId },
+      })
+    }
+    return changed
+  })
 }
 
 /** True when an earlier-accepted message to the same recipient is still 'queued' or 'sending'. */
@@ -160,7 +186,7 @@ async function resolveAmbiguous(core: Core, row: MessageRow, claimedAt: number, 
   }
   const at = now(core)
   if (at >= row.expiresAt) {
-    updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired', attempts: row.attempts + 1, lastError: error })
+    fail(core, row, { claimedAt }, 'expired', { attempts: row.attempts + 1, lastError: error })
     return
   }
   // Not found does not prove it will not arrive: the send may still be in flight inside the backend, so wait before sending again.
@@ -186,12 +212,12 @@ async function resolveLeftSending(core: Core, row: MessageRow): Promise<void> {
 /** Fails a queued row when it has expired or its caller may no longer send to its recipient. Returns whether it stopped the attempt. */
 function stopIfExpiredOrRefused(core: Core, row: MessageRow): boolean {
   if (now(core) >= row.expiresAt) {
-    updateQueued(core, row.id, { status: 'failed', failureReason: 'expired' })
+    fail(core, row, 'queued', 'expired')
     return true
   }
   const refusal = recheckBeforeAttempt(core, row.callerId, recipientOf(row))
   if (refusal) {
-    updateQueued(core, row.id, { status: 'failed', failureReason: refusal })
+    fail(core, row, 'queued', refusal)
     return true
   }
   return false
@@ -206,7 +232,7 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
 
   // 1. Expiry.
   if (now(core) >= before.expiresAt) {
-    updateQueued(core, before.id, { status: 'failed', failureReason: 'expired' })
+    fail(core, before, 'queued', 'expired')
     return done()
   }
   if (before.nextAttemptAt > now(core)) return done()
@@ -254,12 +280,12 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
     const current = getRow(core, messageId)
     if (!current || current.status !== 'sending' || current.claimedAt !== claimedAt) return done()
     if (now(core) >= current.expiresAt) {
-      updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired' })
+      fail(core, row, { claimedAt }, 'expired')
       return done()
     }
     const refusal = recheckBeforeAttempt(core, row.callerId, recipientOf(row))
     if (refusal) {
-      updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: refusal })
+      fail(core, row, { claimedAt }, refusal)
       return done()
     }
   }
@@ -282,7 +308,7 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
       // A rejection is trusted only on a message's first send. On a re-send it can mean that the earlier send is
       // still in flight (the backend refuses a temporary identifier it is still working on), so the message is looked up.
       if (issuedBefore) await resolveAmbiguous(core, claimed, claimedAt, outcome.error)
-      else updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'rejected', lastError: outcome.error, attempts: row.attempts + 1 })
+      else fail(core, row, { claimedAt }, 'rejected', { lastError: outcome.error, attempts: row.attempts + 1 })
       break
     case 'retryable':
       updateClaimed(core, row.id, claimedAt, {
@@ -330,8 +356,9 @@ export async function tick(core: Core): Promise<{ attempted: number }> {
   try {
     const start = now(core)
 
-    core.db.update(messages).set({ status: 'failed', failureReason: 'expired' })
-      .where(and(eq(messages.status, 'queued'), lte(messages.expiresAt, start))).run()
+    const overdue = core.db.select().from(messages)
+      .where(and(eq(messages.status, 'queued'), lte(messages.expiresAt, start))).all()
+    for (const row of overdue) fail(core, row, 'queued', 'expired')
 
     const stale = core.db.select().from(messages).where(and(
       eq(messages.status, 'sending'),

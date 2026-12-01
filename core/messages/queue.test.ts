@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createTestCore, person, stranger } from '../testing'
 import type { FakeBackend } from '../backend/fake'
-import { createCaller, revokeCaller } from '../callers/callers'
+import { listAudit } from '../audit/audit'
+import { createCaller, revokeCaller, updateCaller } from '../callers/callers'
 import type { Recipient } from '../types'
 import { recipientKey } from '../addresses'
 import { AMBIGUOUS_RETRY_MS, SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
@@ -347,6 +348,96 @@ describe('send queue', () => {
     for (let i = 0; i < 8; i++) { core.advance(100_000); await tick(core) }
     expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
     expect(fake.sent).toHaveLength(0)
+  })
+  // The accepted send is recorded as "ok". Without a second entry the log would show "ok" for a text that never went.
+  describe('a message that fails is recorded in the audit log, once', () => {
+    const failures = (core: ReturnType<typeof setup>['core']) => listAudit(core, { action: 'message.failed' })
+    const entryFor = (m: { id: string }, callerId: string, reason: string) => ({
+      actor: { kind: 'system' }, action: 'message.failed', result: 'error', reason, messageId: m.id, to: person, detail: { callerId },
+    })
+
+    it('rejected on its first send', async () => {
+      const { core, fake, q, caller } = setup()
+      fake.script('final')
+      const m = q('private words')
+      await attempt(core, m.id)
+      expect(failures(core)).toHaveLength(1)
+      expect(failures(core)[0]).toMatchObject(entryFor(m, caller.id, 'rejected'))
+      expect(failures(core)[0]!.text).toBeUndefined()
+      expect(JSON.stringify(failures(core))).not.toContain('private words')
+      await tick(core); core.advance(600_000); await tick(core)
+      expect(failures(core)).toHaveLength(1)
+    })
+    it('expired while waiting, found by a tick', async () => {
+      const { core, fake, q, caller } = setup()
+      fake.setInfo('down')
+      const m = q('hello', 10_000); const other = q('second', 10_000)
+      await attempt(core, m.id)
+      core.advance(10_000); await tick(core)
+      expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
+      expect(failures(core).map(e => e.messageId).sort()).toEqual([m.id, other.id].sort())
+      expect(failures(core).find(e => e.messageId === m.id)).toMatchObject(entryFor(m, caller.id, 'expired'))
+      await tick(core)
+      expect(failures(core)).toHaveLength(2)
+    })
+    it('expired, found by a direct attempt', async () => {
+      const { core, q, caller } = setup()
+      const m = q('hello', 10_000)
+      core.advance(10_000)
+      expect((await attempt(core, m.id)).status).toBe('failed')
+      expect(failures(core)).toEqual([expect.objectContaining(entryFor(m, caller.id, 'expired'))])
+    })
+    it('expired after an unknown outcome that the lookup could not settle in time', async () => {
+      const { core, fake, q, caller } = setup()
+      fake.script('ambiguous'); fake.setLookupDown(true)
+      const m = q('hello', 30_000)
+      await attempt(core, m.id)
+      expect(failures(core)).toHaveLength(0)
+      fake.setLookupDown(false); core.advance(SENDING_STALE_MS + 1); await tick(core)
+      expect(failures(core)).toEqual([expect.objectContaining(entryFor(m, caller.id, 'expired'))])
+    })
+    it('caller revoked while the message waited', async () => {
+      const { core, fake, q, caller } = setup()
+      fake.script('retryable')
+      const m = q('hello'); await attempt(core, m.id)
+      revokeCaller(core, caller.id)
+      core.advance(5_000); await tick(core)
+      expect(failures(core)).toEqual([expect.objectContaining(entryFor(m, caller.id, 'caller_revoked'))])
+    })
+    it('recipient removed from the caller\'s list while the pre-send lookup was pending', async () => {
+      const { core, fake, q, caller } = setup()
+      fake.script('retryable')
+      const m = q('hello'); await attempt(core, m.id)
+      const lookup = fake.findOwnMessage
+      fake.findOwnMessage = async (input) => {
+        updateCaller(core, caller.id, { recipients: [stranger] })
+        return lookup(input)
+      }
+      core.advance(5_000); await tick(core)
+      expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'recipient_not_allowed' })
+      expect(failures(core)).toEqual([expect.objectContaining(entryFor(m, caller.id, 'recipient_not_allowed'))])
+      expect(fake.sent).toHaveLength(0)
+    })
+    it('writes nothing for a message that is sent', async () => {
+      const { core, fake, q } = setup()
+      fake.script('retryable', 'ambiguous')
+      const m = q('hello'); await attempt(core, m.id)
+      core.advance(5_000); await tick(core)
+      core.advance(AMBIGUOUS_RETRY_MS); await tick(core)
+      expect(loadMessage(core, m.id)?.status).toBe('sent')
+      expect(failures(core)).toEqual([])
+    })
+    // One unit: a failure that cannot be recorded does not happen.
+    it('does not mark the message failed when the audit entry cannot be written', async () => {
+      const { core, fake, q } = setup()
+      core.db.$client.exec(`create trigger audit_refuses_failures before insert on audit when new.action = 'message.failed' begin select raise(abort, 'audit is not writable'); end`)
+      fake.script('final')
+      const m = q('hello')
+      await expect(attempt(core, m.id)).rejects.toThrow()
+      const row = core.db.$client.prepare('select status, failure_reason from messages where id = ?').get(m.id)
+      expect(row).toEqual({ status: 'sending', failure_reason: null })
+      expect(failures(core)).toEqual([])
+    })
   })
   it('a tick that overlaps a running tick does nothing', async () => {
     const { core, q } = setup()

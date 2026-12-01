@@ -91,16 +91,33 @@ describe('callers', () => {
     expect(getCallerByName(core, 'alerts')?.id).toBe(caller.id)
     expect(getCallerByName(core, caller.id)).toBeNull()
   })
-  it('records caller changes in the audit log without the key', () => {
-    const core = createTestCore()
-    const { caller, key } = createCaller(core, { kind: 'key', name: 'alerts' })
-    expect(listAudit(core)[0].action).toBe('caller.create')
-    expect(JSON.stringify(listAudit(core))).not.toContain(key)
-    updateCaller(core, caller.id, { dailyCap: 10, recipients: [person] })
-    expect(listAudit(core)[0]).toMatchObject({ action: 'caller.update', detail: { name: 'alerts', fields: ['dailyCap', 'recipients'] } })
+  // "A key was changed" is not enough to review a grant afterwards: the entry says what the caller could do once the change was made.
+  it('records what a caller can do after each change, without the key or its hash', () => {
+    const core = createTestCore({ now: new Date('2026-06-01T12:00:00Z') })
+    const { caller, key } = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person], prefix: '[alerts] ', expiresAt: new Date('2026-07-01T00:00:00Z') })
+    expect(listAudit(core)[0]).toMatchObject({ actor: { kind: 'system' }, action: 'caller.create', result: 'ok' })
+    expect(listAudit(core)[0]!.detail).toEqual({
+      callerId: caller.id, name: 'alerts', kind: 'key', permissions: ['send'], anyone: false, recipientCount: 1,
+      ratePerMinute: 5, dailyCap: 30, maxLength: 1500, hasPrefix: true, expiresAt: '2026-07-01T00:00:00.000Z',
+    })
+    updateCaller(core, caller.id, { dailyCap: 10, recipients: [person, stranger], prefix: null, expiresAt: null })
+    expect(listAudit(core)[0]!.action).toBe('caller.update')
+    expect(listAudit(core)[0]!.detail).toEqual({
+      callerId: caller.id, name: 'alerts', permissions: ['send'], anyone: false, recipientCount: 2,
+      ratePerMinute: 5, dailyCap: 10, maxLength: 1500, hasPrefix: false, expiresAt: null,
+      changed: ['dailyCap', 'recipients', 'prefix', 'expiresAt'],
+    })
+    updateCaller(core, caller.id, { anyone: true })
+    expect(listAudit(core)[0]!.detail).toMatchObject({ anyone: true, recipientCount: 0, changed: ['anyone'] })
     revokeCaller(core, caller.id)
-    expect(listAudit(core)[0]).toMatchObject({ action: 'caller.revoke', detail: { name: 'alerts' } })
-    expect(listAudit(core).map(e => e.action)).toEqual(['caller.revoke', 'caller.update', 'caller.create'])
+    expect(listAudit(core)[0]!.action).toBe('caller.revoke')
+    expect(listAudit(core)[0]!.detail).toEqual({ callerId: caller.id, name: 'alerts' })
+    expect(listAudit(core).map(e => e.action)).toEqual(['caller.revoke', 'caller.update', 'caller.update', 'caller.create'])
+    const log = JSON.stringify(listAudit(core))
+    expect(log).not.toContain(key)
+    expect(log).not.toContain(hashKey(key))
+    expect(log).not.toContain('[alerts]')
+    expect(log).not.toContain(person.address)
   })
   // A caller change and its audit entry are one unit: if the audit write fails, nothing stays behind.
   it('leaves no caller, recipients or audit entry when the audit write fails on create', () => {
