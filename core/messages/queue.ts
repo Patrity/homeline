@@ -246,6 +246,13 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
       }
       return done()
     }
+    // Not found. The lookup was an await: send only if this attempt still holds the claim and the message has not expired.
+    const current = getRow(core, messageId)
+    if (!current || current.status !== 'sending' || current.claimedAt !== claimedAt) return done()
+    if (now(core) >= current.expiresAt) {
+      updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired' })
+      return done()
+    }
   }
 
   // 7. Send.

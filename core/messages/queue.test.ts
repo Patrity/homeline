@@ -3,6 +3,7 @@ import { createTestCore, person, stranger } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { createCaller, revokeCaller } from '../callers/callers'
 import type { Recipient } from '../types'
+import { recipientKey } from '../addresses'
 import { SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
 
 function setup(opts: { recipients?: Recipient[] } = {}) {
@@ -123,6 +124,9 @@ describe('send queue', () => {
   // The lookup for an ambiguous send must not mistake an earlier message with the same text for this one.
   it('resolves a lost reply to its own GUID when an identical text went just before', async () => {
     const { core, fake, q } = setup()
+    // A backend may list matches oldest first; then only `exclude` keeps the earlier message from being taken for this one.
+    fake.findOwnMessage = async ({ to, text, since, exclude = [] }) =>
+      fake.sent.find(s => recipientKey(s.to) === recipientKey(to) && s.text === text && s.at >= since && !exclude.includes(s.guid))?.guid ?? null
     const first = await attempt(core, q('same').id)
     expect(first.status).toBe('sent')
     fake.script('accepted-then-ambiguous')
@@ -179,6 +183,52 @@ describe('send queue', () => {
     }
     const m = q('hello')
     expect(await attempt(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'caller_revoked' })
+    expect(fake.sent).toHaveLength(0)
+  })
+  // An attempt whose pre-send lookup outlives its claim must not send after the tick path has already sent the message.
+  it('does not send after a slow pre-send lookup when the row was taken over meanwhile', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    await attempt(core, m.id)
+    const lookup = fake.findOwnMessage
+    let release!: (guid: string | null) => void
+    let entered!: () => void
+    const held = new Promise<void>(resolve => { entered = resolve })
+    let calls = 0
+    fake.findOwnMessage = (input) => {
+      if (++calls > 1) return lookup(input)
+      entered()
+      return new Promise(resolve => { release = resolve })
+    }
+    core.advance(5_000)
+    const slow = attempt(core, m.id)
+    await held
+    core.advance(SENDING_STALE_MS + 1); await tick(core) // taken over, looked up, re-queued
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 2 })
+    core.advance(15_000); await tick(core) // claimed, looked up, sent
+    expect(fake.sent).toHaveLength(1)
+    release(null)
+    await slow
+    expect(fake.sent).toHaveLength(1)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+  })
+  it('fails a stale sending row as expired when the lookup finds nothing after its expiry', async () => {
+    const { core, fake, q } = setup()
+    fake.script('ambiguous'); fake.setLookupDown(true)
+    const m = q('hello', 30_000)
+    expect((await attempt(core, m.id)).status).toBe('queued') // 'sending', reported as queued
+    fake.setLookupDown(false); core.advance(SENDING_STALE_MS + 1); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
+    expect(fake.sent).toHaveLength(0)
+  })
+  it('fails a retried message on a final error', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable', 'final')
+    const m = q('hello')
+    await attempt(core, m.id)
+    core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'rejected', attempts: 2 })
     expect(fake.sent).toHaveLength(0)
   })
   it('a tick that overlaps a running tick does nothing', async () => {

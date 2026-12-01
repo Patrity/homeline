@@ -24,6 +24,10 @@ export interface Backend {
    * A timeout resolves as `ambiguous`.
    */
   sendText(input: { to: Recipient; text: string; tempId: string }): Promise<SendOutcome>
-  /** GUID of a message this account sent to `to` with exactly `text` at or after `since`, whose GUID is not in `exclude`, or null. Throws BackendUnavailable. */
+  /**
+   * GUID of a message this account sent to `to` with exactly `text` at or after `since`, whose GUID is not in `exclude`, or null. Throws BackendUnavailable.
+   * Implementations must resolve or throw within 30 seconds, as `sendText` does: the queue resolves stale rows one at a time,
+   * so a lookup that hangs holds up the whole queue.
+   */
   findOwnMessage(input: { to: Recipient; text: string; since: Date; exclude?: readonly string[] }): Promise<string | null>
 }
