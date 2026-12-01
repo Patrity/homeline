@@ -125,12 +125,15 @@ describe('owner create', () => {
   }
 })
 
+// The sign-in limit is kept in memory for the whole process and counts by client address, so each call here
+// comes from its own address; otherwise the tests in this file would limit one another.
+let signIns = 0
 async function signIn(email: string, password: string): Promise<Response> {
   const core = open()
   try {
     return await createAuth(core).handler(new Request('http://127.0.0.1:4799/api/auth/sign-in/email', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:4799', 'x-forwarded-for': '203.0.113.7' },
+      headers: { 'content-type': 'application/json', origin: 'http://127.0.0.1:4799', 'x-forwarded-for': `203.0.113.${++signIns}` },
       body: JSON.stringify({ email, password }),
     }))
   } finally {
@@ -154,6 +157,23 @@ describe('owner reset', () => {
     expect(inCore(core => core.db.select().from(session).all().length)).toBe(1)
     expect(inCore(core => core.db.select().from(twoFactor).all().length)).toBe(1)
     expect(inCore(core => listAudit(core, { action: 'owner.reset' }))).toHaveLength(0)
+  })
+
+  // The deletion and its audit entry stand or fall together: an owner must never vanish without a record.
+  it('deletes nothing when the audit entry cannot be written', async () => {
+    await ownerWithSession()
+    inCore(core => core.db.$client.exec('drop table audit'))
+    await expect(run(['reset'], { typed: EMAIL })).rejects.toThrow()
+    expect(userCount()).toBe(1)
+    expect(inCore(core => core.db.select().from(session).all().length)).toBe(1)
+    expect(inCore(core => core.db.select().from(twoFactor).all().length)).toBe(1)
+  })
+
+  it('treats an empty answer, as end of input gives, as no confirmation', async () => {
+    await ownerWithSession()
+    const r = await run(['reset'], { typed: '' })
+    expect(r.code).toBe(1)
+    expect(userCount()).toBe(1)
   })
 
   it('deletes the owner, sessions and two-factor row, keeps keys, and create works again', async () => {

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
 import { realpathSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
@@ -37,7 +38,7 @@ function ownerRows(core: Core) {
 }
 
 /** Removes every row that belongs to the owner, in one transaction. Keys and all other data are untouched. */
-function deleteOwner(core: Core, userId: string, email: string): void {
+function deleteOwner(core: Core, userId: string, email: string, alsoInTransaction?: () => void): void {
   // drizzle's better-sqlite3 transactions are synchronous: nothing in here may await.
   core.db.transaction((tx) => {
     tx.delete(session).where(eq(session.userId, userId)).run()
@@ -45,6 +46,8 @@ function deleteOwner(core: Core, userId: string, email: string): void {
     tx.delete(account).where(eq(account.userId, userId)).run()
     tx.delete(verification).where(eq(verification.identifier, email)).run()
     tx.delete(user).where(eq(user.id, userId)).run()
+    // Runs on the same connection, so it commits or rolls back with the deletions.
+    alsoInTransaction?.()
   })
 }
 
@@ -64,6 +67,7 @@ async function create(core: Core, email: string, io: Io): Promise<number> {
     return REFUSED
   }
   const password = randomBytes(24).toString('base64url')
+  const startedAt = Date.now()
   let created: { id: string; email: string } | undefined
   try {
     const result = await createAuth(core, { allowSignUp: true }).api.signUpEmail({ body: { email, password, name: 'Owner' } })
@@ -74,8 +78,10 @@ async function create(core: Core, email: string, io: Io): Promise<number> {
   } catch {
     // Nothing is printed but this line, and no partial account stays behind.
     // Whatever failed, the user row must not stay: without a printed password it could never be used.
+    // Only a row this run made is removed: one with this email, created since this run began. An account that
+    // another run of the command made meanwhile is never touched.
     try {
-      const left = created ?? ownerRows(core)[0]
+      const left = created ?? ownerRows(core).find(row => row.email === email.toLowerCase() && row.createdAt.getTime() >= startedAt - 1000)
       if (left) {
         try {
           deleteOwner(core, left.id, left.email)
@@ -106,8 +112,9 @@ async function reset(core: Core, io: Io): Promise<number> {
     io.err('That does not match. Nothing was deleted.')
     return REFUSED
   }
-  deleteOwner(core, owner.id, owner.email)
-  recordAudit(core, { actor: { kind: 'system' }, action: 'owner.reset', result: 'ok', detail: { email: owner.email } })
+  deleteOwner(core, owner.id, owner.email, () => {
+    recordAudit(core, { actor: { kind: 'system' }, action: 'owner.reset', result: 'ok', detail: { email: owner.email } })
+  })
   io.out('The owner account was deleted. Keys and all other data are untouched. Run create to make a new owner.')
   return OK
 }
@@ -161,7 +168,8 @@ export async function runOwner(argv: string[], io: Io, env: Env): Promise<number
 async function confirmOnTerminal(prompt: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stdout })
   try {
-    return await rl.question(prompt)
+    // End of input (Ctrl-D, a closed stdin) settles nothing in readline: it counts as an empty answer, which matches nothing.
+    return await Promise.race([rl.question(prompt), once(rl, 'close').then(() => '')])
   } finally {
     rl.close()
   }
