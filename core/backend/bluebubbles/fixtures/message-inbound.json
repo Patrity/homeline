@@ -1,0 +1,15 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": {
+    "guid": "00000000-0000-4000-8000-000000000021",
+    "text": "hello there",
+    "isFromMe": false,
+    "dateCreated": 1780316000000,
+    "dateDelivered": 1780316001000,
+    "dateRead": 0,
+    "error": 0,
+    "handle": { "address": "+15555550100" },
+    "chats": [{ "guid": "iMessage;-;+15555550100", "style": 45 }]
+  }
+}

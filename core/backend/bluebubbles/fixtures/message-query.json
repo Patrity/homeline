@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": [
+    {
+      "guid": "00000000-0000-4000-8000-000000000031",
+      "text": "first",
+      "isFromMe": false,
+      "dateCreated": 1780316300000,
+      "error": 0,
+      "handle": { "address": "+15555550100" },
+      "chats": [{ "guid": "iMessage;-;+15555550100", "style": 45 }]
+    },
+    { "text": "no guid, dropped", "isFromMe": false },
+    {
+      "guid": "00000000-0000-4000-8000-000000000032",
+      "text": "second",
+      "isFromMe": true,
+      "dateCreated": 1780316400000,
+      "error": 0,
+      "chats": [{ "guid": "iMessage;+;chat123456", "style": 43 }]
+    }
+  ]
+}

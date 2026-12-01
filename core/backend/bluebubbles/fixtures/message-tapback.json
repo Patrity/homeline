@@ -1,0 +1,15 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": {
+    "guid": "00000000-0000-4000-8000-000000000023",
+    "text": "Liked an image",
+    "isFromMe": false,
+    "dateCreated": 1780316200000,
+    "error": 0,
+    "handle": { "address": "person@example.com" },
+    "chats": [{ "guid": "iMessage;-;person@example.com", "style": 45 }],
+    "associatedMessageGuid": "p:0/00000000-0000-4000-8000-000000000022",
+    "associatedMessageType": "like"
+  }
+}

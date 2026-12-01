@@ -1,4 +1,5 @@
 import type { BackendMessage, Recipient } from '../../types'
+import { parseBackendMessage } from './message'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from '../types'
 
 export interface BlueBubblesOptions {
@@ -88,10 +89,10 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   }
 
   /** For calls that throw BackendUnavailable on any failure. */
-  async function call(method: 'GET', path: string, query?: Record<string, string>): Promise<{ res: Response; env: Envelope | null }> {
+  async function call(method: 'GET' | 'POST', path: string, query?: Record<string, string>, body?: unknown): Promise<{ res: Response; env: Envelope | null }> {
     let res: Response
     try {
-      res = await request(method, path, query)
+      res = await request(method, path, query, body)
     } catch (e) {
       throw new BackendUnavailable(safe(`BlueBubbles unreachable (${describeNetworkError(e)})`))
     }
@@ -127,23 +128,35 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       const env = await readEnvelope(res)
       const status = res.status
       if (status >= 200 && status < 300) {
-        const guid = (env?.data as { guid?: unknown } | undefined)?.guid
+        const data = env?.data as { guid?: unknown; error?: unknown } | undefined
+        // BlueBubbles took the request and Messages failed it: not sent. The code only; the message text stays out.
+        if (typeof data?.error === 'number' && data.error !== 0) return { kind: 'retryable', error: `backend error ${data.error}` }
+        const guid = data?.guid
         if (typeof guid === 'string' && guid) return { kind: 'accepted', guid }
         return { kind: 'ambiguous', error: safe(`HTTP ${status} without a message guid`) }
       }
       const reason = serverMessage(env)
       const error = safe(`HTTP ${status}${reason ? `: ${reason}` : ''}`)
       if (status === 401 || status === 403) return { kind: 'retryable', error: 'backend_auth' }
-      if (status >= 500 || status === 408 || status === 429) return { kind: 'retryable', error }
+      // BlueBubbles can answer 5xx while the send is still under way, so the queue must look before it retries.
+      if (status >= 500) return { kind: 'ambiguous', error }
+      if (status === 408 || status === 429) return { kind: 'retryable', error }
       return { kind: 'final', error }
     },
 
-    async getMessage(): Promise<BackendMessage | null> {
-      throw new BackendUnavailable('not implemented until the next task')
+    async getMessage(guid): Promise<BackendMessage | null> {
+      const { res, env } = await call('GET', `/message/${encodeURIComponent(guid)}`, { with: 'chats' })
+      if (res.status === 404) return null
+      if (!res.ok) throw new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      if (!env || env.data === null || typeof env.data !== 'object' || Array.isArray(env.data)) throw new BackendUnavailable(safe('BlueBubbles answered something that is not a message'))
+      return parseBackendMessage(env.data)
     },
 
-    async messagesSince(): Promise<BackendMessage[]> {
-      throw new BackendUnavailable('not implemented until the next task')
+    async messagesSince(since, limit): Promise<BackendMessage[]> {
+      const { res, env } = await call('POST', '/message/query', {}, { with: ['chat', 'handle'], after: since.getTime(), sort: 'ASC', limit })
+      if (!res.ok) throw new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      if (!env || !Array.isArray(env.data)) throw new BackendUnavailable(safe('BlueBubbles answered something that is not a message list'))
+      return env.data.map(parseBackendMessage).filter((m): m is BackendMessage => m !== null)
     },
 
     subscribe(): () => void {

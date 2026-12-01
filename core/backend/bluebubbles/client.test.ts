@@ -61,6 +61,43 @@ describe('BlueBubbles backend', () => {
     expect(requests[0].url).toContain('/api/v1/chat/iMessage%3B-%3B%2B15555550100/message')
   })
 
+  describe('getMessage', () => {
+    it('encodes the guid in the path and asks for the chats', async () => {
+      const { backend, requests } = stub([json(200, fixture('message-inbound'))])
+      const m = await backend.getMessage('a/b c')
+      expect(m?.guid).toBe('00000000-0000-4000-8000-000000000021')
+      const url = new URL(requests[0].url)
+      expect(url.pathname).toBe('/api/v1/message/a%2Fb%20c')
+      expect(url.searchParams.get('with')).toBe('chats')
+      expect(url.searchParams.get('password')).toBe('secret')
+    })
+    it('gives null for a message that does not exist', async () => {
+      const { backend } = stub([json(404, { status: 404, message: 'Message does not exist' })])
+      expect(await backend.getMessage('x')).toBeNull()
+    })
+    it('throws BackendUnavailable for an answer that is not the envelope', async () => {
+      const html = stub([new Response('<html>Bad gateway</html>', { status: 200 })])
+      await expect(html.backend.getMessage('x')).rejects.toBeInstanceOf(BackendUnavailable)
+      const err = stub([json(500, { status: 500, message: 'boom' })])
+      await expect(err.backend.getMessage('x')).rejects.toBeInstanceOf(BackendUnavailable)
+    })
+  })
+
+  describe('messagesSince', () => {
+    it('queries oldest first after the given time and drops unparseable items', async () => {
+      const { backend, requests } = stub([json(200, fixture('message-query'))])
+      const out = await backend.messagesSince(new Date(1780316000000), 25)
+      expect(out.map((m) => m.guid)).toEqual(['00000000-0000-4000-8000-000000000031', '00000000-0000-4000-8000-000000000032'])
+      expect(requests[0].method).toBe('POST')
+      expect(new URL(requests[0].url).pathname).toBe('/api/v1/message/query')
+      expect(JSON.parse(requests[0].body)).toEqual({ with: ['chat', 'handle'], after: 1780316000000, sort: 'ASC', limit: 25 })
+    })
+    it('throws BackendUnavailable for an answer that is not a list', async () => {
+      const { backend } = stub([json(200, { status: 200, data: {} })])
+      await expect(backend.messagesSince(new Date(0), 10)).rejects.toBeInstanceOf(BackendUnavailable)
+    })
+  })
+
   describe('findOwnMessage', () => {
     const since = new Date(1780315250000)
     it('finds only its own message with the same text since the given time', async () => {
@@ -104,7 +141,9 @@ describe('BlueBubbles backend', () => {
   })
 
   it.each([
-    ['500', () => json(500, { status: 500, message: 'boom' }), 'retryable'],
+    ['500', () => json(500, { status: 500, message: 'boom' }), 'ambiguous'],
+    ['503', () => json(503, {}), 'ambiguous'],
+    ['200 with a Messages error code', () => json(200, { status: 200, data: { guid: 'g', error: 22 } }), 'retryable'],
     ['408', () => json(408, {}), 'retryable'],
     ['429', () => json(429, {}), 'retryable'],
     ['401', () => json(401, { status: 401, message: 'Unauthorized' }), 'retryable'],
@@ -130,6 +169,16 @@ describe('BlueBubbles backend', () => {
   ] as const)('classifies %s', async (_name, respond, kind) => {
     const { backend } = stub([respond])
     expect((await backend.sendText({ to: person, text: 'hi', tempId: 't' })).kind).toBe(kind)
+  })
+
+  it('reports a Messages failure by its code only', async () => {
+    const { backend } = stub([json(200, { status: 200, data: { guid: 'g', text: 'private words', error: 22 } })])
+    const out = await backend.sendText({ to: person, text: 'private words', tempId: 't' })
+    expect(out).toEqual({ kind: 'retryable', error: 'backend error 22' })
+  })
+  it('accepts a 200 whose error is 0', async () => {
+    const { backend } = stub([json(200, { status: 200, data: { guid: 'g', error: 0 } })])
+    expect(await backend.sendText({ to: person, text: 'hi', tempId: 't' })).toEqual({ kind: 'accepted', guid: 'g' })
   })
 
   it('reports a wrong password as backend_auth and a bad request with the server message', async () => {
