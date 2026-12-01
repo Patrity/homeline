@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
 import { createTestCore, person, stranger } from '../testing'
 import type { FakeBackend } from '../backend/fake'
@@ -503,5 +503,36 @@ describe('readEvents: malformed rows are visible to nobody', () => {
     insertRow(core, { kind: 'delivered', caller_id: caller.id })
     insertRow(core, { kind: 'read', caller_id: caller.id })
     expect(okEvents(await readEvents(core, caller, {}))).toMatchObject({ events: [], nextAfter: 2 })
+  })
+})
+
+describe('readEvents: an aborted wait', () => {
+  // A client that goes away must not leave a waiter, a timer or a backend call behind.
+  it('returns empty at once when the signal aborts, with no waiter left and no backend call', async () => {
+    const { core, fake, make, inbound } = setup()
+    const caller = make('listener', ['events'])
+    inbound(stranger.address, 'invisible to this caller')
+    const getMessage = vi.spyOn(fake, 'getMessage')
+    const controller = new AbortController()
+    const started = Date.now()
+    const waiting = readEvents(core, caller, { after: 0, waitSeconds: 20, signal: controller.signal })
+    await new Promise(r => setTimeout(r, 20))
+    expect(core.state.eventWaiters.size).toBe(1)
+    controller.abort()
+    const r = okEvents(await waiting)
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(r.events).toEqual([])
+    expect(core.state.eventWaiters.size).toBe(0)
+    expect(getMessage).not.toHaveBeenCalled()
+  })
+
+  it('returns at once when the signal has already aborted, without waiting', async () => {
+    const { core, make } = setup()
+    const caller = make('listener', ['events'])
+    const started = Date.now()
+    const r = okEvents(await readEvents(core, caller, { waitSeconds: 20, signal: AbortSignal.abort() }))
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(r.events).toEqual([])
+    expect(core.state.eventWaiters.size).toBe(0)
   })
 })

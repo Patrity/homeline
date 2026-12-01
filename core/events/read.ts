@@ -180,7 +180,7 @@ function isWhole(value: unknown, min: number, max: number): value is number {
 export async function readEvents(
   core: Core,
   caller: Caller,
-  input: { after?: number; waitSeconds?: number; limit?: number },
+  input: { after?: number; waitSeconds?: number; limit?: number; signal?: AbortSignal },
   ctx: { clientAddress?: string | null } = {},
 ): Promise<EventsResult> {
   const actor = actorOf(caller)
@@ -190,7 +190,7 @@ export async function readEvents(
   }
   if (!caller.permissions.has('events')) return denied()
 
-  const { after, waitSeconds = 0, limit = EVENTS_PAGE_MAX } = input
+  const { after, waitSeconds = 0, limit = EVENTS_PAGE_MAX, signal } = input
   if (after !== undefined && !isWhole(after, 0, Number.MAX_SAFE_INTEGER)) {
     return { ok: false, status: 400, code: 'invalid', message: 'after must be a whole number of 0 or more' }
   }
@@ -225,7 +225,9 @@ export async function readEvents(
     const remaining = deadline - performance.now()
     if (remaining <= 0) break
     // No await between the scan and registering the waiter, so an event recorded in between still wakes it.
-    await waitForEvent(core, Math.ceil(remaining))
+    await waitForEvent(core, Math.ceil(remaining), signal)
+    // The client went away: nothing is fetched, nothing is waited for again, and the cursor stays where it was stored.
+    if (signal?.aborted) return { ok: true, events: [], nextAfter: position }
     const fresh = reload(core, caller.id)
     if (!fresh) return denied()
     current = fresh

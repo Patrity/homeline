@@ -1,3 +1,4 @@
+import { actorOf, recordAudit } from '../../core/audit/audit'
 import { authenticateKey } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import type { Caller } from '../../core/types'
@@ -5,6 +6,7 @@ import { clientAddress } from '../utils/client-address'
 import { useCore } from '../utils/core'
 import { createFailureLimiter } from '../utils/failures'
 import { gateResponse, GateUnavailable, isApiBound } from '../utils/gate'
+import { requestLimiter } from '../utils/requests'
 import { internalError, logUnexpected } from '../utils/respond'
 
 declare module 'h3' {
@@ -40,6 +42,11 @@ export default defineEventHandler(async (event) => {
         return authenticateKey(core, key)
       },
       failures,
+      requests: requestLimiter,
+      now: Date.now(),
+      onLimited(caller) {
+        if (core) recordAudit(core, { actor: actorOf(caller), action: 'request.limited', result: 'refused', reason: 'too_many_requests', clientAddress: client })
+      },
       onError: err => logUnexpected(event, err),
     })
     if (response.action === 'pass') {

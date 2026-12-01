@@ -1,5 +1,6 @@
 import { readEvents } from '../../../core/events/read'
 import { defineApiHandler, errorBody, serialiseEvent } from '../../utils/respond'
+import { requestLimiter } from '../../utils/requests'
 
 const WHOLE = /^\d{1,15}$/
 
@@ -24,11 +25,32 @@ export default defineApiHandler(async (event, caller, core) => {
     return errorBody('invalid', `${parsed.name} must be a whole number written in digits, given once.`)
   }
   const { ok: _ok, ...options } = parsed
-  const result = await readEvents(core, caller, options, { clientAddress: event.context.clientAddress ?? null })
-  if (!result.ok) {
-    setResponseStatus(event, result.status)
-    if (result.status === 503) setResponseHeader(event, 'retry-after', result.retryAfterSeconds)
-    return errorBody(result.code, result.message)
+  // A long-poll holds a connection open, so each caller may hold only a few at once.
+  const release = (options.waitSeconds ?? 0) > 0 ? requestLimiter.holdWait(caller.id) : null
+  if ((options.waitSeconds ?? 0) > 0 && !release) {
+    setResponseStatus(event, 429)
+    setResponseHeader(event, 'retry-after', 5)
+    return errorBody('too_many_waits', 'This key already has the most long-polls open that it may hold.')
   }
-  return { events: result.events.map(serialiseEvent), next_after: result.nextAfter }
+  // Abort the wait when the client's connection closes before the response has been sent. Only the response's
+  // 'close' is used: the request's fires as soon as its (empty) body has been read.
+  const controller = new AbortController()
+  const res = event.node.res
+  const onClose = (): void => {
+    if (!res.writableFinished) controller.abort()
+  }
+  res.on('close', onClose)
+  try {
+    const result = await readEvents(core, caller, { ...options, signal: controller.signal }, { clientAddress: event.context.clientAddress ?? null })
+    if (!result.ok) {
+      setResponseStatus(event, result.status)
+      if (result.status === 503) setResponseHeader(event, 'retry-after', result.retryAfterSeconds)
+      return errorBody(result.code, result.message)
+    }
+    return { events: result.events.map(serialiseEvent), next_after: result.nextAfter }
+  }
+  finally {
+    res.off('close', onClose)
+    release?.()
+  }
 })

@@ -177,16 +177,19 @@ export function ingest(core: Core, m: BackendMessage, hint?: { tempId?: string |
   return result.outcome
 }
 
-/** Resolves when an event is next recorded, or after `ms` of real time; whichever is first. */
-export function waitForEvent(core: Core, ms: number): Promise<void> {
+/** Resolves when an event is next recorded, after `ms` of real time, or when `signal` aborts; whichever is first. */
+export function waitForEvent(core: Core, ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
     const done = (): void => {
       clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
       core.state.eventWaiters.delete(done)
       resolve()
     }
     const timer = setTimeout(done, ms)
     timer.unref()
+    signal?.addEventListener('abort', done, { once: true })
     core.state.eventWaiters.add(done)
   })
 }

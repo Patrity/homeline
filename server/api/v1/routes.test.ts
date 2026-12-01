@@ -20,6 +20,7 @@ let key: string
 let slowKey: string
 let noneKey: string
 let eventsKey: string
+let waitKey: string
 
 function post(path: string, body: unknown, bearer: string, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(path, {
@@ -49,6 +50,7 @@ describe('the messages and me routes', async () => {
     key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
     slowKey = createCaller(core, { kind: 'key', name: 'slow', permissions: ['send'], recipients: [person], ratePerMinute: 1 }).key
     eventsKey = createCaller(core, { kind: 'key', name: 'inbox', permissions: ['events'], recipients: [person] }).key
+    waitKey = createCaller(core, { kind: 'key', name: 'waiter', permissions: ['events'], recipients: [person] }).key
     noneKey = createCaller(core, { kind: 'key', name: 'none', recipients: [person] }).key
   })
 
@@ -207,6 +209,25 @@ describe('the messages and me routes', async () => {
       expect((await res.json()).events).toEqual([])
       expect(elapsed).toBeGreaterThanOrEqual(800)
       expect(elapsed).toBeLessThan(3000)
+    })
+    it('answers a third concurrent long-poll for one key with 429, and accepts a new one when one has ended', async () => {
+      const aborts = [new AbortController(), new AbortController()]
+      const open = aborts.map(a => fetch('/api/v1/events?wait=20', { headers: { authorization: `Bearer ${waitKey}` }, signal: a.signal }).catch(() => null))
+      // Let both reach the route and take their slots.
+      await new Promise(r => setTimeout(r, 500))
+      const third = await get('/api/v1/events?wait=1', waitKey)
+      expect(third.status).toBe(429)
+      expect(third.headers.get('retry-after')).toBe('5')
+      expect((await third.json()).error.code).toBe('too_many_waits')
+      // A read without a wait takes no slot.
+      expect((await get('/api/v1/events', waitKey)).status).toBe(200)
+      // The client of the first goes away; its slot is freed.
+      aborts[0]!.abort()
+      await new Promise(r => setTimeout(r, 500))
+      const fourth = await get('/api/v1/events?wait=1', waitKey)
+      expect(fourth.status).toBe(200)
+      aborts[1]!.abort()
+      await Promise.all(open)
     })
     it('refuses the other methods', async () => {
       expect((await post('/api/v1/events', {}, eventsKey)).status).toBe(404)

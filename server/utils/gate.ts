@@ -1,5 +1,6 @@
 import type { Caller } from '../../core/types'
 import type { FailureLimiter } from './failures'
+import type { RequestLimiter } from './requests'
 import { errorBody } from './respond'
 
 /** The largest request body, in bytes. A send is a recipient and a text; the text of a refused send is kept in the audit log, so the cap is small. */
@@ -64,7 +65,16 @@ function isKnownRoute(method: string, path: string): boolean {
 }
 
 /** Decides whether an HTTP request may reach a route. Pure: the framework adapter is server/middleware/gate.ts. */
-export function runGate(req: GateRequest, deps: { authenticate(key: string): Caller | null; failures: FailureLimiter }): GateOutcome {
+/** What the gate needs besides the request: key lookup, both limiters, the time in milliseconds, and a hook for the first refusal of a window. */
+export interface GateDeps {
+  authenticate(key: string): Caller | null
+  failures: FailureLimiter
+  requests: RequestLimiter
+  now: number
+  onLimited(caller: Caller): void
+}
+
+export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
   const queryAt = req.url.indexOf('?')
   const path = beforeQuery(req.url)
   if (!isApiBound(req.url, req.routerPath)) return { action: 'pass' }
@@ -120,13 +130,21 @@ export function runGate(req: GateRequest, deps: { authenticate(key: string): Cal
     return reject(401, 'unauthenticated', 'The key is not valid.', { 'www-authenticate': 'Bearer' })
   }
 
-  // 8. A POST body must be JSON.
+  // 8. A request limit per caller. Only a request that got this far, with a valid key, is counted. Only the first refusal
+  // of a window is reported, so a caller that keeps going cannot grow the audit log.
+  const taken = deps.requests.take(caller.id, deps.now)
+  if (!taken.ok) {
+    if (taken.first) deps.onLimited(caller)
+    return reject(429, 'too_many_requests', 'Too many requests from this key; try again later.', { 'retry-after': String(taken.retryAfterSeconds) })
+  }
+
+  // 9. A POST body must be JSON.
   if (method === 'POST' && length !== null && Number(length) > 0) {
     const type = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
     if (type !== 'application/json') return reject(415, 'invalid', 'The request body must be application/json.')
   }
 
-  // 9.
+  // 10.
   return { action: 'pass', caller }
 }
 
@@ -143,7 +161,7 @@ export type GateResponse =
  */
 export function gateResponse(
   req: GateRequest,
-  deps: { authenticate(key: string): Caller | null; failures: FailureLimiter; onError(err: unknown): void },
+  deps: GateDeps & { onError(err: unknown): void },
 ): GateResponse {
   let outcome: GateOutcome
   try {

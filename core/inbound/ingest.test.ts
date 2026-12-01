@@ -295,6 +295,20 @@ describe('waitForEvent', () => {
     expect(Date.now() - t0).toBeGreaterThanOrEqual(25)
     expect(core.state.eventWaiters.size).toBe(0)
   })
+
+  it('resolves at once when its signal aborts, and removes its waiter', async () => {
+    const { core } = setup()
+    const controller = new AbortController()
+    const waiting = waitForEvent(core, 10_000, controller.signal)
+    expect(core.state.eventWaiters.size).toBe(1)
+    const started = Date.now()
+    controller.abort()
+    await waiting
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(core.state.eventWaiters.size).toBe(0)
+    await waitForEvent(core, 10_000, AbortSignal.abort())
+    expect(core.state.eventWaiters.size).toBe(0)
+  })
 })
 
 describe('inbound message ids', () => {

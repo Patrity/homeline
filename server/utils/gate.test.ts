@@ -4,11 +4,15 @@ import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
 import { gateResponse, GateUnavailable, MAX_BODY_BYTES, runGate, type GateOutcome } from './gate'
+import { createRequestLimiter, type RequestLimiter } from './requests'
 
 let clock: ReturnType<typeof createTestCore>
 let goodKey: string
 let failures: FailureLimiter & { failed: string[] }
 let authenticate: (key: string) => ReturnType<typeof authenticateKey>
+let requests: RequestLimiter
+let limited: string[]
+let now: number
 
 beforeEach(() => {
   const core = createTestCore()
@@ -26,7 +30,15 @@ beforeEach(() => {
     },
   }
   authenticate = key => authenticateKey(core, key)
+  requests = createRequestLimiter()
+  limited = []
+  now = core.clock().getTime()
 })
+
+/** The members of the gate's deps that every call needs. */
+function deps() {
+  return { authenticate, failures, requests, now, onLimited: (caller: { name: string }) => { limited.push(caller.name) } }
+}
 
 /** The path as h3's router sees it: the raw path, percent-decoded. */
 function routerView(url: string): string {
@@ -40,7 +52,7 @@ function routerView(url: string): string {
 }
 
 function gate(method: string, url: string, headers: Record<string, string> = {}, client: string | null = null, routerPath = routerView(url)): GateOutcome {
-  return runGate({ method, url, routerPath, headers: new Headers(headers), client }, { authenticate, failures })
+  return runGate({ method, url, routerPath, headers: new Headers(headers), client }, deps())
 }
 
 const pass = (o: GateOutcome) => expect(o.action).toBe('pass')
@@ -140,8 +152,8 @@ describe('gateResponse', () => {
     const seen: unknown[] = []
     const boom = new Error('secret detail')
     const r = gateResponse(req('/api/v1/me', { authorization: 'Bearer hl_x' }), {
+      ...deps(),
       authenticate() { throw boom },
-      failures,
       onError: err => seen.push(err),
     })
     expect(r).toEqual({ action: 'respond', status: 500, headers: {}, body: { error: { code: 'internal', message: 'Internal error' } } })
@@ -149,16 +161,50 @@ describe('gateResponse', () => {
   })
   it('answers 503 unavailable when the core is not available', () => {
     const r = gateResponse(req('/api/v1/me', { authorization: 'Bearer hl_x' }), {
+      ...deps(),
       authenticate() { throw new GateUnavailable() },
-      failures,
       onError: () => { throw new Error('not an unexpected error') },
     })
     expect(r).toMatchObject({ action: 'respond', status: 503, body: { error: { code: 'unavailable' } } })
   })
   it('maps a rejection to its status, headers and error body, and a pass to its caller', () => {
-    expect(gateResponse(req('/api/v1/me'), { authenticate, failures, onError: () => {} }))
+    expect(gateResponse(req('/api/v1/me'), { ...deps(), onError: () => {} }))
       .toEqual({ action: 'respond', status: 401, headers: { 'www-authenticate': 'Bearer' }, body: { error: { code: 'unauthenticated', message: expect.any(String) } } })
-    expect(gateResponse(req('/api/v1/me', { authorization: `Bearer ${goodKey}` }), { authenticate, failures, onError: () => {} }))
+    expect(gateResponse(req('/api/v1/me', { authorization: `Bearer ${goodKey}` }), { ...deps(), onError: () => {} }))
       .toMatchObject({ action: 'pass', caller: { name: 'alerts' } })
+  })
+})
+
+describe('the request limit', () => {
+  const me = (headers: Record<string, string> = { authorization: `Bearer ${goodKey}` }) => gate('GET', '/api/v1/me', headers)
+
+  it('rejects an authenticated request over the limit with 429, a retry-after and the caller to onLimited once', () => {
+    requests = createRequestLimiter({ perMinute: 3 })
+    for (let i = 0; i < 3; i++) pass(me())
+    for (let i = 0; i < 5; i++) {
+      const o = me()
+      rejected(o, 429, 'too_many_requests')
+      expect(Number(headersOf(o)['retry-after'])).toBeGreaterThanOrEqual(1)
+    }
+    expect(limited).toEqual(['alerts'])
+  })
+  it('counts a request that fails later checks, but not one refused for its credential, route or path', () => {
+    requests = createRequestLimiter({ perMinute: 2 })
+    for (let i = 0; i < 5; i++) {
+      rejected(me({ authorization: 'Bearer hl_wrong' }), 401, 'unauthenticated')
+      rejected(me({}), 401, 'unauthenticated')
+      rejected(gate('GET', '/api/v1/nothing', { authorization: `Bearer ${goodKey}` }), 404, 'not_found')
+      rejected(gate('GET', '/api/v1/me/', { authorization: `Bearer ${goodKey}` }), 400, 'invalid')
+    }
+    pass(me())
+    pass(me())
+    rejected(me(), 429, 'too_many_requests')
+  })
+  it('does not limit /api/health', () => {
+    requests = createRequestLimiter({ perMinute: 1 })
+    for (let i = 0; i < 10; i++) pass(gate('GET', '/api/health'))
+    pass(me())
+    rejected(me(), 429, 'too_many_requests')
+    pass(gate('GET', '/api/health'))
   })
 })
