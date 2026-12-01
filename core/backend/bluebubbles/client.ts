@@ -1,4 +1,5 @@
 import type { BackendMessage, Recipient } from '../../types'
+import { connectFeed } from './feed'
 import { parseBackendMessage } from './message'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from '../types'
 
@@ -159,8 +160,8 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       return env.data.map(parseBackendMessage).filter((m): m is BackendMessage => m !== null)
     },
 
-    subscribe(): () => void {
-      return () => {}
+    subscribe(onEvent): () => void {
+      return connectFeed({ url: base, password: opts.password, onEvent })
     },
 
     async findOwnMessage({ to, text, since, exclude }): Promise<string | null> {
