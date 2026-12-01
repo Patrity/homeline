@@ -1,4 +1,4 @@
-import type { Recipient } from '../types'
+import type { BackendMessage, FeedEvent, Recipient } from '../types'
 
 export interface BackendInfo {
   version: string
@@ -31,4 +31,10 @@ export interface Backend {
    * so a lookup that hangs holds up the whole queue.
    */
   findOwnMessage(input: { to: Recipient; text: string; since: Date; exclude?: readonly string[] }): Promise<string | null>
+  /** The message with this identifier, or null when the backend has none. Throws BackendUnavailable. Resolves or throws within 30 seconds. */
+  getMessage(guid: string): Promise<BackendMessage | null>
+  /** Messages created at or after `since`, oldest first, at most `limit`. Throws BackendUnavailable. Resolves or throws within 30 seconds. */
+  messagesSince(since: Date, limit: number): Promise<BackendMessage[]>
+  /** Starts the live feed and returns a function that stops it. Never throws; connection loss is reported as events. */
+  subscribe(onEvent: (e: FeedEvent) => void): () => void
 }

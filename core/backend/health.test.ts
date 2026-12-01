@@ -37,6 +37,16 @@ describe('health', () => {
     expect((await core.health.check()).state).toBe('down')
   })
 
+  it('treats a cached check from the future as expired', async () => {
+    // A clock that moves backwards must not keep serving an old result.
+    const core = createTestCore()
+    const fake = core.backend as FakeBackend
+    await core.health.check(true)
+    fake.setInfo('down')
+    core.advance(-3_600_000)
+    expect((await core.health.check()).state).toBe('down')
+  })
+
   it('the fake models a send whose reply was lost', async () => {
     const core = createTestCore()
     const fake = core.backend as FakeBackend

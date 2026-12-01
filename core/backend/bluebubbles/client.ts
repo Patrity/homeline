@@ -1,4 +1,4 @@
-import type { Recipient } from '../../types'
+import type { BackendMessage, Recipient } from '../../types'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from '../types'
 
 export interface BlueBubblesOptions {
@@ -136,6 +136,18 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       if (status === 401 || status === 403) return { kind: 'retryable', error: 'backend_auth' }
       if (status >= 500 || status === 408 || status === 429) return { kind: 'retryable', error }
       return { kind: 'final', error }
+    },
+
+    async getMessage(): Promise<BackendMessage | null> {
+      throw new BackendUnavailable('not implemented until the next task')
+    },
+
+    async messagesSince(): Promise<BackendMessage[]> {
+      throw new BackendUnavailable('not implemented until the next task')
+    },
+
+    subscribe(): () => void {
+      return () => {}
     },
 
     async findOwnMessage({ to, text, since, exclude }): Promise<string | null> {

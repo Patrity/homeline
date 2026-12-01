@@ -39,7 +39,7 @@ export function createHealth(backend: Backend, clock: Clock): Health {
   return {
     async check(force = false) {
       const now = clock().getTime()
-      if (!force && latest && now - checkedAt < CACHE_MS) return latest
+      if (!force && latest && now - checkedAt >= 0 && now - checkedAt < CACHE_MS) return latest
       let state: HealthState
       try {
         const info = await backend.info()

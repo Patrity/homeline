@@ -1,6 +1,6 @@
 import type { Clock } from '../clock'
 import { recipientKey } from '../addresses'
-import type { Recipient } from '../types'
+import type { Address, BackendMessage, FeedEvent, Recipient } from '../types'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from './types'
 
 export interface FakeBackend extends Backend {
@@ -11,24 +11,88 @@ export interface FakeBackend extends Backend {
   setInfo(patch: Partial<BackendInfo> | 'down'): void
   /** Make findOwnMessage throw BackendUnavailable until cleared. */
   setLookupDown(down: boolean): void
+  /** Every message the fake "holds", own and others'. Own sends are added here as well as to `sent`. */
+  inbox: BackendMessage[]
+  /** Add a message from someone else and return it. Defaults: createdAt = now, chat = the direct chat with `from`. */
+  receive(input: { from: Address; text?: string; chat?: Recipient; association?: BackendMessage['association']; guid?: string }): BackendMessage
+  /** Change a held message (for example set deliveredAt, readAt or error). Throws if the guid is unknown. */
+  patch(guid: string, change: Partial<Pick<BackendMessage, 'deliveredAt' | 'readAt' | 'error' | 'text'>>): BackendMessage
+  /** Deliver a feed event to every subscriber. */
+  emit(e: FeedEvent): void
+  /** Make getMessage and messagesSince throw BackendUnavailable until cleared (separate from setLookupDown). */
+  setReadsDown(down: boolean): void
 }
 
 export function createFakeBackend(clock: Clock): FakeBackend {
   let info: BackendInfo = { version: '1.9.12', privateApi: true, helperConnected: true, identity: 'fake@example.com' }
   let down = false
   let lookupDown = false
+  let readsDown = false
+  const subscribers = new Set<(e: FeedEvent) => void>()
+  const inbox: BackendMessage[] = []
   let counter = 0
   let scripted: (SendOutcome['kind'] | 'accepted-then-ambiguous')[] = []
   const sent: FakeBackend['sent'] = []
 
   function record(to: Recipient, text: string, tempId: string): string {
     const guid = `fake-guid-${++counter}`
-    sent.push({ to, text, tempId, guid, at: clock() })
+    const at = clock()
+    sent.push({ to, text, tempId, guid, at })
+    inbox.push({ guid, text, isFromMe: true, sender: null, chat: to, createdAt: at, deliveredAt: null, readAt: null, error: 0, association: null })
     return guid
   }
 
   return {
     sent,
+    inbox,
+    receive({ from, text = '', chat, association = null, guid }) {
+      const message: BackendMessage = {
+        guid: guid ?? `fake-guid-${++counter}`,
+        text,
+        isFromMe: false,
+        sender: from,
+        chat: chat ?? { kind: 'address', address: from },
+        createdAt: clock(),
+        deliveredAt: null,
+        readAt: null,
+        error: 0,
+        association,
+      }
+      inbox.push(message)
+      return message
+    },
+    patch(guid, change) {
+      const message = inbox.find((m) => m.guid === guid)
+      if (!message) throw new Error(`fake backend holds no message ${guid}`)
+      Object.assign(message, change)
+      // Keep the send record in step so findOwnMessage agrees with what the inbox says.
+      const own = sent.find((s) => s.guid === guid)
+      if (own && change.error !== undefined) own.error = change.error
+      return message
+    },
+    emit(e) {
+      for (const handler of [...subscribers]) handler(e)
+    },
+    setReadsDown(value) {
+      readsDown = value
+    },
+    async getMessage(guid) {
+      if (readsDown) throw new BackendUnavailable('fake reads are down')
+      return inbox.find((m) => m.guid === guid) ?? null
+    },
+    async messagesSince(since, limit) {
+      if (readsDown) throw new BackendUnavailable('fake reads are down')
+      return inbox
+        .filter((m) => m.createdAt >= since)
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .slice(0, limit)
+    },
+    subscribe(onEvent) {
+      subscribers.add(onEvent)
+      return () => {
+        subscribers.delete(onEvent)
+      }
+    },
     script(...outcomes) {
       scripted = [...outcomes]
     },
