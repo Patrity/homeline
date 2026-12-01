@@ -125,14 +125,6 @@ export function isListedWebAppRoute(method: string, path: string): boolean {
     || OWNER_ROUTES.some(r => r.method === m && matchesShape(r.path, path))
 }
 
-/**
- * A Set-Cookie value that removes the session cookie `name` from the browser, written as better-auth writes it when it
- * signs out: empty value, Max-Age=0, Path=/, HttpOnly, Secure exactly when the name has the `__Secure-` prefix, SameSite=Lax.
- */
-export function expiredSessionCookie(name: string): string {
-  return `${name}=; Max-Age=0; Path=/; HttpOnly${name.startsWith('__Secure-') ? '; Secure' : ''}; SameSite=Lax`
-}
-
 /** True when the Cookie header carries a cookie named `name`, whatever its value; names are trimmed, as better-auth reads them. */
 function hasCookie(headers: Headers, name: string): boolean {
   const cookie = headers.get('cookie')
@@ -287,14 +279,12 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
   if (req.headers.has('authorization')) return reject(403, 'owner_session_required', 'The owner API takes the owner\'s signed-in session, not a key.')
   const locked = lockedOut()
   if (locked) return locked
-  // A missing cookie is not counted as a failure.
+  // A missing cookie and one that resolves to no session are answered alike, never counted and never expired: a
+  // sibling subdomain can set a cookie with this name for the parent domain, so counting it would lock the owner's
+  // address out, and expiring it could delete the owner's real cookie. The session cookie itself cannot be guessed.
   if (!hasCookie(req.headers, webApp.sessionCookie)) return reject(401, 'unauthenticated', 'Sign in first.')
   if (deps.session === undefined) return { action: 'session' }
-  if (deps.session === null) {
-    deps.failures.fail(client)
-    // The browser is told to drop the cookie, so it does not keep counting against its own address.
-    return reject(401, 'unauthenticated', 'The session is not valid; sign in again.', { 'set-cookie': expiredSessionCookie(webApp.sessionCookie) })
-  }
+  if (deps.session === null) return reject(401, 'unauthenticated', 'Sign in first.')
   if (method !== 'GET' && !isSameOrigin(req.headers, webApp.origin)) return reject(403, 'bad_origin', 'A change must come from Homeline\'s own pages.')
   if (!deps.session.totpEnabled && !(method === BEFORE_TOTP.method && path === BEFORE_TOTP.path)) {
     return reject(403, 'totp_required', 'Set up a second factor (TOTP) before anything else.')

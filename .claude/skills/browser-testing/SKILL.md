@@ -96,7 +96,7 @@ To see which origins a page contacted, `goto` it and run `playwright-cli eval "J
 - **Each visit to Keys, Edit, Audit or Status adds an audit row** (the page reads through the owner API). Paging needs 50 rows, so loop `fetch('/api/owner/status')` through `eval` to make more.
 - **The `requests` command forgets earlier pages**; check each page's origins with `eval`, as above.
 - **Reading the clipboard is refused in the automated browser**, though writing works: read a copied key from its field instead.
-- **A stale session cookie** (`playwright-cli cookie-set better-auth.session_token stale --domain=<host> --path=/`) should give one 401 and land on the sign-in page, with the cookie expired by the answer.
+- **A stale session cookie** (`playwright-cli cookie-set better-auth.session_token stale --domain=<host> --path=/`) should give one 401 and land on the sign-in page. The answer neither expires the cookie nor counts it against the address: a request with a session cookie that does not resolve is refused exactly like one with no cookie. Over `https:` the cookie is named `__Host-homeline.session_token`.
 - **Stopping `pnpm dev` with `pkill -f "nuxt dev"` can leave a child `nuxt.mjs dev` listening.** Check `lsof -iTCP:<port> -sTCP:LISTEN` and kill what is left.
 - **Keep the pseudo-terminal's carriage returns out** of passwords you capture from `owner create` (see above).
 

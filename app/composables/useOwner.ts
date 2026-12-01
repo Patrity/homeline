@@ -76,8 +76,8 @@ function errorOf(body: unknown): { code: string | null; message: string | null }
 
 /**
  * One request to the owner's API: JSON in and out, same origin. A refusal is thrown as an OwnerError with the
- * server's message. A 401 clears what the page knows and goes to sign-in, once: the server expires a stale cookie
- * with that first answer, so nothing is retried. A 403 totp_required goes to the setup page; a 503 web_app_disabled
+ * server's message. A 401 clears what the page knows and goes to sign-in, once; nothing is retried. (The server neither
+ * counts nor expires a stale cookie: signing in again replaces it.) A 403 totp_required goes to the setup page; a 503 web_app_disabled
  * marks the web app as off, and the layout says so.
  */
 export async function ownerCall<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<T> {

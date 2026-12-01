@@ -25,7 +25,7 @@ const failures = createFailureLimiter(() => new Date())
 
 /**
  * The web app as the gate needs it, or null when it is off. The session cookie's name is read from the auth
- * instance's own context, which is what its session lookup reads: the name carries a `__Secure-` prefix when the base
+ * instance's own context, which is what its session lookup reads: the name starts `__Host-` when the base
  * URL is https.
  */
 async function webAppOf(core: Core): Promise<WebApp | null> {

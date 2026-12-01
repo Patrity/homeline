@@ -41,6 +41,8 @@ const SIGN_IN_PATHS = new Set(['/sign-in/email', '/sign-in/username', '/sign-in/
 const TRUST_DEVICE_COOKIE = 'trust_device'
 /** The two-factor plugin's cookie for the challenge the password step sets, before better-auth adds its prefixes. */
 const TWO_FACTOR_COOKIE = 'two_factor'
+/** The start of every cookie name when the base URL is https; the library adds `.<cookie>` (`__Host-homeline.session_token`). */
+const HOST_COOKIE_PREFIX = '__Host-homeline'
 /** The longest part of a better-auth log message that is printed. */
 const MAX_LOG_MESSAGE = 200
 
@@ -156,7 +158,13 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
     },
     plugins: [twoFactor({ issuer: 'Homeline' })],
     advanced: {
-      useSecureCookies: new URL(baseUrl).protocol === 'https:',
+      // Every cookie the library sets is named by `cookiePrefix` (better-auth cookies/index.mjs, createCookieGetter). On
+      // https the prefix is `__Host-`, which a browser accepts only with Secure, Path=/ and no Domain, so a sibling
+      // subdomain cannot set a cookie under one of these names. The library's own `__Secure-` prefix is turned off, as
+      // it would come first and hide `__Host-`. On http the names stay `better-auth.<name>`.
+      ...(new URL(baseUrl).protocol === 'https:'
+        ? { useSecureCookies: false, cookiePrefix: HOST_COOKIE_PREFIX, defaultCookieAttributes: { secure: true } }
+        : { useSecureCookies: false }),
       // The only header read for the client address; the route handler replaces it (see replaceForwardedFor).
       ipAddress: { ipAddressHeaders: ['x-forwarded-for'] },
       // On in every environment: better-auth turns the origin check off by default when NODE_ENV is "test".

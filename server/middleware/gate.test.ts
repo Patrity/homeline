@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fetch, setup } from '@nuxt/test-utils/e2e'
 import { loadConfig } from '../../core/config'
 import { openDb, type Db } from '../../core/db/client'
+import { createCaller } from '../../core/callers/callers'
 import { createCore, type Core } from '../../core/index'
 import { totp } from '../testing/totp'
 import { createAuth } from '../utils/auth'
@@ -14,8 +15,8 @@ import { createAuth } from '../utils/auth'
 const parent = mkdtempSync(join(tmpdir(), 'homeline-gate-'))
 const dataDir = join(parent, 'data')
 const BASE_URL = 'https://homeline.example.com'
-/** The name better-auth gives the session cookie when the base URL is https. */
-const SESSION_COOKIE = '__Secure-better-auth.session_token'
+/** The name of the session cookie when the base URL is https. */
+const SESSION_COOKIE = '__Host-homeline.session_token'
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
 
@@ -68,15 +69,22 @@ describe('the gate in front of the owner routes, through the server', async () =
   })
 
   // Before enrolment the password alone makes a session; enrolling from one browser must end the sessions of all others.
+  let enrolledUri = ''
+  const enrolmentLines: string[] = []
   it('refuses, after enrolment, a session another browser made with the password alone', async () => {
-    const a = jar('', await post('/sign-in/email', { email: EMAIL, password: PASSWORD }))
-    const b = jar('', await post('/sign-in/email', { email: EMAIL, password: PASSWORD }))
+    const signedInA = await post('/sign-in/email', { email: EMAIL, password: PASSWORD })
+    const signedInB = await post('/sign-in/email', { email: EMAIL, password: PASSWORD })
+    const a = jar('', signedInA)
+    const b = jar('', signedInB)
+    enrolmentLines.push(...signedInA.headers.getSetCookie(), ...signedInB.headers.getSetCookie())
     expect((await me(a)).status).toBe(200)
     const enabled = await post('/two-factor/enable', { password: PASSWORD }, b)
     expect(enabled.status).toBe(200)
     const { totpURI } = await enabled.json() as { totpURI: string }
     const verified = await post('/two-factor/verify-totp', { code: totp(totpURI) }, b)
     expect(verified.status).toBe(200)
+    enrolledUri = totpURI
+    enrolmentLines.push(...enabled.headers.getSetCookie(), ...verified.headers.getSetCookie())
 
     expect((await me(a)).status).toBe(401)
     const own = await me(jar(b, verified))
@@ -84,15 +92,54 @@ describe('the gate in front of the owner routes, through the server', async () =
     expect(await own.json()).toEqual({ email: EMAIL, totp_enabled: true })
   })
 
-  // A browser that still holds a cookie for a session that is gone must be told to drop it, or every page load
-  // counts another failure against the owner's own address.
-  it('expires a session cookie that resolves to no session, in a form a browser honours', async () => {
-    const res = await fetch('/api/owner/me', { headers: { cookie: `${SESSION_COOKIE}=made-up.value` } })
-    expect(res.status).toBe(401)
-    expect(await res.json()).toEqual({ error: { code: 'unauthenticated', message: expect.any(String) } })
-    expect(res.headers.getSetCookie()).toEqual([`${SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`])
+  // With an https base URL every cookie is __Host-: a browser accepts it only with Secure, Path=/ and no Domain, so a
+  // sibling subdomain cannot plant one.
+  it('sets only __Host- cookies, Secure, Path=/ and no Domain, through sign-in, the code step, an owner request and sign-out', async () => {
+    const lines: string[] = []
+    const keep = (response: Response) => {
+      lines.push(...response.headers.getSetCookie())
+      return response
+    }
+    // The owner enrolled in the first test, whose lines (two sign-ins, enable, the enrolling code) are checked here too.
+    const signedIn = keep(await post('/sign-in/email', { email: EMAIL, password: PASSWORD }))
+    expect(await signedIn.json()).toMatchObject({ twoFactorRedirect: true })
+    const pending = jar('', signedIn)
+    const uri = enrolledUri
+    const verified = keep(await post('/two-factor/verify-totp', { code: totp(uri) }, pending))
+    expect(verified.status).toBe(200)
+    const session = jar(pending, verified)
+    const owner = keep(await me(session))
+    expect(owner.status).toBe(200)
+    const out = keep(await post('/sign-out', {}, session))
+    expect(out.status).toBe(200)
+    expect((await me(session)).status).toBe(401)
+
+    lines.push(...enrolmentLines)
+    expect(lines.length).toBeGreaterThan(3)
+    for (const line of lines) {
+      expect(line).toMatch(/^__Host-homeline\./)
+      expect(line).toMatch(/;\s*Secure(;|$)/)
+      expect(line).toMatch(/;\s*Path=\/(;|$)/)
+      expect(line).not.toMatch(/;\s*Domain=/i)
+    }
   })
-  it('sends no Set-Cookie when there is no cookie to expire, or the route is not listed', async () => {
+
+  // A cookie with the session cookie's name can be set for the parent domain by a sibling subdomain: it must neither
+  // lock the owner's address out nor be answered with a Set-Cookie that deletes the owner's real cookie.
+  it('refuses a session cookie that resolves to nothing 401, with no Set-Cookie and without counting it', async () => {
+    const { key } = createCaller(core, { kind: 'key', name: 'probe' })
+    for (let i = 0; i < 20; i++) {
+      const res = await fetch('/api/owner/me', { headers: { cookie: `${SESSION_COOKIE}=made-up.value` } })
+      expect(res.status).toBe(401)
+      expect(await res.json()).toEqual({ error: { code: 'unauthenticated', message: expect.any(String) } })
+      expect(res.headers.getSetCookie()).toEqual([])
+    }
+    // Ten failed credentials lock an address out. Nine bad keys after the twenty cookies leave it open, so the cookies
+    // counted nothing.
+    for (let i = 0; i < 9; i++) expect((await fetch('/api/v1/me', { headers: { authorization: 'Bearer hl_not_a_key' } })).status).toBe(401)
+    expect((await fetch('/api/v1/me', { headers: { authorization: `Bearer ${key}` } })).status).toBe(200)
+  })
+  it('sends no Set-Cookie when there is no cookie, or the route is not listed', async () => {
     const none = await fetch('/api/owner/me')
     expect(none.status).toBe(401)
     expect(none.headers.getSetCookie()).toEqual([])

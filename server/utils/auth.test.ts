@@ -9,7 +9,6 @@ import * as schema from '../../core/db/schema'
 import { createTestCore } from '../../core/testing'
 import { totp } from '../testing/totp'
 import { createAuth, getAuth, ownerSession, replaceForwardedFor } from './auth'
-import { expiredSessionCookie } from './gate'
 import { logUnexpected } from './respond'
 
 const BASE_URL = 'http://127.0.0.1:4747'
@@ -238,7 +237,8 @@ describe('the auth instance', () => {
     expect(headers.get('x-forwarded-for')).toBe('198.51.100.1, 198.51.100.2')
   })
 
-  it('marks the session cookie Secure and HttpOnly exactly when the base URL is https', async () => {
+  // A cookie named __Host- is accepted by a browser only with Secure, Path=/ and no Domain: a sibling subdomain cannot set it.
+  it('names the session cookie __Host- and marks it Secure and HttpOnly exactly when the base URL is https', async () => {
     const secure = createTestCore({ env: { HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64') } })
     await createAuth(secure, { allowSignUp: true }).api.signUpEmail({ body: { name: 'Owner', email: EMAIL, password: PASSWORD } })
     const request = new Request('https://homeline.example.com/api/auth/sign-in/email', {
@@ -248,13 +248,16 @@ describe('the auth instance', () => {
     })
     const response = await getAuth(secure)!.handler(request)
     const session = response.headers.getSetCookie().find(line => line.includes('session_token='))
-    expect(session).toMatch(/^__Secure-/)
+    expect(session).toMatch(/^__Host-homeline\.session_token=/)
     expect(session).toMatch(/;\s*Secure/i)
+    expect(session).toMatch(/;\s*Path=\/(;|$)/)
+    expect(session).not.toMatch(/;\s*Domain=/i)
     expect(session).toMatch(/;\s*HttpOnly/i)
 
     const plain = webAppCore()
     await createOwner(plain)
     const plainCookie = (await signIn(getAuth(plain)!, '192.0.2.19')).headers.getSetCookie().find(line => line.includes('session_token='))
+    expect(plainCookie).toMatch(/^better-auth\.session_token=/)
     expect(plainCookie).not.toMatch(/;\s*Secure/i)
     expect(plainCookie).toMatch(/;\s*HttpOnly/i)
   })
@@ -480,29 +483,6 @@ describe('what the auth routes audit', () => {
     const cookieValues = [first, session, byCode, byBackup, jar(byCode, signedInByCode)].flatMap(c => c.split('; ').map(pair => pair.slice(pair.indexOf('=') + 1)))
     for (const secret of [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD, enrolCode, ...backupCodes, ...cookieValues]) expect(rows).not.toContain(secret)
   })
-})
-
-// A browser removes a cookie only when the name, path and domain all match the one it holds.
-describe('the cookie the gate expires', () => {
-  for (const [label, baseUrl] of [['http', BASE_URL], ['https', 'https://homeline.example.com']] as const) {
-    it(`is written exactly as sign-out expires the session cookie (${label})`, async () => {
-      const core = createTestCore({ env: { HOMELINE_BASE_URL: baseUrl, HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64') } })
-      await createOwner(core)
-      const auth = getAuth(core)!
-      const request = (path: string, cookie?: string) => new Request(`${baseUrl}/api/auth${path}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'origin': baseUrl, 'x-forwarded-for': '192.0.2.41', ...(cookie ? { cookie } : {}) },
-        body: JSON.stringify(path === '/sign-in/email' ? { email: EMAIL, password: PASSWORD } : {}),
-      })
-      const signedIn = await auth.handler(request('/sign-in/email'))
-      expect(signedIn.status).toBe(200)
-      const signedOut = await auth.handler(request('/sign-out', cookiesOf(signedIn)))
-      expect(signedOut.status).toBe(200)
-      const name = (await auth.$context).authCookies.sessionToken.name
-      const expiring = signedOut.headers.getSetCookie().filter(line => line.startsWith(`${name}=`))
-      expect(expiring).toEqual([expiredSessionCookie(name)])
-    })
-  }
 })
 
 describe('the origin check', () => {

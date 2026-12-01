@@ -41,7 +41,7 @@ function gate(method: string, path: string) {
       requests: createRequestLimiter(),
       now: core.clock().getTime(),
       onLimited: () => {},
-      webApp: () => ({ origin: 'https://homeline.example.com', sessionCookie: '__Secure-better-auth.session_token' }),
+      webApp: () => ({ origin: 'https://homeline.example.com', sessionCookie: '__Host-homeline.session_token' }),
     },
   )
 }
