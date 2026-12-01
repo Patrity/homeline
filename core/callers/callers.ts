@@ -1,5 +1,6 @@
 import { eq, or } from 'drizzle-orm'
 import type { Core } from '../index'
+import { recordAudit } from '../audit/audit'
 import { callerRecipients, callers } from '../db/schema'
 import { newId } from '../ids'
 import { normaliseAddress, recipientKey } from '../addresses'
@@ -126,25 +127,28 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
   const id = newId('clr')
   const key = input.kind === 'key' ? generateKey() : null
   try {
-    core.db.insert(callers).values({
-      id,
-      name: state.name,
-      kind: state.kind,
-      keyHash: key === null ? null : hashKey(key),
-      permissions: JSON.stringify([...state.permissions]),
-      anyone: state.anyone ? 1 : 0,
-      ratePerMinute: state.ratePerMinute,
-      dailyCap: state.dailyCap,
-      maxLength: state.maxLength,
-      prefix: state.prefix,
-      expiresAt: state.expiresAt?.getTime() ?? null,
-      createdAt: core.clock().getTime(),
-    }).run()
+    core.db.transaction(() => {
+      core.db.insert(callers).values({
+        id,
+        name: state.name,
+        kind: state.kind,
+        keyHash: key === null ? null : hashKey(key),
+        permissions: JSON.stringify([...state.permissions]),
+        anyone: state.anyone ? 1 : 0,
+        ratePerMinute: state.ratePerMinute,
+        dailyCap: state.dailyCap,
+        maxLength: state.maxLength,
+        prefix: state.prefix,
+        expiresAt: state.expiresAt?.getTime() ?? null,
+        createdAt: core.clock().getTime(),
+      }).run()
+      writeRecipients(core, id, recipients)
+      recordAudit(core, { actor: { kind: 'system' }, action: 'caller.create', result: 'ok', detail: { name: state.name, kind: state.kind } })
+    })
   } catch (error) {
     if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
     throw error
   }
-  writeRecipients(core, id, recipients)
   return { caller: load(core, eq(callers.id, id))!, key }
 }
 
@@ -164,16 +168,20 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
     expiresAt: patch.expiresAt === undefined ? current.expiresAt : patch.expiresAt,
   }
   const recipients = validate(state)
-  core.db.update(callers).set({
-    permissions: JSON.stringify([...state.permissions]),
-    anyone: state.anyone ? 1 : 0,
-    ratePerMinute: state.ratePerMinute,
-    dailyCap: state.dailyCap,
-    maxLength: state.maxLength,
-    prefix: state.prefix,
-    expiresAt: state.expiresAt?.getTime() ?? null,
-  }).where(eq(callers.id, id)).run()
-  writeRecipients(core, id, recipients)
+  const fields = Object.keys(patch).filter(k => patch[k as keyof typeof patch] !== undefined)
+  core.db.transaction(() => {
+    core.db.update(callers).set({
+      permissions: JSON.stringify([...state.permissions]),
+      anyone: state.anyone ? 1 : 0,
+      ratePerMinute: state.ratePerMinute,
+      dailyCap: state.dailyCap,
+      maxLength: state.maxLength,
+      prefix: state.prefix,
+      expiresAt: state.expiresAt?.getTime() ?? null,
+    }).where(eq(callers.id, id)).run()
+    writeRecipients(core, id, recipients)
+    recordAudit(core, { actor: { kind: 'system' }, action: 'caller.update', result: 'ok', detail: { name: current.name, fields } })
+  })
   return load(core, eq(callers.id, id))!
 }
 
@@ -181,7 +189,10 @@ export function revokeCaller(core: Core, id: string): Caller {
   const current = load(core, eq(callers.id, id))
   if (!current) throw new CallerError('not_found', 'no such caller')
   if (current.revokedAt === null) {
-    core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
+    core.db.transaction(() => {
+        core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
+        recordAudit(core, { actor: { kind: 'system' }, action: 'caller.revoke', result: 'ok', detail: { name: current.name } })
+    })
   }
   return load(core, eq(callers.id, id))!
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { createTestCore, person } from '../testing'
+import { listAudit } from '../audit/audit'
+import { createTestCore, person, stranger } from '../testing'
 import { authenticateKey, createCaller, getCaller, listCallers, revokeCaller, updateCaller } from './callers'
 import { hashKey, KEY_PREFIX } from './keys'
 
@@ -58,5 +59,39 @@ describe('callers', () => {
     expect(() => createCaller(core, { kind: 'key', name: 'a' })).toThrow()
     expect(() => createCaller(core, { kind: 'key', name: 'b', dailyCap: 0 })).toThrow()
     expect(() => createCaller(core, { kind: 'key', name: 'bad/name' })).toThrow()
+  })
+  it('records caller changes in the audit log without the key', () => {
+    const core = createTestCore()
+    const { caller, key } = createCaller(core, { kind: 'key', name: 'alerts' })
+    expect(listAudit(core)[0].action).toBe('caller.create')
+    expect(JSON.stringify(listAudit(core))).not.toContain(key)
+    updateCaller(core, caller.id, { dailyCap: 10, recipients: [person] })
+    expect(listAudit(core)[0]).toMatchObject({ action: 'caller.update', detail: { name: 'alerts', fields: ['dailyCap', 'recipients'] } })
+    revokeCaller(core, caller.id)
+    expect(listAudit(core)[0]).toMatchObject({ action: 'caller.revoke', detail: { name: 'alerts' } })
+    expect(listAudit(core).map(e => e.action)).toEqual(['caller.revoke', 'caller.update', 'caller.create'])
+  })
+  // A caller change and its audit entry are one unit: if the audit write fails, nothing stays behind.
+  it('leaves no caller, recipients or audit entry when the audit write fails on create', () => {
+    const core = createTestCore()
+    const realClock = core.clock
+    let calls = 0
+    // createCaller reads the clock once for createdAt; the second read is the audit entry's.
+    core.clock = () => { if (++calls > 1) throw new Error('clock failed'); return realClock() }
+    expect(() => createCaller(core, { kind: 'key', name: 'doomed', permissions: ['send'], recipients: [person] })).toThrow('clock failed')
+    core.clock = realClock
+    expect(listCallers(core)).toEqual([])
+    expect(core.db.$client.prepare('select count(*) as n from caller_recipients').get()).toEqual({ n: 0 })
+    expect(listAudit(core)).toEqual([])
+  })
+  it('keeps the old caller and writes no audit entry when the audit write fails on update', () => {
+    const core = createTestCore()
+    const { caller } = createCaller(core, { kind: 'key', name: 'alerts', recipients: [person], dailyCap: 30 })
+    const realClock = core.clock
+    core.clock = () => { throw new Error('clock failed') }
+    expect(() => updateCaller(core, caller.id, { dailyCap: 5, recipients: [stranger] })).toThrow('clock failed')
+    core.clock = realClock
+    expect(getCaller(core, caller.id)).toMatchObject({ dailyCap: 30, recipients: [person] })
+    expect(listAudit(core).map(e => e.action)).toEqual(['caller.create'])
   })
 })
