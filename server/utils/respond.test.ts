@@ -15,9 +15,19 @@ function message(patch: Partial<Message>): Message {
     acceptedAt: new Date('2026-06-01T12:00:00Z'),
     expiresAt: new Date('2026-06-01T13:00:00Z'),
     sentAt: new Date('2026-06-01T12:00:01Z'),
+    deliveredAt: null,
+    readAt: null,
     ...patch,
   }
 }
+
+describe('the serialised message', () => {
+  it('carries delivered_at and read_at as ISO strings, or null', () => {
+    expect(serialiseMessage(message({}))).toMatchObject({ delivered_at: null, read_at: null })
+    const m = message({ status: 'delivered', deliveredAt: new Date('2026-06-01T12:00:02Z'), readAt: new Date('2026-06-01T12:00:03Z') })
+    expect(serialiseMessage(m)).toMatchObject({ delivered_at: '2026-06-01T12:00:02.000Z', read_at: '2026-06-01T12:00:03.000Z' })
+  })
+})
 
 // A script that tests the exit code of `curl -f` must not read "accepted, then rejected at once" as success.
 describe('the answer to an accepted send', () => {

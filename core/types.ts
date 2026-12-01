@@ -35,4 +35,31 @@ export interface Message {
   acceptedAt: Date
   expiresAt: Date
   sentAt: Date | null
+  deliveredAt: Date | null
+  readAt: Date | null
 }
+
+export type Tapback = 'love' | 'like' | 'dislike' | 'laugh' | 'emphasize' | 'question'
+
+export interface BackendMessage {
+  guid: string
+  text: string // '' when the message has none
+  isFromMe: boolean
+  sender: Address | null // the other party's normalised address; null when unknown
+  chat: Recipient | null // null when the chat identifier is missing or unreadable
+  createdAt: Date
+  deliveredAt: Date | null
+  readAt: Date | null
+  error: number // 0 = none
+  association:
+    | null
+    | { kind: 'tapback'; targetGuid: string; tapback: Tapback; removed: boolean }
+    | { kind: 'other'; targetGuid: string }
+}
+
+export type FeedEvent =
+  | { type: 'message'; guid: string; tempId: string | null }
+  | { type: 'updated'; guid: string }
+  | { type: 'send-error'; guid: string | null; tempId: string | null }
+  | { type: 'connected' }
+  | { type: 'disconnected' }

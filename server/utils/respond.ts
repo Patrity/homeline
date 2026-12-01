@@ -60,6 +60,7 @@ export function recipientText(r: Recipient): string {
 export interface SerialisedMessage {
   id: string; status: MessageStatus; to: string; text: string; failure_reason: string | null
   created_at: string; expires_at: string; sent_at: string | null
+  delivered_at: string | null; read_at: string | null
 }
 
 export function serialiseMessage(m: Message): SerialisedMessage {
@@ -72,6 +73,8 @@ export function serialiseMessage(m: Message): SerialisedMessage {
     created_at: m.acceptedAt.toISOString(),
     expires_at: m.expiresAt.toISOString(),
     sent_at: m.sentAt ? m.sentAt.toISOString() : null,
+    delivered_at: m.deliveredAt ? m.deliveredAt.toISOString() : null,
+    read_at: m.readAt ? m.readAt.toISOString() : null,
   }
 }
 

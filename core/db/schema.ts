@@ -1,4 +1,5 @@
-import { index, integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core'
+import { sql } from 'drizzle-orm'
+import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
 export const callers = sqliteTable('callers', {
   id: text('id').primaryKey(),
@@ -15,6 +16,7 @@ export const callers = sqliteTable('callers', {
   revokedAt: integer('revoked_at'),
   createdAt: integer('created_at').notNull(),
   lastUsedAt: integer('last_used_at'),
+  eventsCursor: integer('events_cursor').notNull().default(0),
 })
 
 export const callerRecipients = sqliteTable('caller_recipients', {
@@ -40,6 +42,8 @@ export const messages = sqliteTable('messages', {
   firstAttemptAt: integer('first_attempt_at'),
   claimedAt: integer('claimed_at'),
   sentAt: integer('sent_at'),
+  deliveredAt: integer('delivered_at'),
+  readAt: integer('read_at'),
   lastError: text('last_error'),
 }, t => [
   index('messages_status_next_attempt_idx').on(t.status, t.nextAttemptAt),
@@ -74,3 +78,29 @@ export const audit = sqliteTable('audit', {
   index('audit_at_idx').on(t.at),
   index('audit_actor_at_idx').on(t.actorId, t.at),
 ])
+
+/** The inbound event log. Holds identifiers only, never message text. */
+export const events = sqliteTable('events', {
+  seq: integer('seq').primaryKey({ autoIncrement: true }),
+  kind: text('kind', { enum: ['message', 'tapback', 'delivered', 'read'] }).notNull(),
+  at: integer('at').notNull(),
+  occurredAt: integer('occurred_at').notNull(),
+  chatKind: text('chat_kind'),
+  chatValue: text('chat_value'),
+  sender: text('sender'),
+  backendGuid: text('backend_guid'),
+  targetGuid: text('target_guid'),
+  tapback: text('tapback'),
+  removed: integer('removed').notNull().default(0),
+  messageId: text('message_id'),
+  callerId: text('caller_id'),
+}, t => [
+  uniqueIndex('events_kind_backend_guid_unique').on(t.kind, t.backendGuid),
+  uniqueIndex('events_kind_message_id_unique').on(t.kind, t.messageId).where(sql`${t.kind} IN ('delivered','read')`),
+  index('events_chat_seq_idx').on(t.chatKind, t.chatValue, t.seq),
+])
+
+export const meta = sqliteTable('meta', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+})

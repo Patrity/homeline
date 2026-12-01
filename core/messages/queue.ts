@@ -59,6 +59,8 @@ function toMessage(row: MessageRow): Message {
     acceptedAt: new Date(row.acceptedAt),
     expiresAt: new Date(row.expiresAt),
     sentAt: row.sentAt === null ? null : new Date(row.sentAt),
+    deliveredAt: row.deliveredAt === null ? null : new Date(row.deliveredAt),
+    readAt: row.readAt === null ? null : new Date(row.readAt),
   }
 }
 
