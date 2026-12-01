@@ -38,7 +38,7 @@ function ownerRows(core: Core) {
 }
 
 /** Removes every row that belongs to the owner, in one transaction. Keys and all other data are untouched. */
-function deleteOwner(core: Core, userId: string, email: string, alsoInTransaction?: () => void): void {
+export function deleteOwner(core: Core, userId: string, email: string, alsoInTransaction?: () => void): void {
   // drizzle's better-sqlite3 transactions are synchronous: nothing in here may await.
   core.db.transaction((tx) => {
     tx.delete(session).where(eq(session.userId, userId)).run()

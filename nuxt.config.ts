@@ -11,6 +11,27 @@ export default defineNuxtConfig({
   modules: ['@nuxt/eslint'],
   devtools: { enabled: false },
   telemetry: false,
+  // The owner's pages run in the browser only: nothing is rendered on the server, so no cookie is forwarded anywhere.
+  ssr: false,
+  css: ['~/assets/app.css'],
+  app: {
+    head: {
+      title: 'Homeline',
+      htmlAttrs: { lang: 'en' },
+      meta: [{ name: 'color-scheme', content: 'light dark' }],
+    },
+  },
+  routeRules: {
+    // On every path: an /api/** pattern cannot be left out of /**, and an unknown path is answered with the page
+    // shell, whose router then reaches every page; a frame of it would be as dangerous as a frame of /keys.
+    '/**': {
+      headers: {
+        'x-frame-options': 'DENY',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      },
+    },
+  },
   nitro: {
     // Keep the native SQLite driver out of the bundle; Nitro ships it, with its
     // .node binary, in .output/server/node_modules.

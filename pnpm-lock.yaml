@@ -26,6 +26,9 @@ importers:
       socket.io-client:
         specifier: ^4.8.4
         version: 4.8.4
+      uqr:
+        specifier: ^0.1.3
+        version: 0.1.3
     devDependencies:
       '@nuxt/eslint':
         specifier: ^1.17.0

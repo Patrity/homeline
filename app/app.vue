@@ -1,3 +1,5 @@
 <template>
-  <p>Homeline</p>
+  <NuxtLayout>
+    <NuxtPage />
+  </NuxtLayout>
 </template>

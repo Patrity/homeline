@@ -1,0 +1,170 @@
+/* Homeline's one stylesheet: system fonts, light and dark, readable from 375 px up. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --fg: #1b1d21;
+  --muted: #5b616b;
+  --line: #d5d8dd;
+  --panel: #f4f5f7;
+  --accent: #1f5fbf;
+  --accent-fg: #ffffff;
+  --focus: #1f5fbf;
+  --error: #b3261e;
+  --warn-bg: #fff4d6;
+  --warn-fg: #6b4a00;
+  --ok-bg: #e2f4e6;
+  --ok-fg: #1c5e2c;
+  --bad-bg: #fde3e1;
+  --bad-fg: #8c1d18;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171b;
+    --fg: #e7e9ec;
+    --muted: #a3a9b3;
+    --line: #3a3f47;
+    --panel: #1f2228;
+    --accent: #7fb0ff;
+    --accent-fg: #0d1a30;
+    --focus: #9cc2ff;
+    --error: #ff8a80;
+    --warn-bg: #3d3112;
+    --warn-fg: #f5d98a;
+    --ok-bg: #173521;
+    --ok-fg: #a6e3b4;
+    --bad-bg: #42191a;
+    --bad-fg: #ffb4ab;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.shell { max-width: 72rem; margin: 0 auto; padding: 0 16px 48px; }
+
+.site-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 24px;
+}
+.site-header .brand { font-weight: 700; color: var(--fg); text-decoration: none; margin-right: auto; }
+.site-header nav { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.site-header nav a { color: var(--fg); }
+.site-header nav a.router-link-active { font-weight: 600; text-decoration-thickness: 2px; }
+
+h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 16px; }
+h2 { font-size: 1.2rem; margin: 28px 0 8px; }
+
+a { color: var(--accent); }
+
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.95em; }
+
+.narrow { max-width: 40rem; }
+.stack > * + * { margin-top: 12px; }
+.stack { margin: 0; }
+
+.title-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
+.title-row h1 { margin: 0; }
+
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+
+.field { display: flex; flex-direction: column; gap: 4px; }
+.field label { font-weight: 600; }
+
+label.check { display: flex; align-items: flex-start; gap: 8px; font-weight: normal; }
+label.check input { margin-top: 0.3em; flex: none; }
+
+input, select, textarea, button { font: inherit; color: inherit; }
+
+input[type="text"], input[type="email"], input[type="password"], input[type="number"], input[type="datetime-local"], select, textarea {
+  width: 100%;
+  max-width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+input[readonly] { background: var(--panel); }
+textarea { resize: vertical; }
+
+fieldset { border: 1px solid var(--line); border-radius: 8px; padding: 12px 16px 16px; margin: 16px 0 0; min-width: 0; }
+fieldset:disabled { opacity: 0.7; }
+legend { font-weight: 700; padding: 0 4px; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 12px; }
+
+button, .button {
+  display: inline-block;
+  padding: 8px 16px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.secondary { background: transparent; color: var(--accent); }
+button.danger-button { background: var(--error); border-color: var(--error); color: var(--bg); }
+button.link-button { background: none; border: none; padding: 0; color: var(--accent); font-weight: normal; text-decoration: underline; }
+
+.hint { color: var(--muted); font-size: 0.9rem; margin: 0; }
+.error, .error-text { color: var(--error); }
+p.error { font-weight: 600; }
+.warning { background: var(--warn-bg); color: var(--warn-fg); padding: 10px 12px; border-radius: 6px; }
+.warning-text { color: var(--warn-fg); }
+
+.badge { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 0.85rem; font-weight: 600; white-space: nowrap; }
+.badge.warn { background: var(--warn-bg); color: var(--warn-fg); white-space: normal; }
+.badge.ok { background: var(--ok-bg); color: var(--ok-fg); }
+.badge.bad { background: var(--bad-bg); color: var(--bad-fg); }
+
+.table-wrap { overflow-x: auto; max-width: 100%; border: 1px solid var(--line); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
+th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+th { background: var(--panel); white-space: nowrap; }
+tbody tr:last-child td { border-bottom: none; }
+td { overflow-wrap: break-word; }
+td.nowrap, td.num { white-space: nowrap; overflow-wrap: normal; }
+tr.inactive td { color: var(--muted); }
+tr.text-row td { background: var(--panel); }
+.message-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.facts { display: grid; grid-template-columns: minmax(max-content, 13rem) 1fr; gap: 4px 16px; margin: 0 0 12px; }
+.facts dt { font-weight: 600; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .facts { grid-template-columns: 1fr; }
+  .facts dd { margin-bottom: 8px; }
+}
+
+.filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 16px; margin-bottom: 8px; }
+.filters .field { min-width: 12rem; flex: 1 1 12rem; }
+
+.danger { border: 1px solid var(--error); border-radius: 8px; padding: 12px 16px 16px; margin-top: 32px; }
+.danger h2 { margin-top: 0; }
+
+.qr { width: 220px; height: 220px; max-width: 100%; display: block; }
+
+.codes { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: 4px 16px; padding: 12px 16px; margin: 0; list-style: none; background: var(--panel); border-radius: 8px; user-select: all; }
+.table-wrap + .hint, .table-wrap + .actions { margin-top: 8px; }
+.table-wrap table { min-width: 44rem; }
