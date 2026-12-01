@@ -143,6 +143,20 @@ describe('recordFixtures', () => {
     expect(sent.data.guid).toBe('00000000-0000-4000-8000-000000000001')
   })
 
+  it('writes only the allowlisted fields and names the dropped ones', async () => {
+    const r = run(goodEnv)
+    await r.done
+    const info = JSON.parse(r.files.get('server-info.json')!)
+    expect(Object.keys(info.data).sort()).toEqual(['_otherFields', 'detected_imessage', 'helper_connected', 'private_api', 'server_version'])
+    expect(info.data._otherFields).toEqual(['local_ipv4s', 'server_address'])
+    const sent = JSON.parse(r.files.get('send-text-ok.json')!)
+    expect(Object.keys(sent.data).sort()).toEqual(['_otherFields', 'dateCreated', 'guid', 'isFromMe', 'text'])
+    expect(sent.data._otherFields).toEqual(['chats', 'handle'])
+    const list = JSON.parse(r.files.get('chat-messages.json')!)
+    expect(list.data).toHaveLength(2)
+    expect(list.data[0]._otherFields).toEqual(['chats', 'handle'])
+  })
+
   it('reports field names and counts per file', async () => {
     const r = run(goodEnv)
     await r.done

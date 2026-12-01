@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { parseRecipient } from '../core/addresses'
 import { MIN_BACKEND_VERSION, versionAtLeast } from '../core/backend/health'
 import { chatGuidFor } from '../core/backend/bluebubbles/client'
+import { pickFixtureFields, type FixtureKind } from './pick-fixture-fields'
 import { FIXTURE_TEXT, scrubFixtureWithReport } from './scrub-fixture'
 
 export interface RecordDeps {
@@ -71,7 +72,7 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
     return { status: res.status, json: json as Record<string, unknown> }
   }
 
-  const files: Array<[string, unknown]> = []
+  const files: Array<[string, FixtureKind, unknown]> = []
   try {
     const info = await call('server info', 'GET', '/server/info', {})
     const d = info.json.data as Record<string, unknown> | undefined
@@ -84,20 +85,20 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
     if (d.helper_connected !== true || d.private_api !== true) {
       throw new Refused('The Private API helper is not connected. Nothing was sent.')
     }
-    files.push(['server-info.json', info.json])
+    files.push(['server-info.json', 'server-info', info.json])
 
     const chatGuid = chatGuidFor(recipient)
     const sent = await call('send', 'POST', '/message/text', {}, { chatGuid, tempGuid: randomUUID(), message: FIXTURE_TEXT, method: 'private-api' })
     if (sent.status < 200 || sent.status >= 300) throw new Refused(`send: the server answered HTTP ${sent.status}.`)
-    files.push(['send-text-ok.json', sent.json])
+    files.push(['send-text-ok.json', 'send-ok', sent.json])
 
     const messages = await call('read chat', 'GET', `/chat/${encodeURIComponent(chatGuid)}/message`, { limit: '5', sort: 'DESC' })
     if (messages.status !== 200 || !Array.isArray(messages.json.data)) throw new Refused(`read chat: the server answered HTTP ${messages.status}, not a message list.`)
-    files.push(['chat-messages.json', messages.json])
+    files.push(['chat-messages.json', 'chat-messages', messages.json])
 
     const invalid = await call('invalid send', 'POST', '/message/text', {}, { chatGuid: '', tempGuid: randomUUID(), message: FIXTURE_TEXT, method: 'private-api' })
     if (invalid.status < 400 || invalid.status >= 500) throw new Refused(`invalid send: expected a 4xx answer, got HTTP ${invalid.status}.`)
-    files.push(['send-text-400.json', invalid.json])
+    files.push(['send-text-400.json', 'send-400', invalid.json])
   } catch (e) {
     if (e instanceof Refused) {
       out(`${e.message} No fixture was written.`)
@@ -106,9 +107,9 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
     throw e
   }
 
-  // Everything is scrubbed before anything is written. Only field names and a count reach the output.
-  for (const [name, raw] of files) {
-    const report = scrubFixtureWithReport(raw)
+  // Only allowlisted fields are kept, then scrubbed, before anything is written. Only field names and a count reach the output.
+  for (const [name, kind, raw] of files) {
+    const report = scrubFixtureWithReport(pickFixtureFields(kind, raw))
     await deps.writeFile(name, `${JSON.stringify(report.value, null, 2)}\n`)
     out(`${name}: ${report.scrubbed} strings scrubbed. Fields kept: ${report.keptFields.join(', ') || '(none)'}`)
   }
@@ -127,7 +128,7 @@ function isEntryPoint(): boolean {
 }
 
 if (isEntryPoint()) {
-  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'core', 'backend', 'bluebubbles', 'fixtures')
+  const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'core', 'backend', 'bluebubbles', 'fixtures', 'recorded')
   process.exitCode = await recordFixtures({
     env: process.env,
     fetchImpl: fetch,
