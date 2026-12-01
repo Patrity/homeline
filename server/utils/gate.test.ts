@@ -3,7 +3,7 @@ import { createCaller, authenticateKey } from '../../core/callers/callers'
 import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
-import { gateResponse, GateUnavailable, MAX_BODY_BYTES, runGate, type GateOutcome } from './gate'
+import { AUTH_ROUTES, gateResponse, GateUnavailable, gateWithSession, MAX_BODY_BYTES, OWNER_ROUTES, runGate, type GateOutcome, type OwnerSession, type WebApp } from './gate'
 import { createRequestLimiter, type RequestLimiter } from './requests'
 
 let clock: ReturnType<typeof createTestCore>
@@ -225,5 +225,276 @@ describe('the request limit', () => {
     pass(me())
     rejected(me(), 429, 'too_many_requests')
     pass(gate('GET', '/api/health'))
+  })
+})
+
+describe('the web app routes', () => {
+  const ORIGIN = 'https://homeline.example.com'
+  const COOKIE = '__Secure-better-auth.session_token'
+  const SESSION_COOKIE = `${COOKIE}=signed.value`
+  const OWNER: OwnerSession = { userId: 'user_1', email: 'owner@example.com', totpEnabled: true }
+  const NO_TOTP: OwnerSession = { ...OWNER, totpEnabled: false }
+  const ADDRESS = '192.0.2.20'
+  const webApp: WebApp = { origin: ORIGIN, sessionCookie: COOKIE }
+
+  /** The gate for a web-app path. `session` absent: not looked up yet; null: the cookie resolves to nobody. */
+  function web(method: string, url: string, headers: Record<string, string> = {}, opts: { on?: boolean; session?: OwnerSession | null; client?: string } = {}): GateOutcome {
+    return runGate(
+      { method, url, routerPath: routerView(url), headers: new Headers(headers), client: opts.client ?? ADDRESS },
+      { ...deps(), webApp: () => (opts.on === false ? null : webApp), ...('session' in opts ? { session: opts.session } : {}) },
+    )
+  }
+  /** A concrete path for an OWNER_ROUTES entry: each `:id` becomes one segment. */
+  const concrete = (path: string) => path.replace(/:[a-z]+/g, 'clr_1')
+  /** Headers a same-origin browser request with the session cookie carries. */
+  const own = (extra: Record<string, string> = {}) => ({ 'cookie': SESSION_COOKIE, 'origin': ORIGIN, 'content-type': 'application/json', ...extra })
+
+  it('lists exactly the sign-in routes and the owner routes', () => {
+    expect(AUTH_ROUTES.map(r => `${r.method} ${r.path}`)).toEqual([
+      'POST /api/auth/sign-in/email', 'POST /api/auth/sign-out', 'GET /api/auth/get-session', 'POST /api/auth/two-factor/enable',
+      'POST /api/auth/two-factor/verify-totp', 'POST /api/auth/two-factor/verify-backup-code', 'POST /api/auth/change-password',
+    ])
+    expect(OWNER_ROUTES.map(r => `${r.method} ${r.path}`)).toEqual([
+      'GET /api/owner/me', 'GET /api/owner/callers', 'POST /api/owner/callers', 'PATCH /api/owner/callers/:id',
+      'POST /api/owner/callers/:id/revoke', 'GET /api/owner/audit', 'GET /api/owner/status', 'POST /api/owner/passthrough',
+    ])
+  })
+
+  describe('rule 1: a route not on either list is 404 before anything is looked up', () => {
+    it('refuses unknown paths and known paths with another method, with the web app off and on', () => {
+      const unknown = [
+        ['POST', '/api/auth/x'], ['POST', '/api/auth/sign-up/email'], ['POST', '/api/auth/get-session'], ['GET', '/api/auth/sign-in/email'],
+        ['POST', '/api/auth/two-factor/disable'], ['POST', '/api/auth'], ['GET', '/api/owner/x'], ['GET', '/api/owner'],
+        ['DELETE', '/api/owner/callers/clr_1'], ['GET', '/api/owner/callers/clr_1'], ['POST', '/api/owner/callers/a/b/revoke'],
+        ['PATCH', '/api/owner/callers'], ['HEAD', '/api/owner/me'], ['GET', '/API/owner/me'], ['GET', '/api/Owner/me'],
+      ] as const
+      for (const on of [true, false]) {
+        for (const [method, path] of unknown) {
+          const o = web(method, path, { cookie: SESSION_COOKIE, authorization: `Bearer ${goodKey}` }, { on, session: OWNER })
+          rejected(o, 404, 'not_found')
+        }
+      }
+      expect(failures.failed).toEqual([])
+    })
+    it('refuses an unknown route even when the web app cannot be asked about', () => {
+      const o = runGate({ method: 'GET', url: '/api/owner/x', routerPath: '/api/owner/x', headers: new Headers(), client: ADDRESS },
+        { ...deps(), webApp: () => { throw new GateUnavailable() } })
+      rejected(o, 404, 'not_found')
+    })
+    it('still applies the path, credential-in-URL and body checks first', () => {
+      rejected(web('GET', '/api/owner/callers/a%2Fb', own()), 400, 'invalid')
+      rejected(web('GET', '/api/owner/me/', own()), 400, 'invalid')
+      rejected(web('GET', '/api/owner/me?token=x', own()), 400, 'credential_in_url')
+      rejected(web('POST', '/api/auth/sign-in/email?password=x', {}), 400, 'credential_in_url')
+      rejected(web('POST', '/api/auth/sign-in/email', { 'content-length': String(MAX_BODY_BYTES + 1) }), 413, 'too_large')
+      rejected(web('POST', '/api/owner/callers', own({ 'transfer-encoding': 'chunked' })), 411, 'length_required')
+      // Step 0 comes before rule 1, so even an unlisted path is a malformed one first.
+      rejected(web('POST', '/api/auth/sign-up/email/', {}), 400, 'invalid')
+    })
+  })
+
+  describe('rule 2: the web app is off', () => {
+    it('answers 503 for every listed route', () => {
+      for (const r of [...AUTH_ROUTES, ...OWNER_ROUTES]) rejected(web(r.method, concrete(r.path), own(), { on: false, session: OWNER }), 503, 'web_app_disabled')
+    })
+    it('answers 503 unavailable through gateResponse when the core is not available', () => {
+      const r = gateResponse({ method: 'GET', url: '/api/owner/me', routerPath: '/api/owner/me', headers: new Headers(own()), client: ADDRESS },
+        { ...deps(), webApp: () => { throw new GateUnavailable() }, onError: () => { throw new Error('not an unexpected error') } })
+      expect(r).toMatchObject({ action: 'respond', status: 503, body: { error: { code: 'unavailable' } } })
+    })
+    it('is off when the gate is given no web app at all', () => {
+      rejected(runGate({ method: 'GET', url: '/api/owner/me', routerPath: '/api/owner/me', headers: new Headers(own()), client: ADDRESS }, deps()), 503, 'web_app_disabled')
+    })
+  })
+
+  describe('rule 3: the sign-in routes', () => {
+    it('passes each listed route with no session, no cookie and no origin check of its own', () => {
+      for (const r of AUTH_ROUTES) {
+        const o = web(r.method, r.path, { 'content-type': 'application/json', 'origin': 'https://evil.example' })
+        expect(o).toEqual({ action: 'pass' })
+      }
+    })
+    it('refuses a locked-out address with 429 and a retry time', () => {
+      for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+      const o = web('POST', '/api/auth/sign-in/email', { 'content-type': 'application/json' })
+      rejected(o, 429, 'rate_limited')
+      expect(Number(headersOf(o)['retry-after'])).toBeGreaterThan(0)
+      pass(web('POST', '/api/auth/sign-in/email', {}, { client: '192.0.2.21' }))
+    })
+  })
+
+  describe('rule 4: the owner routes, in order', () => {
+    it('refuses an Authorization header first, whatever else is wrong', () => {
+      for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+      const o = web('POST', '/api/owner/callers', own({ authorization: `Bearer ${goodKey}`, origin: 'https://evil.example' }), { session: NO_TOTP })
+      rejected(o, 403, 'owner_session_required')
+    })
+    it('refuses a key on the owner routes, even a valid one, without looking at it', () => {
+      rejected(web('GET', '/api/owner/callers', { authorization: `Bearer ${goodKey}` }), 403, 'owner_session_required')
+      rejected(web('GET', '/api/owner/me', { authorization: 'Bearer hl_wrong', cookie: SESSION_COOKIE }, { session: OWNER }), 403, 'owner_session_required')
+      expect(failures.failed).toEqual([])
+    })
+    it('refuses a locked-out address next, before the cookie is looked at', () => {
+      for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+      for (const headers of [own(), {}]) {
+        const o = web('GET', '/api/owner/me', headers, { session: OWNER })
+        rejected(o, 429, 'rate_limited')
+        expect(Number(headersOf(o)['retry-after'])).toBeGreaterThan(0)
+      }
+    })
+    it('refuses a request with no session cookie without counting it, and never asks for a lookup', () => {
+      for (const cookie of [undefined, 'other=1', `x${COOKIE}=v`, 'better-auth.session_token=v']) {
+        const o = web('GET', '/api/owner/me', cookie === undefined ? {} : { cookie })
+        rejected(o, 401, 'unauthenticated')
+      }
+      expect(failures.failed).toEqual([])
+    })
+    it('asks for the session to be looked up once the cookie is there and nothing before it refused', () => {
+      expect(web('GET', '/api/owner/me', { cookie: `other=1; ${SESSION_COOKIE}` })).toEqual({ action: 'session' })
+      expect(web('POST', '/api/owner/callers', { cookie: ` ${COOKIE} =v`, origin: 'https://evil.example' })).toEqual({ action: 'session' })
+      expect(failures.failed).toEqual([])
+    })
+    it('counts a cookie that resolves to no session, and refuses it 401', () => {
+      rejected(web('GET', '/api/owner/me', own(), { session: null }), 401, 'unauthenticated')
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+    it('refuses a write that fails the same-origin rule before checking TOTP', () => {
+      rejected(web('POST', '/api/owner/callers', own({ origin: 'https://evil.example' }), { session: NO_TOTP }), 403, 'bad_origin')
+    })
+    it('refuses every owner route but GET /api/owner/me while TOTP is not enabled', () => {
+      for (const r of OWNER_ROUTES) {
+        const o = web(r.method, concrete(r.path), own(), { session: NO_TOTP })
+        if (r.method === 'GET' && r.path === '/api/owner/me') expect(o).toEqual({ action: 'pass', owner: NO_TOTP })
+        else rejected(o, 403, 'totp_required')
+      }
+    })
+    it('requires a JSON body on a POST or PATCH, after TOTP', () => {
+      rejected(web('POST', '/api/owner/callers', own({ 'content-length': '5', 'content-type': 'text/plain' }), { session: NO_TOTP }), 403, 'totp_required')
+      for (const [method, path] of [['POST', '/api/owner/callers'], ['PATCH', '/api/owner/callers/clr_1'], ['POST', '/api/owner/passthrough']] as const) {
+        rejected(web(method, path, own({ 'content-length': '5', 'content-type': 'text/plain' }), { session: OWNER }), 415, 'invalid')
+        rejected(web(method, path, own({ 'content-length': '5', 'content-type': '' }), { session: OWNER }), 415, 'invalid')
+        pass(web(method, path, own({ 'content-length': '5', 'content-type': 'application/json; charset=utf-8' }), { session: OWNER }))
+      }
+      // No body: nothing to check.
+      pass(web('POST', '/api/owner/callers/clr_1/revoke', { cookie: SESSION_COOKIE, origin: ORIGIN, 'content-length': '0' }, { session: OWNER }))
+    })
+    it('passes every owner route with the owner set', () => {
+      for (const r of OWNER_ROUTES) expect(web(r.method, concrete(r.path), own(), { session: OWNER })).toEqual({ action: 'pass', owner: OWNER })
+      expect(failures.failed).toEqual([])
+    })
+  })
+
+  // A cookie-authenticated write must come from Homeline's own pages, or another site could make the owner's browser send it.
+  describe('the same-origin rule for cookie-authenticated writes', () => {
+    const create = (headers: Record<string, string>) => web('POST', '/api/owner/callers', { 'cookie': SESSION_COOKIE, 'content-type': 'application/json', ...headers }, { session: OWNER })
+    it('refuses a foreign Origin', () => rejected(create({ origin: 'https://evil.example' }), 403, 'bad_origin'))
+    it('compares the whole origin exactly', () => {
+      for (const origin of ['null', 'http://homeline.example.com', 'https://homeline.example.com:444', 'https://homeline.example.com.evil.example', `${ORIGIN}/`, 'HTTPS://HOMELINE.EXAMPLE.COM'])
+        rejected(create({ origin }), 403, 'bad_origin')
+      pass(create({ origin: ORIGIN }))
+    })
+    it('a foreign Origin is not excused by Sec-Fetch-Site', () => rejected(create({ 'origin': 'https://evil.example', 'sec-fetch-site': 'same-origin' }), 403, 'bad_origin'))
+    it('without an Origin, refuses Sec-Fetch-Site cross-site, same-site or none at all', () => {
+      rejected(create({ 'sec-fetch-site': 'cross-site' }), 403, 'bad_origin')
+      rejected(create({ 'sec-fetch-site': 'same-site' }), 403, 'bad_origin')
+      rejected(create({}), 403, 'bad_origin')
+    })
+    it('without an Origin, accepts Sec-Fetch-Site same-origin or none', () => {
+      pass(create({ 'sec-fetch-site': 'same-origin' }))
+      pass(create({ 'sec-fetch-site': 'none' }))
+    })
+    it('applies to PATCH too', () => rejected(web('PATCH', '/api/owner/callers/clr_1', own({ origin: 'https://evil.example' }), { session: OWNER }), 403, 'bad_origin'))
+    // A read has no side effect, so a foreign page gains nothing it could not get by reading the response, which the browser withholds.
+    it('does not apply to a GET', () => {
+      pass(web('GET', '/api/owner/callers', { cookie: SESSION_COOKIE, origin: 'https://evil.example' }, { session: OWNER }))
+      pass(web('GET', '/api/owner/audit', { 'cookie': SESSION_COOKIE, 'sec-fetch-site': 'cross-site' }, { session: OWNER }))
+    })
+  })
+
+  describe('the boundary between keys and the session', () => {
+    it('ignores a session cookie on /api/v1', () => {
+      rejected(web('GET', '/api/v1/me', own(), { session: OWNER }), 401, 'unauthenticated')
+      const o = web('GET', '/api/v1/me', { cookie: SESSION_COOKIE, authorization: `Bearer ${goodKey}` }, { session: OWNER })
+      expect(o).toEqual({ action: 'pass', caller: expect.objectContaining({ name: 'alerts' }) })
+    })
+  })
+
+  describe('gateWithSession', () => {
+    function run(method: string, url: string, headers: Record<string, string>, lookup: () => Promise<OwnerSession | null>, opts: { on?: boolean; client?: string } = {}) {
+      const looked: number[] = []
+      const errors: unknown[] = []
+      const result = gateWithSession(
+        { method, url, routerPath: routerView(url), headers: new Headers(headers), client: opts.client ?? ADDRESS },
+        {
+          ...deps(),
+          webApp: () => (opts.on === false ? null : webApp),
+          onError: err => errors.push(err),
+          lookupSession: () => {
+            looked.push(1)
+            return lookup()
+          },
+        },
+      )
+      return { result, looked, errors }
+    }
+    const found = async () => OWNER
+
+    it('looks the session up only for a listed owner route, with the web app on, after the checks that need no lookup', async () => {
+      const never = [
+        run('GET', '/api/owner/x', own(), found),
+        run('GET', '/api/owner/me', own(), found, { on: false }),
+        run('POST', '/api/auth/sign-out', own(), found),
+        run('GET', '/api/owner/me', own({ authorization: `Bearer ${goodKey}` }), found),
+        run('GET', '/api/owner/me', {}, found),
+        run('GET', '/api/v1/me', own(), found),
+        run('GET', '/api/health', own(), found),
+      ]
+      for (const n of never) {
+        await n.result
+        expect(n.looked).toEqual([])
+      }
+      for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+      const locked = run('GET', '/api/owner/me', own(), found)
+      expect(await locked.result).toMatchObject({ action: 'respond', status: 429 })
+      expect(locked.looked).toEqual([])
+    })
+    it('passes with the owner after one lookup', async () => {
+      const r = run('GET', '/api/owner/me', own(), found)
+      expect(await r.result).toEqual({ action: 'pass', owner: OWNER })
+      expect(r.looked).toEqual([1])
+    })
+    it('answers 401 and counts a failure when the cookie resolves to nobody', async () => {
+      const r = run('GET', '/api/owner/me', own(), async () => null)
+      expect(await r.result).toMatchObject({ action: 'respond', status: 401, body: { error: { code: 'unauthenticated' } } })
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+    // A database fault must not sign the owner out or count against their address.
+    it('answers 503 when the lookup throws, never 401, counts nothing and reports the error', async () => {
+      const boom = Object.assign(new Error('disk I/O error'), { code: 'SQLITE_IOERR' })
+      const r = run('GET', '/api/owner/me', own(), async () => { throw boom })
+      expect(await r.result).toEqual({ action: 'respond', status: 503, headers: {}, body: { error: { code: 'unavailable', message: expect.any(String) } } })
+      expect(r.errors).toEqual([boom])
+      expect(failures.failed).toEqual([])
+      const down = run('GET', '/api/owner/me', own(), async () => { throw new GateUnavailable() })
+      expect(await down.result).toMatchObject({ action: 'respond', status: 503, body: { error: { code: 'unavailable' } } })
+      expect(down.errors).toEqual([])
+    })
+    it('ten unresolvable cookies lock the address out, for keys too; requests with no cookie never do', async () => {
+      for (let i = 0; i < 20; i++) rejected(web('GET', '/api/owner/me', {}, { client: '192.0.2.30' }), 401, 'unauthenticated')
+      pass(gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, '192.0.2.30'))
+      for (let i = 0; i < 10; i++) {
+        const r = run('GET', '/api/owner/me', own(), async () => null)
+        expect(await r.result).toMatchObject({ action: 'respond', status: 401 })
+      }
+      const locked = run('GET', '/api/owner/me', own(), found)
+      expect(await locked.result).toMatchObject({ action: 'respond', status: 429, headers: { 'retry-after': expect.any(String) } })
+      expect(locked.looked).toEqual([])
+      rejected(gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, ADDRESS), 429, 'rate_limited')
+      rejected(web('POST', '/api/auth/sign-in/email', {}), 429, 'rate_limited')
+    })
+    it('maps a refusal after the lookup to its response', async () => {
+      const r = run('POST', '/api/owner/callers', own({ origin: 'https://evil.example' }), found)
+      expect(await r.result).toEqual({ action: 'respond', status: 403, headers: {}, body: { error: { code: 'bad_origin', message: expect.any(String) } } })
+    })
   })
 })

@@ -11,9 +11,47 @@ export const MAX_BODY_BYTES = 262_144
  * percent-decoded); anything from a `?` on is ignored.
  */
 export interface GateRequest { method: string; url: string; routerPath: string; headers: Headers; client: string | null }
+/** The signed-in owner, as the session cookie resolves. */
+export interface OwnerSession { userId: string; email: string; totpEnabled: boolean }
+/** What the gate needs to know about the web app when it is on. */
+export interface WebApp {
+  /** The origin of HOMELINE_BASE_URL: a cookie-authenticated write must come from it. */
+  origin: string
+  /** The name of the cookie the auth instance reads the session from. */
+  sessionCookie: string
+}
+
 export type GateOutcome =
-  | { action: 'pass'; caller?: Caller }
+  | { action: 'pass'; caller?: Caller; owner?: OwnerSession }
   | { action: 'reject'; status: number; code: string; message: string; headers?: Record<string, string> }
+  /** An owner route has passed every check that needs no session: look the session up and run the gate again with it. */
+  | { action: 'session' }
+
+/** The sign-in routes of better-auth that anyone may reach while the web app is on. Every other path under /api/auth is refused. */
+export const AUTH_ROUTES: ReadonlyArray<{ method: 'GET' | 'POST'; path: string }> = [
+  { method: 'POST', path: '/api/auth/sign-in/email' },
+  { method: 'POST', path: '/api/auth/sign-out' },
+  { method: 'GET', path: '/api/auth/get-session' },
+  { method: 'POST', path: '/api/auth/two-factor/enable' },
+  { method: 'POST', path: '/api/auth/two-factor/verify-totp' },
+  { method: 'POST', path: '/api/auth/two-factor/verify-backup-code' },
+  { method: 'POST', path: '/api/auth/change-password' },
+]
+
+/** The owner's routes, by method and shape. A segment starting with `:` stands for exactly one path segment. */
+export const OWNER_ROUTES: ReadonlyArray<{ method: 'GET' | 'POST' | 'PATCH'; path: string }> = [
+  { method: 'GET', path: '/api/owner/me' },
+  { method: 'GET', path: '/api/owner/callers' },
+  { method: 'POST', path: '/api/owner/callers' },
+  { method: 'PATCH', path: '/api/owner/callers/:id' },
+  { method: 'POST', path: '/api/owner/callers/:id/revoke' },
+  { method: 'GET', path: '/api/owner/audit' },
+  { method: 'GET', path: '/api/owner/status' },
+  { method: 'POST', path: '/api/owner/passthrough' },
+]
+
+/** The one owner route open before TOTP is enabled, so the pages can tell the owner to enrol. */
+const BEFORE_TOTP = { method: 'GET', path: '/api/owner/me' }
 
 /** Query parameter names that look like a credential, compared in lower case. */
 const CREDENTIAL_PARAMS = new Set(['key', 'api_key', 'apikey', 'token', 'access_token', 'password', 'authorization'])
@@ -62,6 +100,46 @@ function isWellFormed(raw: string, routerPath: string): boolean {
   return raw.split('/').slice(1).every(segment => segment !== '' && segment !== '.' && segment !== '..')
 }
 
+/** Which web-app family a path (without its query) belongs to, read exactly as the router reads it, case included; or null. */
+export function webAppFamily(path: string): 'auth' | 'owner' | null {
+  if (path === '/api/auth' || path.startsWith('/api/auth/')) return 'auth'
+  if (path === '/api/owner' || path.startsWith('/api/owner/')) return 'owner'
+  return null
+}
+
+/** True when `path` matches the route `pattern`, where a `:name` segment matches any one segment. */
+function matchesShape(pattern: string, path: string): boolean {
+  const want = pattern.split('/')
+  const got = path.split('/')
+  return want.length === got.length && want.every((segment, i) => segment.startsWith(':') || segment === got[i])
+}
+
+/** True when the Cookie header carries a cookie named `name`, whatever its value; names are trimmed, as better-auth reads them. */
+function hasCookie(headers: Headers, name: string): boolean {
+  const cookie = headers.get('cookie')
+  if (cookie === null) return false
+  return cookie.split(';').some((pair) => {
+    const eq = pair.indexOf('=')
+    return eq !== -1 && pair.slice(0, eq).trim() === name
+  })
+}
+
+/** Homeline's same-origin rule for a cookie-authenticated write: Origin equal to the web app's, or, with no Origin, Sec-Fetch-Site same-origin or none. */
+function isSameOrigin(headers: Headers, origin: string): boolean {
+  const sent = headers.get('origin')
+  if (sent !== null) return sent === origin
+  const site = headers.get('sec-fetch-site')
+  return site === 'same-origin' || site === 'none'
+}
+
+/** True when a body announced by Content-Length is anything but JSON. */
+function isNonJsonBody(headers: Headers): boolean {
+  const length = headers.get('content-length')
+  if (length === null || Number(length) === 0) return false
+  const type = (headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+  return type !== 'application/json'
+}
+
 function isKnownRoute(method: string, path: string): boolean {
   if (method === 'POST' && path === '/api/v1/messages') return true
   if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events' || path === '/api/v1/chats')) return true
@@ -71,13 +149,23 @@ function isKnownRoute(method: string, path: string): boolean {
 }
 
 /** Decides whether an HTTP request may reach a route. Pure: the framework adapter is server/middleware/gate.ts. */
-/** What the gate needs besides the request: key lookup, both limiters, the time in milliseconds, and a hook for the first refusal of a window. */
+/**
+ * What the gate needs besides the request: key lookup, both limiters, the time in milliseconds, a hook for the first
+ * refusal of a window, and, for the web app's routes, the web app and the session.
+ */
 export interface GateDeps {
   authenticate(key: string): Caller | null
   failures: FailureLimiter
   requests: RequestLimiter
   now: number
   onLimited(caller: Caller): void
+  /**
+   * The web app, or null when it is off. Asked only for a listed /api/auth or /api/owner route; throws GateUnavailable
+   * when the core is not available. Without it the web app counts as off.
+   */
+  webApp?(): WebApp | null
+  /** The owner the session cookie resolves to, or null for none. Absent until it has been looked up (see the `session` outcome). */
+  session?: OwnerSession | null
 }
 
 export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
@@ -111,6 +199,10 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 
   // 3. Health needs no credential.
   if ((method === 'GET' || method === 'HEAD') && path === '/api/health') return { action: 'pass' }
+
+  // 3a. The web app's routes: the sign-in routes and the owner's API.
+  const family = webAppFamily(path)
+  if (family !== null) return webAppGate(req, method, path, family, deps)
 
   // 4. Unknown routes are refused before any credential is looked at.
   if (!isKnownRoute(method, path)) return reject(404, 'not_found', 'No such route.')
@@ -154,11 +246,52 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
   return { action: 'pass', caller }
 }
 
+/** The rules for /api/auth and /api/owner, in order. Steps 0 to 2 of runGate have already run. */
+function webAppGate(req: GateRequest, method: string, path: string, family: 'auth' | 'owner', deps: GateDeps): GateOutcome {
+  // 1. Only the listed routes, before anything is looked up.
+  const listed = family === 'auth'
+    ? AUTH_ROUTES.some(r => r.method === method && r.path === path)
+    : OWNER_ROUTES.some(r => r.method === method && matchesShape(r.path, path))
+  if (!listed) return reject(404, 'not_found', 'No such route.')
+
+  // 2. The web app is on.
+  const webApp = deps.webApp?.() ?? null
+  if (webApp === null) return reject(503, 'web_app_disabled', 'The web app is off: set HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET to turn it on.')
+
+  const client = req.client ?? UNKNOWN_CLIENT
+  const lockedOut = (): GateOutcome | null => {
+    const allowed = deps.failures.check(client)
+    return allowed.ok ? null : reject(429, 'rate_limited', 'Too many failed credentials from this address.', { 'retry-after': String(allowed.retryAfterSeconds) })
+  }
+
+  // 3. The sign-in routes: better-auth applies its own limit and origin check.
+  if (family === 'auth') return lockedOut() ?? { action: 'pass' }
+
+  // 4. The owner's API, by the owner's session only.
+  if (req.headers.has('authorization')) return reject(403, 'owner_session_required', 'The owner API takes the owner\'s signed-in session, not a key.')
+  const locked = lockedOut()
+  if (locked) return locked
+  // A missing cookie is not counted as a failure.
+  if (!hasCookie(req.headers, webApp.sessionCookie)) return reject(401, 'unauthenticated', 'Sign in first.')
+  if (deps.session === undefined) return { action: 'session' }
+  if (deps.session === null) {
+    deps.failures.fail(client)
+    return reject(401, 'unauthenticated', 'The session is not valid; sign in again.')
+  }
+  if (method !== 'GET' && !isSameOrigin(req.headers, webApp.origin)) return reject(403, 'bad_origin', 'A change must come from Homeline\'s own pages.')
+  if (!deps.session.totpEnabled && !(method === BEFORE_TOTP.method && path === BEFORE_TOTP.path)) {
+    return reject(403, 'totp_required', 'Set up a second factor (TOTP) before anything else.')
+  }
+  if ((method === 'POST' || method === 'PATCH') && isNonJsonBody(req.headers)) return reject(415, 'invalid', 'The request body must be application/json.')
+  return { action: 'pass', owner: deps.session }
+}
+
 /** Thrown by `authenticate` when the core is not available; answered as 503. */
 export class GateUnavailable extends Error {}
 
 export type GateResponse =
-  | { action: 'pass'; caller?: Caller }
+  | { action: 'pass'; caller?: Caller; owner?: OwnerSession }
+  | { action: 'session' }
   | { action: 'respond'; status: number; headers: Record<string, string>; body: { error: { code: string; message: string } } }
 
 /**
@@ -178,7 +311,32 @@ export function gateResponse(
     deps.onError(err)
     return { action: 'respond', status: 500, headers: {}, body: errorBody('internal', 'Internal error') }
   }
-  if (outcome.action === 'pass') return outcome
+  if (outcome.action !== 'reject') return outcome
   return { action: 'respond', status: outcome.status, headers: outcome.headers ?? {}, body: errorBody(outcome.code, outcome.message) }
+}
+
+/**
+ * gateResponse, with the owner's session looked up when the gate asks for it, and the gate run again with the result.
+ * `lookupSession` is called at most once, and only then. A lookup that throws (the database is unavailable) answers
+ * 503: it must neither sign the owner out nor count against the address. An error other than GateUnavailable goes to `onError`.
+ */
+export async function gateWithSession(
+  req: GateRequest,
+  deps: GateDeps & { onError(err: unknown): void; lookupSession(): Promise<OwnerSession | null> },
+): Promise<Exclude<GateResponse, { action: 'session' }>> {
+  const first = gateResponse(req, deps)
+  if (first.action !== 'session') return first
+  let session: OwnerSession | null
+  try {
+    session = await deps.lookupSession()
+  }
+  catch (err) {
+    if (!(err instanceof GateUnavailable)) deps.onError(err)
+    return { action: 'respond', status: 503, headers: {}, body: errorBody('unavailable', 'Homeline is not available.') }
+  }
+  const second = gateResponse(req, { ...deps, session })
+  // With the session given, the gate never asks for it again.
+  if (second.action === 'session') throw new Error('the gate asked for the session twice')
+  return second
 }
 
