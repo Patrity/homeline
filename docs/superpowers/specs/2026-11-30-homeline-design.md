@@ -1,0 +1,479 @@
+# Homeline design
+
+Status: approved by the maintainer on 2026-11-30.
+
+This document describes the first version of Homeline. It is written so that someone who was not in the design discussion can plan the build from it. Anything marked **builder's choice** is left open on purpose.
+
+## What Homeline is
+
+Homeline is a small service that runs on a Mac next to [BlueBubbles Server](https://github.com/BlueBubblesApp/bluebubbles-server). It is the one thing on that Mac that holds the BlueBubbles password. Everything else that wants to use iMessage (a shell script, a monitoring service, an AI agent) talks to Homeline with its own credential, and Homeline decides what that caller may do.
+
+It has three faces on one port:
+
+- a REST API with a separate key for each caller;
+- a web app for the owner, to manage keys, read the audit log and use the same messaging functions;
+- an MCP endpoint, so agents such as Claude can use it.
+
+## Why
+
+BlueBubbles has one password. Whoever holds it can read every conversation and send to anyone, and BlueBubbles keeps no record of who called it. In practice the password ends up copied into every script and service that sends a text, and BlueBubbles requires it in the URL of every request, where proxies and logs record it.
+
+That leaves four problems, and Homeline exists to solve them:
+
+1. **Access is all or nothing.** A script that sends one alert to one person holds the same power as the owner.
+2. **Nothing is recorded.** There is no way to see which caller sent what.
+3. **Inbound has one consumer.** If two services both listen to BlueBubbles, both act on the same message.
+4. **Every new integration re-learns BlueBubbles.** Each one rediscovers the raw API and its traps.
+
+## Goals
+
+- A caller gets only the access it needs: what it may do, whom it may talk to, how much, and for how long.
+- A new credential can do nothing until the owner grants something.
+- Sending one message is one HTTP request with one header.
+- Every authenticated action is recorded and the owner can read the record.
+- One listener receives inbound from BlueBubbles, and callers read inbound from Homeline.
+- An agent connected over MCP has the same limits as any other caller.
+- The service is safe to put on the internet with no other login in front of it.
+- Nothing in the code assumes a particular host, port, path, domain or proxy.
+
+## Non-goals for the first version
+
+- An installer, a setup wizard, or onboarding documentation.
+- A mode that works without BlueBubbles' Private API.
+- A backend other than BlueBubbles.
+- More than one owner, or tenants.
+- Outbound webhooks or a streaming feed for inbound events.
+- Edit, unsend, message effects, group management, scheduled messages, contacts, FaceTime or Find My through the curated API. (The owner can still reach them through the raw pass-through described below.)
+- Holding a message for the owner's approval before it is sent.
+- Limits finer than the ones listed under "Callers and limits".
+
+## Anti-goals
+
+These would make Homeline a failure even if it worked.
+
+- **A pass-through for service keys.** A key must never reach a BlueBubbles route that Homeline does not understand, because Homeline cannot apply a recipient list to a route it cannot interpret.
+- **A secret in a URL.** No credential of Homeline's is accepted from a query string or a path, and Homeline's own documentation never shows one there.
+- **A second copy of the owner's conversations.** Homeline's database is an index of messages plus a record of what callers asked to send. It does not store the text of inbound messages.
+- **A limit that can be sidestepped.** If two ways of naming the same person or chat exist, the recipient list must treat them as the same.
+- **Treating message text as instructions.** Inbound text is untrusted data everywhere, including in what is returned to agents.
+
+## Constraints
+
+- **BlueBubbles' extension points are its REST API, its webhooks and its Socket.IO feed.** It has no plugin system.
+- **BlueBubbles authenticates with one password sent as a query parameter**, on REST and on the socket handshake. Homeline therefore talks to it over the loopback interface by default, and warns at startup if the configured BlueBubbles address is neither loopback nor HTTPS.
+- **The first version requires the Private API** (which requires System Integrity Protection to be disabled on the Mac). Tapbacks, typing, read state and fast, confirmed sends depend on it.
+- **Homeline supports BlueBubbles 1.9.12 and later**, and is built and tested against 1.9.12. Earlier versions differ in ways that matter: on 1.9.9 the call that stops a typing indicator starts one, and chat identifiers are not resolved across service prefixes. When Homeline finds an older server it does not send, read or record inbound. It answers messaging calls with a clear error and shows the reason on the Status screen.
+- **From 1.9.10, BlueBubbles refuses webhooks registered through its API that point at local addresses** unless a setting is changed. This is one reason Homeline uses the socket feed for inbound.
+- **The Private API helper's local port is unauthenticated** ([BlueBubbles issue #864](https://github.com/BlueBubblesApp/bluebubbles-server/issues/864)). Any process on the same Mac can interfere with it. Homeline cannot fix this and documents it as a known risk.
+- **Homeline may share a small Mac with other services.** It should run in a few hundred megabytes and as one process.
+- **Messages are real and reach real people.** Automated tests never send through a real BlueBubbles server unless a test recipient is configured, and then only to that recipient.
+- **The repository is public.** Examples use placeholders such as `example.com`, `+15555550100` and `192.0.2.10`.
+
+## Approaches considered
+
+Five ways of sitting on BlueBubbles were considered. Two were dropped early:
+
+- **Use the Messages database or a command-line tool directly, without BlueBubbles.** BlueBubbles is a decided dependency, and a mode without the Private API is not in the first version.
+- **A thin authenticating proxy over BlueBubbles' own routes.** This is the pass-through named under anti-goals.
+
+Three were compared.
+
+| | 1. Separate service, BlueBubbles-shaped inside | 2. Separate service with one narrow seam | 3. Fork of BlueBubbles Server |
+|---|---|---|---|
+| What it is | Homeline's code uses BlueBubbles' message objects and chat identifiers throughout | One module holds every BlueBubbles call behind a small set of operations; the rest of Homeline uses its own types | Keys, limits and audit are built into the Electron app |
+| Cost now | Lowest | Slightly more: a mapping layer | Highest: owning an Electron build, code signing and the helper |
+| BlueBubbles upgrades | Version quirks leak into every caller of the client | Quirks stay in one module | Every upstream release is a merge |
+| Tests without real sends | Need a fake BlueBubbles HTTP server | A fake behind the seam, in-process | Hard |
+| Fixes the unauthenticated helper port | No | No | It could |
+| Another backend later | A rewrite | Possible, not promised | No |
+
+**Chosen: 2.** The seam costs little, because the tests need a fake in any case and the version differences need one home. A fork was rejected because it means maintaining an Electron application and losing the upstream signed build, in exchange for a fix to one local-only risk.
+
+Two limits keep approach 2 from growing:
+
+- There is one backend. No second implementation, no plugin loading and no capability negotiation are built.
+- The seam is named for what Homeline needs. It is not designed to be general, and this document promises no backend other than BlueBubbles.
+
+## Design
+
+### Shape
+
+Homeline is **one process**: a Nuxt application whose server (Nitro) serves the REST API, the web app and the MCP endpoint, and also holds the connection to BlueBubbles, the send queue and the timers.
+
+One process was chosen over a web app plus a daemon because nothing needs to survive a restart of the web app as long as two things are durable: the send queue and the inbound cursor. Both live in SQLite. A restart then delays work and loses none. Two costs are accepted:
+
+- A request that arrives during a restart is refused, so callers should retry once.
+- A fault in the web app can take the send path down until the process supervisor restarts it.
+
+```
+  scripts, services            agents (MCP)            owner's browser
+        |  key                   |  key or OAuth            |  session + TOTP
+        v                        v                          v
+  +---------------------------------------------------------------+
+  |  Homeline (one process)                                       |
+  |   REST  /api/v1      MCP  /api/mcp      web app               |
+  |   ---------------------------------------------------------   |
+  |   core (imports nothing from Nuxt)                            |
+  |     callers and limits | send queue | inbound | audit         |
+  |     BlueBubbles module (the seam)                             |
+  |   SQLite                                                      |
+  +---------------------------------------------------------------+
+        |  REST (password)            ^  Socket.IO events
+        v                             |
+  +---------------------------------------------------------------+
+  |  BlueBubbles Server (loopback only)                           |
+  +---------------------------------------------------------------+
+```
+
+The **core** (callers and limits, the send queue, inbound handling, the audit log and the BlueBubbles module) lives in a folder that imports nothing from Nuxt or Nitro. REST routes, MCP tools and the web app's server routes are thin adapters that call the same core functions. This is what makes limits enforceable in one place, and it keeps a later split into two processes a deployment change.
+
+**Storage is SQLite**, one file in a configured data directory. It suits a single-owner service on one machine and needs no database server.
+
+**Stack.** Nuxt 4, better-auth (current release) for the owner's sign-in, TOTP, API keys and OAuth, an ORM with a SQLite driver, and Node 22 LTS. Which SQLite driver and ORM is the **builder's choice**.
+
+### The BlueBubbles module
+
+Every call to BlueBubbles goes through one module. Nothing outside it knows a BlueBubbles route, a chat GUID format or the password.
+
+Its operations:
+
+| Operation | Purpose |
+|---|---|
+| `info` | Server version, whether the Private API is enabled and its helper connected, the detected iMessage identity |
+| `sendText`, `sendAttachment` | Send to a chat, with a client-supplied temporary identifier |
+| `react` | Add or remove a tapback |
+| `setTyping`, `markRead` | Presence |
+| `listChats`, `listMessages`, `getMessage` | Reads |
+| `downloadAttachment` | Fetch an attachment's bytes and type |
+| `messagesSince` | Messages after a point in time, oldest first, for the catch-up scan |
+| `subscribe` | The live event feed |
+| `raw` | Forward an arbitrary request, for the owner's pass-through only |
+
+Rules for the module:
+
+- It converts BlueBubbles' objects into Homeline's own types on the way out, and Homeline's addresses and chat references into BlueBubbles' identifiers on the way in.
+- Version differences are handled here and nowhere else.
+- It reports errors as retryable or not. A timeout is reported as *ambiguous*: the request may have been acted on.
+- A fake implementation with the same interface exists for tests and local development.
+
+### Callers and limits
+
+A **caller** is anything that acts through Homeline. There are three kinds:
+
+- a **service key**, created by the owner in the web app;
+- an **OAuth connection**, created when the owner approves an MCP client on the consent screen;
+- the **owner**, signed in to the web app.
+
+Keys and connections are the same thing inside Homeline and carry the same four limits. A new one has none of them granted, so it can do nothing.
+
+**1. What it may do.** Five permissions, each off by default.
+
+| Permission | Allows |
+|---|---|
+| `send` | Send text and attachments |
+| `react` | Add and remove tapbacks |
+| `presence` | Show a typing indicator, mark a chat read |
+| `read` | List its chats, read their messages, download attachments |
+| `events` | Receive inbound events for its chats |
+
+**2. Whom it may talk to.** One list of people, by phone number or email address, plus group chats by chat ID. The same list governs sending, reading and events.
+
+- A service key may be set to "anyone" as an explicit choice, with a warning in the UI.
+- **An OAuth connection can never be set to "anyone".** An agent that can read messages can be told what to do by a message. With a fixed list, the worst an injected instruction can do is text someone already on it.
+- **A key set to "anyone" may hold the sending permissions (`send`, `react`, `presence`) or the reading permissions (`read`, `events`), but not both.** The danger above comes from reading and sending together, whichever credential or protocol the agent uses, and a service key works on the MCP endpoint too. A script that only sends cannot be steered by a message, so "anyone" stays available to it.
+- Addresses are normalised before matching: phone numbers to E.164, email addresses to lower case. A chat is matched by the people in it, not by the service prefix in its identifier, so naming the same direct chat another way does not get around the list.
+- A group is its own entry. Being allowed to message a person does not allow a group that person is in.
+- The first version sends over iMessage only. It does not fall back to SMS.
+
+**3. How much.** A per-minute rate, a daily cap and a maximum message length, set per caller.
+
+- The daily cap counts messages and tapbacks accepted in a calendar day in the server's time zone.
+- The per-minute rate counts everything that reaches a person's phone: messages, tapbacks, typing and mark-as-read calls.
+- Refused requests and idempotent replays do not count.
+- Reads and event reads are not counted against these. A separate, generous per-caller request limit protects the service itself; its size is the **builder's choice**.
+
+**4. How long.** An optional expiry date. The owner can revoke a caller at any time. Revocation takes effect on the caller's next request and on any of its messages still in the queue.
+
+A caller may also have an optional **text prefix**, off by default, which Homeline puts in front of every message it sends. It lets a person tell senders apart when several callers write into the same chat.
+
+**Whole-thread reading.** A caller with `read` sees the whole thread of each chat on its list, including messages sent by other callers. Each message that was sent through Homeline is labelled with the caller that sent it. The chat is the boundary, not the caller. This was chosen over showing a caller only its own messages, because tapbacks and replies point at messages other callers sent, and an agent needs that context to understand a reply.
+
+**Refusals are explicit and recorded.** A blocked recipient or a missing permission returns 403 with the reason. A cap returns 429 with a `Retry-After` header. Both are written to the audit log.
+
+**The owner** acts through the same core functions as a caller with every permission and no recipient list, and is audited the same way.
+
+### Sending
+
+`POST /api/v1/messages` does the following, in order:
+
+1. Authenticate the caller.
+2. Look up the idempotency key if one was sent. If this caller has used it before with the same body, return the original message and stop: the replay is not checked or counted again, and it is noted in the audit log.
+3. Check the permission, the recipient list, the caps and the length.
+4. Write the audit entry, including the text.
+5. Put the message in the durable queue.
+6. Try to send it immediately, waiting a few seconds for BlueBubbles.
+7. Answer `sent` if BlueBubbles accepted it in that time, and `queued` otherwise.
+
+**A send is accepted and retried, with an expiry.** This was chosen over failing fast, because many callers are simple scripts that will not retry on their own. A queued message is retried with backoff until it expires. The default expiry is one hour. A caller can set a different one per message, up to a configured maximum of 24 hours. The expiry stops a backlog of stale messages arriving after a long outage.
+
+Message status:
+
+| Status | Meaning |
+|---|---|
+| `queued` | Accepted by Homeline, not yet accepted by BlueBubbles |
+| `sent` | Accepted by BlueBubbles |
+| `delivered` | BlueBubbles reported delivery to the recipient's device |
+| `failed` | Will not be sent; carries a reason, such as a rejection by BlueBubbles or `expired` |
+
+Behaviour the builder must keep:
+
+- **Limits are checked again before every attempt.** If the caller has been revoked or has expired, or the recipient is no longer on its list, a queued message fails with that reason and is not sent. Caps are counted once, when the message is accepted.
+- **"BlueBubbles is down" includes "the Private API helper is not connected".** The message stays queued and is retried.
+- **Messages to one chat go out in the order they were accepted.** Only one send per chat is in flight at a time. Different chats do not wait for each other.
+- **A retry must not send twice.** Each message keeps one temporary identifier for all its attempts. After an ambiguous outcome, Homeline looks for the message in BlueBubbles before it sends again: the feed echoes the temporary identifier, and the chat can be searched for the caller's text since the first attempt.
+- **Delivery comes from the feed.** BlueBubbles emits an update when a message is delivered, and Homeline moves the message to `delivered`.
+- **Errors BlueBubbles reports as final are final.** They fail the message at once and are not retried.
+- **The queue survives a restart.** A message that was mid-send when the process stopped is treated as an ambiguous outcome.
+
+An `Idempotency-Key` header makes a caller's own retries safe. The same key with the same body returns the original message. The same key with a different body returns 409. Keys are remembered per caller for 24 hours.
+
+Attachments are sent as a multipart upload to the same route. They are size-capped by configuration, held on disk until the message is sent or fails, and then deleted.
+
+The backoff schedule, the immediate-wait time and the default attachment cap are the **builder's choice**.
+
+### Inbound
+
+Homeline connects to BlueBubbles' Socket.IO feed as a client. It does not register a webhook. This was chosen because it changes nothing in BlueBubbles' configuration, it is unaffected by the restriction on local webhooks, and it lets Homeline run beside an existing webhook consumer while that consumer is being replaced. The feed and the webhooks carry the same events: BlueBubbles emits each event to both from one function.
+
+**Each event is a doorbell.** Homeline does not trust the event's payload. It reads the message again from BlueBubbles by its identifier and uses that. An event for a message that is not in the Messages database is dropped.
+
+**A catch-up scan covers missed events.** On a timer and after every reconnect, Homeline asks BlueBubbles for messages since its stored cursor, with an overlap, and runs them through the same handling. On first start the cursor begins at the present, so old messages are not replayed. There is a limit to how far back a scan reaches after a long outage.
+
+**Every message is handled once.** BlueBubbles can emit the same new message twice. Handling is keyed on the message identifier with a uniqueness constraint, so the feed and the scan cannot both record it.
+
+What happens to a message that arrives:
+
+| The message is | Homeline does |
+|---|---|
+| One Homeline sent | Updates that message's status. No event. |
+| From the account's owner but not sent through Homeline (typed on the Mac, or sent by another tool) | Nothing is recorded. It appears in threads, labelled as sent outside Homeline. |
+| From someone else | Writes an event to the log. |
+| A tapback from someone else | Writes an event that names the target message and, if Homeline sent the target, the caller that sent it. |
+
+**The event log.** Each event gets a sequence number. The log holds identifiers and times, not text. When a caller reads an event, Homeline fetches the text from BlueBubbles at that moment. If BlueBubbles cannot be reached, the read fails with 503 and the caller's cursor does not move.
+
+Events in the first version: a new message, a tapback added or removed, and a change of delivery or read status for the caller's own sends. Typing indicators are not events.
+
+**Reading events.** `GET /api/v1/events?after=<sequence>&wait=<seconds>` returns the events after that sequence number that the caller may see. With `wait`, the request stays open for up to that long until an event arrives. This is the only way to receive inbound in the first version. It was chosen over outbound webhooks because the subscriber needs no reachable address, and webhooks bring a retry queue, signing and the need to stop a caller pointing Homeline at internal addresses. Webhooks can be added later over the same log.
+
+**Delivery is at least once.** Homeline stores, for each caller, the highest `after` that caller has sent. Sending `after=N` is the caller's acknowledgement that it has handled everything up to N. A call without `after` returns events from the stored position. A response that was lost is therefore delivered again, and nothing is skipped. Every event carries its sequence number so a caller can discard repeats, and every response carries the value to send as `after` next time.
+
+**Who receives what.** Every caller with `events` whose list includes the chat receives every inbound message in it. Homeline does not enforce a single responder per chat. Two things help prevent two services answering the same message: the event names the caller that sent the message it points at, and the web app warns when two callers hold `events` on the same chat.
+
+**Messages nobody is subscribed to** stay in the log for the retention period, 30 days by default, and are visible to the owner in the web app. A caller granted `events` later starts from the present, or from an older sequence number within retention if it asks for one.
+
+### REST API
+
+All routes are under `/api/v1`. Credentials go in `Authorization: Bearer <key>`.
+
+| Route | Needs | Does |
+|---|---|---|
+| `POST /messages` | `send` | Send text or an attachment |
+| `GET /messages/{id}` | `send` or `read` | A message and its status |
+| `POST /messages/{id}/reactions` | `react` | Add a tapback |
+| `DELETE /messages/{id}/reactions/{type}` | `react` | Remove a tapback |
+| `GET /chats` | `read` | The chats on the caller's list |
+| `GET /chats/{id}/messages` | `read` | The thread, newest first, paged |
+| `GET /attachments/{id}` | `read` | An attachment's bytes |
+| `POST /chats/{id}/typing` | `presence` | Start or stop the typing indicator |
+| `POST /chats/{id}/read` | `presence` | Mark the chat read |
+| `GET /events` | `events` | Inbound events, with long-poll |
+| `GET /me` | none | What this caller may do, whom it may talk to, and its usage today |
+
+The smallest useful call:
+
+```
+curl -fsS https://homeline.example.com/api/v1/messages \
+  -H "Authorization: Bearer $HOMELINE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"to":"+15555550100","text":"The backup finished."}'
+```
+
+Conventions:
+
+- `to` is an address for a direct chat, or a chat ID for a group. Callers never build a BlueBubbles identifier.
+- Message, chat and attachment IDs are opaque strings issued by Homeline. A queued message has an ID before BlueBubbles knows about it. Their encoding is the **builder's choice**.
+- Errors are JSON: `{"error": {"code": "...", "message": "..."}}`.
+- `GET /api/health` is unauthenticated and returns only whether the process is up.
+- Tapback types are `love`, `like`, `dislike`, `laugh`, `emphasize` and `question`.
+
+### MCP
+
+The MCP endpoint is at `/api/mcp`. It accepts two credentials:
+
+- **A service key** as a bearer header, for agents and command-line clients that can be configured with a header.
+- **An OAuth access token**, for clients that connect through a browser sign-in, such as a hosted assistant's connector.
+
+Both resolve to a caller with limits, and both get the same tools.
+
+| Tool | Needs | Does |
+|---|---|---|
+| `whoami` | none | What this connection may do, whom it may message, usage today |
+| `send_message` | `send` | Send a text |
+| `list_chats` | `read` | The chats on the list |
+| `read_messages` | `read` | A thread |
+| `react` | `react` | Add or remove a tapback |
+| `check_inbox` | `events` | Events since the cursor, with an optional wait. Takes an optional `after` and returns the value to pass next time, as the REST route does |
+
+Attachments, typing and mark-as-read are not offered over MCP in the first version. The raw pass-through is never offered over MCP.
+
+**OAuth and limits.** The five permissions are OAuth scopes. When a client asks to connect, the owner sees Homeline's own consent screen and chooses the permissions, the recipient list and the caps for that connection.
+
+```
+Claude wants to connect to Homeline
+
+  May        [x] send   [ ] react   [ ] read   [ ] events
+  Talk to    +15555550100
+  Limits     20 a day · 5 a minute
+
+  [ Deny ]   [ Allow ]
+```
+
+- `read` and `events` are unticked by default.
+- The recipient list cannot be "anyone".
+- The scopes are in the token. The permissions, the recipient list and the caps are also in Homeline's own record for that client, and Homeline checks that record on every call.
+- **The record is authoritative.** A call is allowed only if its permission is in both the token and the record. The owner can remove a permission or revoke the connection in the web app, and that takes effect at once, even though an access token that has already been issued stays valid for its lifetime. Adding a permission the token does not carry requires the client to connect again.
+- A client that has registered but has no approved record can do nothing.
+
+**Reducing the risk of injected instructions.** Message text is returned in a field marked as untrusted content from a third party, never mixed into tool descriptions or instructions. Tools that send are annotated as not read-only, so clients ask the user before calling them.
+
+**Not yet proven.** better-auth's MCP and OAuth provider support is documented to provide custom scopes, a consent page that can grant a subset of them, and a request handler that fits a Nitro route. It has not been run for this design. Two things are unknown: whether it works on SQLite, and which client registration method the target MCP clients use (dynamic registration or client metadata documents; better-auth supports both and enables neither by default). **The first task on this part of the build is to prove OAuth MCP end to end against a local instance.** If it does not fit, MCP by service key is unaffected and only browser-based connectors wait.
+
+### Web app
+
+The web app is for the owner. It is plain and functional; its layout is the **builder's choice**. Screens:
+
+| Screen | Purpose |
+|---|---|
+| Sign in, TOTP setup | The only way in |
+| Keys and connections | List, create, edit limits, revoke. A new key is shown once |
+| Audit | Every recorded action, filterable by caller |
+| Messages | Chat list, a thread with each message labelled by sender, a send box, tapbacks |
+| Status | BlueBubbles version, Private API state, feed connected or not, queue depth, last event, last backup |
+| Raw | A console for the pass-through |
+
+```
+Keys and connections                                        [ New key ]
+
+  Name            May            Talk to        Today     Last used
+  pool-alerts     send           +1555…0100     3 / 30    2 min ago
+  house-agent     send read      +1555…0100     11 / 50   just now     ! shares events
+                  react events
+  Claude (OAuth)  send           +1555…0100     0 / 20    yesterday
+```
+
+The Messages screen uses the same core functions as every other caller. It is deliberately simple: Homeline is not trying to be a full Messages client.
+
+### Owner pass-through
+
+The owner can send any request to BlueBubbles' own API through Homeline, which adds the password on the server side. This keeps every BlueBubbles capability reachable without widening what a key can do.
+
+- It requires the owner's signed-in session. A service key or an OAuth token is refused.
+- It is not offered over MCP.
+- Each call is recorded in the audit log with its method, path and status.
+
+### Authentication and the public edge
+
+Homeline is built to be reachable from the internet with no other login in front of it. Its own authentication is the only gate.
+
+- **Keys** are accepted only from the `Authorization` header. A request that carries a credential in the query string is rejected. Keys are stored hashed and shown once.
+- **Sign-up is closed.** The single owner account is created by a command run in a terminal, which prints a one-time password and refuses to run when its output is not a terminal.
+- **The owner must enrol TOTP** before the web app will do anything else.
+- **Failed credentials are counted per client address** and locked out after repeated failures. A request with no credential is a plain 401 and is not counted. A lockout refusal does not extend the lockout.
+- **The client address comes from a configured list of trusted proxies.** With none configured, forwarded headers are ignored.
+- **Cookie-authenticated writes must come from Homeline's own origin.**
+- **Request bodies are size-capped from the headers** before anything reads them.
+- **Unknown API paths are refused before any credential lookup**, so no path offers an uncounted guess.
+- **By default Homeline listens on the loopback interface only.** Exposing it is a deliberate configuration change.
+- **BlueBubbles stays private.** Documentation tells people to keep its port off the network and never to publish it.
+
+Everything, including key management and the pass-through, is reachable wherever Homeline is reachable, behind the password and TOTP. Restricting owner functions to listed networks was considered and not chosen: the OAuth sign-in and consent pages have to be public for browser-based connectors, and revoking a key from anywhere matters most when something has gone wrong.
+
+### Audit log
+
+Every authenticated action is recorded: who (key, connection or owner), what, to whom, when, the result and the client address.
+
+- It covers sends, tapbacks, presence calls, reads, event reads, refusals with their reason, sign-ins, consents, pass-through calls, and every creation, change and revocation of a caller.
+- **It keeps the text of what callers asked to send.** A refused or expired message never reaches BlueBubbles, so the log is the only place its text can exist, and that is the case where the owner most needs to see it.
+- **It does not keep inbound text or the content of reads.** A read is recorded as "caller X read chat Y".
+- It is append-only. Nothing edits or deletes an entry. Entries leave only by retention, 90 days by default.
+- The label on a sent message ("sent by caller X") is kept for as long as its audit entry.
+
+### Data and backup
+
+- The database holds callers and their limits, hashed keys, the owner's account and sessions, OAuth clients and grants, the send queue, the event log (identifiers only), the audit log, and idempotency keys.
+- The BlueBubbles password is never written to the database. It comes from configuration.
+- Homeline writes a consistent copy of its database to a configured folder on a schedule and keeps the last few. Moving that folder off the machine is the deployment's job.
+- Retention is enforced by a periodic job: 30 days for events, 90 for audit entries, both configurable.
+
+### Configuration
+
+Everything deployment-specific comes from configuration, with a default that is safe on a single machine. Setting names are the **builder's choice**.
+
+| Setting | Default |
+|---|---|
+| Listen address and port | Loopback; a port that does not collide with BlueBubbles |
+| Public base URL | None; required for OAuth and secure cookies |
+| BlueBubbles address | `http://127.0.0.1:1234` |
+| BlueBubbles password | None; required |
+| Data directory | A folder beside the application |
+| Trusted proxies | None |
+| Backup folder and how many to keep | Inside the data directory; a week of daily copies |
+| Retention for events and audit | 30 and 90 days |
+| Default message expiry | One hour |
+| Attachment size cap | Builder's choice |
+| Test recipient | None; real-send tests are skipped without it |
+
+Secrets are read from the environment or from an environment file the process supervisor loads. They are never logged.
+
+### Known risks
+
+- **The Private API helper port is unauthenticated.** Any process on the Mac can interfere with BlueBubbles. Homeline's doorbell handling means a forged event for a message that does not exist is dropped, but Homeline cannot protect BlueBubbles itself.
+- **The BlueBubbles password is the root credential.** Anything that can read Homeline's configuration can bypass Homeline.
+- **System Integrity Protection is disabled** on a Mac that uses the Private API. That is BlueBubbles' requirement and it weakens the whole machine.
+- **An agent with `read` and `send` can be steered by a message.** The fixed recipient list and the caps bound the damage. They do not remove it.
+- **The owner's login is on the internet.** Password, TOTP and lockout are the defence.
+- **BlueBubbles is not Homeline's to keep running.** If it stops, messages queue until they expire and inbound waits for the catch-up scan.
+
+### Testing
+
+- Core logic is tested against the fake BlueBubbles module: limits, recipient matching, the queue and its retries, duplicate prevention, inbound handling and deduplication, the event log and cursors, and the audit log.
+- The real BlueBubbles module is tested against responses recorded from a 1.9.12 server.
+- A small set of tests sends through a real server. They run only when a test recipient is configured, send only to it, and prefix their messages so a person can tell them from real ones.
+- The gate in front of the API (paths, credentials, lockout, origins, body sizes) is tested with plain requests, without the framework.
+- The web app's main flows (sign in, create a key, revoke a key, approve a connection) are tested in a browser.
+- A change is not done until it has been run, not only type-checked.
+
+### Build order
+
+Each step is usable on its own.
+
+1. **Core and sending.** The BlueBubbles module and its fake, callers and limits, the send queue, the audit log, `POST /messages`, `GET /messages/{id}`, `GET /me`, the owner bootstrap command. Keys can be created from the command line at this stage.
+2. **Inbound.** The feed, the doorbell handling, the catch-up scan, the event log, `GET /events`, delivery status.
+3. **Reads, tapbacks and presence.** The remaining REST routes.
+4. **The web app.** Sign-in with TOTP, keys, audit, status, messages, the pass-through.
+5. **MCP by service key.**
+6. **OAuth MCP.** The proof first, then the consent screen and connections.
+7. **Backup and retention jobs.**
+
+### Left to the builder
+
+- The SQLite driver, the ORM and the schema.
+- Whether keys use better-auth's API-key plugin or Homeline's own table. Limits and recipient lists are Homeline's own in either case.
+- The encoding of message, chat and attachment IDs.
+- The backoff schedule, the immediate-wait time, the catch-up interval and overlap, and how far back a scan may reach.
+- Lockout thresholds and default caps for a new key.
+- Setting names and the layout of the data directory.
+- The web app's layout and component library.
+- OAuth scope names.
+- How the process is supervised on the Mac. An example launch agent may be added to the documentation later; an installer is not part of this version.

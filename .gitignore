@@ -1,0 +1,32 @@
+# Private maintainer context. Never commit: it describes one person's own deployment.
+.local/
+CLAUDE.local.md
+.claude/settings.local.json
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/
+
+# Node / Nuxt
+node_modules/
+.nuxt/
+.output/
+.nitro/
+.cache/
+dist/
+coverage/
+*.log
+
+# Tooling
+.playwright-cli/
+.DS_Store
