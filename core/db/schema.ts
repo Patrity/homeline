@@ -79,6 +79,16 @@ export const audit = sqliteTable('audit', {
   index('audit_actor_at_idx').on(t.actorId, t.at),
 ])
 
+/** Tapbacks, typing and mark-as-read calls, kept so they count against a caller's rate and daily cap. Holds no message text. */
+export const actions = sqliteTable('actions', {
+  id: integer('id').primaryKey({ autoIncrement: true }),
+  callerId: text('caller_id').notNull().references(() => callers.id),
+  kind: text('kind', { enum: ['tapback', 'typing', 'read'] }).notNull(),
+  at: integer('at').notNull(),
+}, t => [
+  index('actions_caller_at_idx').on(t.callerId, t.at),
+])
+
 /** The inbound event log. Holds identifiers only, never message text. */
 export const events = sqliteTable('events', {
   seq: integer('seq').primaryKey({ autoIncrement: true }),

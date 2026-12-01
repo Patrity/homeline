@@ -5,7 +5,7 @@ import type { Caller } from '../types'
 import { messages } from '../db/schema'
 import { newId } from '../ids'
 import { createCaller, revokeCaller, updateCaller } from './callers'
-import { checkSend, recheckBeforeAttempt, usageToday } from './limits'
+import { checkAction, checkSend, forgetAction, recheckBeforeAttempt, recordAction, usageToday } from './limits'
 
 let counter = 0
 /** Inserts an accepted message row directly, so counts can be set up at any time. */
@@ -63,7 +63,90 @@ describe('usageToday', () => {
     const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
     const c = createCaller(core, { kind: 'key', name: 'c', permissions: ['send'], recipients: [person], dailyCap: 9, ratePerMinute: 4 }).caller
     accept(core, c, new Date(2026, 5, 15, 8, 0, 0)); accept(core, c, new Date(2026, 5, 15, 11, 59, 30))
-    expect(usageToday(core, c)).toEqual({ messagesToday: 2, dailyCap: 9, lastMinute: 1, ratePerMinute: 4 })
+    expect(usageToday(core, c)).toEqual({ messagesToday: 2, tapbacksToday: 0, dailyCap: 9, lastMinute: 1, ratePerMinute: 4 })
+  })
+})
+
+describe('actions', () => {
+  const caller = (core: Core, extra: Record<string, unknown> = {}) =>
+    createCaller(core, { kind: 'key', name: 'c', permissions: ['send', 'react', 'presence'], recipients: [person], ...extra }).caller
+
+  it('refuses a tapback without react, and typing and read without presence', () => {
+    const core = createTestCore()
+    const c = createCaller(core, { kind: 'key', name: 'c', permissions: ['send'], recipients: [person] }).caller
+    for (const kind of ['tapback', 'typing', 'read'] as const) {
+      expect(checkAction(core, c, kind, person)).toMatchObject({ ok: false, refusal: { status: 403, code: 'permission_denied' } })
+    }
+  })
+  it('refuses a chat not on the list, after the permission check', () => {
+    const core = createTestCore()
+    const c = caller(core)
+    expect(checkAction(core, c, 'tapback', stranger)).toMatchObject({ ok: false, refusal: { status: 403, code: 'recipient_not_allowed' } })
+    const none = createCaller(core, { kind: 'key', name: 'none', recipients: [person] }).caller
+    expect(checkAction(core, none, 'typing', stranger)).toMatchObject({ ok: false, refusal: { code: 'permission_denied' } })
+  })
+  it('shares the per-minute rate with messages, and a minute later both pass', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { ratePerMinute: 3 })
+    accept(core, c, new Date(2026, 5, 15, 11, 59, 50)); accept(core, c, new Date(2026, 5, 15, 11, 59, 55))
+    recordAction(core, c.id, 'typing')
+    expect(checkAction(core, c, 'read', person)).toMatchObject({ ok: false, refusal: { status: 429, code: 'rate_limited' } })
+    expect(checkSend(core, c, person, 'hi')).toMatchObject({ ok: false, refusal: { status: 429, code: 'rate_limited' } })
+    core.advance(61_000)
+    expect(checkAction(core, c, 'read', person)).toEqual({ ok: true })
+    expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
+  })
+  it('takes the retry time from the oldest counted row of either table', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { ratePerMinute: 2 })
+    core.setNow(new Date(2026, 5, 15, 11, 59, 30))
+    recordAction(core, c.id, 'typing')
+    accept(core, c, new Date(2026, 5, 15, 11, 59, 50))
+    core.setNow(new Date(2026, 5, 15, 12, 0, 0))
+    expect(checkAction(core, c, 'read', person)).toMatchObject({ refusal: { retryAfterSeconds: 30 } })
+    expect(checkSend(core, c, person, 'hi')).toMatchObject({ refusal: { retryAfterSeconds: 30 } })
+    // Now the message is the oldest.
+    const core2 = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c2 = caller(core2, { ratePerMinute: 2 })
+    accept(core2, c2, new Date(2026, 5, 15, 11, 59, 20))
+    core2.setNow(new Date(2026, 5, 15, 11, 59, 45))
+    recordAction(core2, c2.id, 'read')
+    core2.setNow(new Date(2026, 5, 15, 12, 0, 0))
+    expect(checkAction(core2, c2, 'typing', person)).toMatchObject({ refusal: { retryAfterSeconds: 20 } })
+  })
+  it('counts messages and tapbacks, not typing, toward the daily cap', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { dailyCap: 2, ratePerMinute: 600 })
+    accept(core, c, new Date(2026, 5, 15, 9, 0, 0))
+    recordAction(core, c.id, 'typing')
+    expect(checkAction(core, c, 'tapback', person)).toEqual({ ok: true })
+    recordAction(core, c.id, 'tapback')
+    expect(checkAction(core, c, 'tapback', person)).toMatchObject({ ok: false, refusal: { status: 429, code: 'daily_cap_reached' } })
+    expect(checkSend(core, c, person, 'hi')).toMatchObject({ ok: false, refusal: { status: 429, code: 'daily_cap_reached' } })
+    expect(checkAction(core, c, 'typing', person)).toEqual({ ok: true })
+    expect(checkAction(core, c, 'read', person)).toEqual({ ok: true })
+  })
+  it('a recorded typing call alone does not use up the daily cap', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { dailyCap: 1, ratePerMinute: 600 })
+    recordAction(core, c.id, 'typing'); recordAction(core, c.id, 'read')
+    expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
+  })
+  it('forgetAction removes the row from both counts', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { dailyCap: 1, ratePerMinute: 1 })
+    const id = recordAction(core, c.id, 'tapback')
+    expect(checkSend(core, c, person, 'hi')).toMatchObject({ ok: false })
+    forgetAction(core, id)
+    expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
+    expect(usageToday(core, c)).toMatchObject({ tapbacksToday: 0, lastMinute: 0 })
+  })
+  it('usageToday reports tapbacksToday and a lastMinute that includes actions', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core)
+    accept(core, c, new Date(2026, 5, 15, 11, 59, 30))
+    recordAction(core, c.id, 'tapback'); recordAction(core, c.id, 'typing')
+    expect(usageToday(core, c)).toMatchObject({ messagesToday: 1, tapbacksToday: 1, lastMinute: 3 })
   })
 })
 

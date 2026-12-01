@@ -15,6 +15,13 @@
       "when": 1796139916549,
       "tag": "0001_majestic_carmella_unuscione",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1796145265507,
+      "tag": "0002_graceful_wildside",
+      "breakpoints": true
     }
   ]
 }

@@ -211,7 +211,7 @@ it('reading a message needs the send or the read permission', async () => {
 it('whoami reports limits and usage', async () => {
   const { core, caller } = setup()
   await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, {})
-  expect(whoami(core, caller)).toMatchObject({ permissions: ['send'], anyone: false, recipients: ['+15555550100'], limits: { ratePerMinute: 5, dailyCap: 30, maxLength: 1500 }, usage: { messagesToday: 1, lastMinute: 1 } })
+  expect(whoami(core, caller)).toMatchObject({ permissions: ['send'], anyone: false, recipients: ['+15555550100'], limits: { ratePerMinute: 5, dailyCap: 30, maxLength: 1500 }, usage: { messagesToday: 1, tapbacksToday: 0, lastMinute: 1 } })
 })
 
 describe('every refused send is audited once', () => {

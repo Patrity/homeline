@@ -1,6 +1,6 @@
-import { and, count, eq, gt, gte, min } from 'drizzle-orm'
+import { and, count, eq, gt, gte, inArray, min } from 'drizzle-orm'
 import type { Core } from '../index'
-import { messages } from '../db/schema'
+import { actions, messages } from '../db/schema'
 import { recipientAllowed } from '../addresses'
 import { nextLocalMidnight, startOfLocalDay } from '../clock'
 import type { Caller, Recipient } from '../types'
@@ -17,17 +17,62 @@ function secondsUntil(target: number, now: number): number {
   return Math.max(1, Math.ceil((target - now) / 1000))
 }
 
-function countSince(core: Core, callerId: string, since: number, inclusive: boolean): { n: number; oldest: number | null } {
+export type ActionKind = 'tapback' | 'typing' | 'read'
+
+/** Counts a caller's messages and actions since a time. `actionKinds` limits which actions count. */
+function countSince(
+  core: Core, callerId: string, since: number, inclusive: boolean, actionKinds: readonly ActionKind[] = ['tapback', 'typing', 'read'],
+): { n: number; oldest: number | null; messages: number; actions: number } {
   const bound = inclusive ? gte(messages.acceptedAt, since) : gt(messages.acceptedAt, since)
-  const row = core.db
+  const m = core.db
     .select({ n: count(), oldest: min(messages.acceptedAt) })
     .from(messages)
     .where(and(eq(messages.callerId, callerId), bound))
     .get()
-  return { n: row?.n ?? 0, oldest: row?.oldest ?? null }
+  const actionBound = inclusive ? gte(actions.at, since) : gt(actions.at, since)
+  const a = actionKinds.length === 0
+    ? { n: 0, oldest: null }
+    : core.db
+        .select({ n: count(), oldest: min(actions.at) })
+        .from(actions)
+        .where(and(eq(actions.callerId, callerId), actionBound, inArray(actions.kind, [...actionKinds])))
+        .get()
+  const times = [m?.oldest, a?.oldest].filter((t): t is number => typeof t === 'number')
+  return {
+    n: (m?.n ?? 0) + (a?.n ?? 0),
+    oldest: times.length ? Math.min(...times) : null,
+    messages: m?.n ?? 0,
+    actions: a?.n ?? 0,
+  }
 }
 
-/** Checks, in this order: permission, recipient, empty text, length, per-minute rate, daily cap. Reads counts from `messages`. Writes nothing. */
+function rateAndCap(core: Core, caller: Caller, includeDaily: boolean): { ok: true } | { ok: false; refusal: Refusal } {
+  const now = core.clock()
+  const nowMs = now.getTime()
+  const minute = countSince(core, caller.id, nowMs - MINUTE_MS, false)
+  if (minute.n >= caller.ratePerMinute && minute.oldest !== null) {
+    return { ok: false, refusal: {
+      status: 429,
+      code: 'rate_limited',
+      message: `rate limit of ${caller.ratePerMinute} a minute reached`,
+      retryAfterSeconds: secondsUntil(minute.oldest + MINUTE_MS, nowMs),
+    } }
+  }
+  if (includeDaily) {
+    const today = countSince(core, caller.id, startOfLocalDay(now).getTime(), true, ['tapback'])
+    if (today.n >= caller.dailyCap) {
+      return { ok: false, refusal: {
+        status: 429,
+        code: 'daily_cap_reached',
+        message: `daily cap of ${caller.dailyCap} reached`,
+        retryAfterSeconds: secondsUntil(nextLocalMidnight(now).getTime(), nowMs),
+      } }
+    }
+  }
+  return { ok: true }
+}
+
+/** Checks, in this order: permission, recipient, empty text, length, per-minute rate, daily cap. Reads counts from `messages` and `actions`. Writes nothing. */
 export function checkSend(core: Core, caller: Caller, to: Recipient, text: string): { ok: true } | { ok: false; refusal: Refusal } {
   const refuse = (refusal: Refusal) => ({ ok: false as const, refusal })
   if (!caller.permissions.has('send')) {
@@ -43,34 +88,38 @@ export function checkSend(core: Core, caller: Caller, to: Recipient, text: strin
   if (length > caller.maxLength) {
     return refuse({ status: 400, code: 'message_too_long', message: `the message is ${length} characters with its prefix; the limit is ${caller.maxLength}` })
   }
-  const now = core.clock()
-  const nowMs = now.getTime()
-  const minute = countSince(core, caller.id, nowMs - MINUTE_MS, false)
-  if (minute.n >= caller.ratePerMinute && minute.oldest !== null) {
-    return refuse({
-      status: 429,
-      code: 'rate_limited',
-      message: `rate limit of ${caller.ratePerMinute} a minute reached`,
-      retryAfterSeconds: secondsUntil(minute.oldest + MINUTE_MS, nowMs),
-    })
+  return rateAndCap(core, caller, true)
+}
+
+/** Checks, in this order: permission, recipient, per-minute rate, and for a tapback the daily cap. Writes nothing. */
+export function checkAction(core: Core, caller: Caller, kind: ActionKind, chat: Recipient): { ok: true } | { ok: false; refusal: Refusal } {
+  const needed = kind === 'tapback' ? 'react' : 'presence'
+  if (!caller.permissions.has(needed)) {
+    return { ok: false, refusal: { status: 403, code: 'permission_denied', message: `this caller does not have the ${needed} permission` } }
   }
-  const today = countSince(core, caller.id, startOfLocalDay(now).getTime(), true)
-  if (today.n >= caller.dailyCap) {
-    return refuse({
-      status: 429,
-      code: 'daily_cap_reached',
-      message: `daily cap of ${caller.dailyCap} reached`,
-      retryAfterSeconds: secondsUntil(nextLocalMidnight(now).getTime(), nowMs),
-    })
+  if (!recipientAllowed(chat, caller.recipients, caller.anyone)) {
+    return { ok: false, refusal: { status: 403, code: 'recipient_not_allowed', message: 'this caller may not use that chat' } }
   }
-  return { ok: true }
+  return rateAndCap(core, caller, kind === 'tapback')
+}
+
+/** Counts one action against the caller's limits, at the clock's now. Returns its id. */
+export function recordAction(core: Core, callerId: string, kind: ActionKind): number {
+  return core.db.insert(actions).values({ callerId, kind, at: core.clock().getTime() }).returning({ id: actions.id }).get().id
+}
+
+/** Takes an action back out of the counts, for a call that did not go through. */
+export function forgetAction(core: Core, id: number): void {
+  core.db.delete(actions).where(eq(actions.id, id)).run()
 }
 
 /** Counts for GET /me. */
-export function usageToday(core: Core, caller: Caller): { messagesToday: number; dailyCap: number; lastMinute: number; ratePerMinute: number } {
+export function usageToday(core: Core, caller: Caller): { messagesToday: number; tapbacksToday: number; dailyCap: number; lastMinute: number; ratePerMinute: number } {
   const now = core.clock()
+  const today = countSince(core, caller.id, startOfLocalDay(now).getTime(), true, ['tapback'])
   return {
-    messagesToday: countSince(core, caller.id, startOfLocalDay(now).getTime(), true).n,
+    messagesToday: today.messages,
+    tapbacksToday: today.actions,
     dailyCap: caller.dailyCap,
     lastMinute: countSince(core, caller.id, now.getTime() - MINUTE_MS, false).n,
     ratePerMinute: caller.ratePerMinute,

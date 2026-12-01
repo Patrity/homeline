@@ -12,6 +12,6 @@ export default defineApiHandler((event, caller, core) => {
     limits: { rate_per_minute: me.limits.ratePerMinute, daily_cap: me.limits.dailyCap, max_length: me.limits.maxLength },
     prefix: me.prefix,
     expires_at: me.expiresAt ? me.expiresAt.toISOString() : null,
-    usage: { messages_today: me.usage.messagesToday, last_minute: me.usage.lastMinute },
+    usage: { messages_today: me.usage.messagesToday, tapbacks_today: me.usage.tapbacksToday, last_minute: me.usage.lastMinute },
   }
 })

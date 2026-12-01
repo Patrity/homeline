@@ -201,7 +201,7 @@ export function getMessage(core: Core, caller: Caller, id: string, ctx: { client
 export function whoami(core: Core, caller: Caller, ctx: { clientAddress?: string | null } = {}): {
   name: string; kind: 'key' | 'oauth'; permissions: Permission[]; anyone: boolean; recipients: string[]
   limits: { ratePerMinute: number; dailyCap: number; maxLength: number }; prefix: string | null; expiresAt: Date | null
-  usage: { messagesToday: number; lastMinute: number }
+  usage: { messagesToday: number; tapbacksToday: number; lastMinute: number }
 } {
   recordAudit(core, { actor: actorOf(caller), action: 'me.read', result: 'ok', clientAddress: ctx.clientAddress })
   const usage = usageToday(core, caller)
@@ -214,6 +214,6 @@ export function whoami(core: Core, caller: Caller, ctx: { clientAddress?: string
     limits: { ratePerMinute: caller.ratePerMinute, dailyCap: caller.dailyCap, maxLength: caller.maxLength },
     prefix: caller.prefix,
     expiresAt: caller.expiresAt,
-    usage: { messagesToday: usage.messagesToday, lastMinute: usage.lastMinute },
+    usage: { messagesToday: usage.messagesToday, tapbacksToday: usage.tapbacksToday, lastMinute: usage.lastMinute },
   }
 }
