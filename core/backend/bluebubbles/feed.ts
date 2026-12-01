@@ -5,7 +5,11 @@ export interface FeedOptions {
   url: string
   password: string
   onEvent: (e: FeedEvent) => void
+  /** Backoff between connection attempts. Tests only; the default is the production value. */
+  retry?: { firstMs: number; maxMs: number }
 }
+
+export const DEFAULT_RETRY = { firstMs: 1000, maxMs: 30000 }
 
 function str(v: unknown): string | null {
   return typeof v === 'string' && v !== '' ? v : null
@@ -21,7 +25,12 @@ function obj(v: unknown): Record<string, unknown> | null {
  * Returns a function that closes the socket and stops reconnection.
  */
 export function connectFeed(opts: FeedOptions): () => void {
+  const retry = opts.retry ?? DEFAULT_RETRY
   let stopped = false
+  // 'unknown' until the first outcome; 'down' suppresses repeated disconnected events during retries.
+  let state: 'unknown' | 'up' | 'down' = 'unknown'
+  let delay = retry.firstMs
+  let timer: ReturnType<typeof setTimeout> | null = null
 
   const emit = (e: FeedEvent) => {
     if (stopped) return
@@ -37,14 +46,46 @@ export function connectFeed(opts: FeedOptions): () => void {
     transports: ['websocket'],
     reconnection: true,
     reconnectionAttempts: Infinity,
-    reconnectionDelay: 1_000,
-    reconnectionDelayMax: 30_000,
+    reconnectionDelay: retry.firstMs,
+    reconnectionDelayMax: retry.maxMs,
   })
 
-  socket.on('connect', () => emit({ type: 'connected' }))
-  socket.on('disconnect', () => emit({ type: 'disconnected' }))
-  // Handshake and transport errors can quote the URL, which carries the password. Count them, say nothing.
-  socket.on('connect_error', () => {})
+  /**
+   * socket.io-client retries by itself only after a transport-level close or error (socket.active is true).
+   * A rejected handshake (connect_error packet) and a server-sent disconnect ('io server disconnect') destroy
+   * the socket and end its retrying (socket.active is false), so those are retried here.
+   */
+  const retryLater = () => {
+    if (stopped || timer) return
+    const wait = delay
+    delay = Math.min(delay * 2, retry.maxMs)
+    timer = setTimeout(() => {
+      timer = null
+      if (!stopped && !socket.connected && !socket.active) socket.connect()
+    }, wait)
+    timer.unref()
+  }
+
+  const goDown = () => {
+    if (state === 'down') return
+    state = 'down'
+    emit({ type: 'disconnected' })
+  }
+
+  socket.on('connect', () => {
+    delay = retry.firstMs
+    state = 'up'
+    emit({ type: 'connected' })
+  })
+  socket.on('disconnect', () => {
+    goDown()
+    if (!socket.active) retryLater()
+  })
+  // Handshake and transport errors can quote the URL, which carries the password. Say nothing about them.
+  socket.on('connect_error', () => {
+    goDown()
+    if (!socket.active) retryLater()
+  })
 
   socket.on('new-message', (payload: unknown) => {
     const p = obj(payload)
@@ -66,6 +107,8 @@ export function connectFeed(opts: FeedOptions): () => void {
 
   return () => {
     stopped = true
+    if (timer) clearTimeout(timer)
+    timer = null
     socket.close()
   }
 }

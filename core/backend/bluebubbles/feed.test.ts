@@ -3,23 +3,30 @@ import type { AddressInfo } from 'node:net'
 import { Server } from 'socket.io'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { FeedEvent } from '../../types'
-import { connectFeed } from './feed'
+import { connectFeed, DEFAULT_RETRY } from './feed'
 
 const PASSWORD = 'feed-test-password'
 
-interface Rig { http: HttpServer; io: Server; port: number }
+interface Rig { http: HttpServer; io: Server; port: number; attempts: number[]; refuseFirst: number }
 
 function startServer(port = 0): Promise<Rig> {
   return new Promise((resolve, reject) => {
     const http = createServer()
     const io = new Server(http, { transports: ['websocket'] })
-    // Like BlueBubbles: a wrong password is disconnected at the handshake.
+    const attempts: number[] = []
+    const r = { http, io, port: 0, attempts, refuseFirst: 0 }
+    // Like BlueBubbles: a wrong password is disconnected at the handshake. Every attempt is counted.
     io.use((socket, next) => {
-      if (socket.handshake.query.password === PASSWORD) next()
+      attempts.push(Date.now())
+      if (attempts.length <= r.refuseFirst) next(new Error('starting up'))
+      else if (socket.handshake.query.password === PASSWORD) next()
       else next(new Error('unauthorized'))
     })
     http.once('error', reject)
-    http.listen(port, '127.0.0.1', () => resolve({ http, io, port: (http.address() as AddressInfo).port }))
+    http.listen(port, '127.0.0.1', () => {
+      r.port = (http.address() as AddressInfo).port
+      resolve(r)
+    })
   })
 }
 
@@ -148,7 +155,7 @@ describe('connectFeed', () => {
     expect(c.events).toEqual([{ type: 'connected' }])
   })
 
-  it('reports disconnected when the server goes away and connected again when it returns on the same port', async () => {
+  it('reconnects after a transport-level close: the server process goes away and returns on the same port', async () => {
     const { c, first, rig: r1 } = await connected()
     await first
     const port = r1.port
@@ -204,5 +211,82 @@ describe('connectFeed', () => {
     await settle(500)
     expect(c.events.filter((e) => e.type === 'connected')).toEqual([])
     expect(JSON.stringify(c.events)).not.toContain('wrong-password')
+  })
+
+  const fast = { firstMs: 20, maxMs: 80 }
+
+  it('has the production retry defaults', () => {
+    expect(DEFAULT_RETRY).toEqual({ firstMs: 1000, maxMs: 30000 })
+  })
+
+  it('reconnects after the server disconnects the client but keeps running', async () => {
+    rig = await startServer()
+    const c = collector()
+    const first = c.next()
+    stops.push(connectFeed({ url: `http://127.0.0.1:${rig.port}`, password: PASSWORD, onEvent: c.onEvent, retry: fast }))
+    expect(await first).toEqual({ type: 'connected' })
+    const down = c.next()
+    const up = c.next(3000)
+    const sockets = await rig.io.fetchSockets()
+    for (const s of sockets) s.disconnect(true)
+    expect(await down).toEqual({ type: 'disconnected' })
+    expect(await up).toEqual({ type: 'connected' })
+    expect(c.events.map((e) => e.type)).toEqual(['connected', 'disconnected', 'connected'])
+  })
+
+  it('connects once a handshake rejected at first is accepted', async () => {
+    rig = await startServer()
+    rig.refuseFirst = 2
+    const c = collector()
+    const first = c.next()
+    stops.push(connectFeed({ url: `http://127.0.0.1:${rig.port}`, password: PASSWORD, onEvent: c.onEvent, retry: fast }))
+    expect(await first).toEqual({ type: 'disconnected' })
+    expect(await c.next()).toEqual({ type: 'connected' })
+    expect(rig.attempts.length).toBe(3)
+    expect(c.events.map((e) => e.type)).toEqual(['disconnected', 'connected'])
+  })
+
+  it('keeps retrying with the wrong password, never connects and reports disconnected once', async () => {
+    rig = await startServer()
+    const c = collector()
+    stops.push(connectFeed({ url: `http://127.0.0.1:${rig.port}`, password: 'wrong-password', onEvent: c.onEvent, retry: fast }))
+    const deadline = Date.now() + 3000
+    while (rig.attempts.length < 3 && Date.now() < deadline) await settle(20)
+    expect(rig.attempts.length).toBeGreaterThanOrEqual(3)
+    expect(c.events).toEqual([{ type: 'disconnected' }])
+  })
+
+  it('makes no more handshake attempts and delivers nothing after stop', async () => {
+    rig = await startServer()
+    rig.refuseFirst = 1_000
+    const c = collector()
+    const stop = connectFeed({ url: `http://127.0.0.1:${rig.port}`, password: PASSWORD, onEvent: c.onEvent, retry: fast })
+    stops.push(stop)
+    while (rig.attempts.length < 2) await settle(10)
+    stop()
+    const seen = rig.attempts.length
+    const delivered = c.events.length
+    await settle(400)
+    expect(rig.attempts.length).toBe(seen)
+    expect(c.events.length).toBe(delivered)
+  })
+
+  it('caps the gap between attempts and restarts the backoff after a successful connect', async () => {
+    rig = await startServer()
+    rig.refuseFirst = 6
+    const c = collector()
+    stops.push(connectFeed({ url: `http://127.0.0.1:${rig.port}`, password: PASSWORD, onEvent: c.onEvent, retry: { firstMs: 10, maxMs: 40 } }))
+    while (c.events.filter((e) => e.type === 'connected').length < 1) await settle(10)
+    const gaps = rig.attempts.slice(1).map((t, i) => t - rig!.attempts[i]!)
+    expect(Math.max(...gaps)).toBeLessThan(400)
+    // Reject the next handshakes after a server-side disconnect; the first retry is short again, not at the cap.
+    rig.refuseFirst = rig.attempts.length + 1
+    const before = rig.attempts.length
+    for (const s of await rig.io.fetchSockets()) s.disconnect(true)
+    const deadline = Date.now() + 3000
+    while (c.events.filter((e) => e.type === 'connected').length < 2 && Date.now() < deadline) await settle(10)
+    const later = rig.attempts.slice(before - 1).map((t, i, a) => (i ? t - a[i - 1]! : 0)).slice(1)
+    expect(c.events.filter((e) => e.type === 'connected')).toHaveLength(2)
+    expect(Math.max(...later)).toBeLessThan(400)
   })
 })
