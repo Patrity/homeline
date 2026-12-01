@@ -16,6 +16,7 @@
     "typecheck": "nuxt typecheck",
     "db:generate": "drizzle-kit generate",
     "key": "tsx scripts/key.ts",
+    "owner": "tsx scripts/owner.ts",
     "fixtures:record": "tsx scripts/record-fixtures.ts",
     "postinstall": "nuxt prepare"
   },

@@ -32,6 +32,7 @@ There are two launchers, and they need only the `bin/` folder and the built `.ou
 
 - `node bin/homeline.mjs` starts the server.
 - `node bin/homeline-key.mjs <command>` manages keys. It takes the same commands as `pnpm key` below, and works on a machine that has no source tree and no `pnpm`.
+- `node bin/homeline-owner.mjs <command>` creates, shows and resets the owner account, as described under "The owner account" below.
 
 Both keep the database in the `data/` folder beside `bin/`, whatever directory you run them from, unless `HOMELINE_DATA_DIR` names another folder. Each prints the data directory it uses, so a key created in one place and a server reading another is easy to spot.
 
@@ -51,6 +52,20 @@ pnpm key revoke alerts
 ```
 
 Permissions are `send`, `react`, `presence`, `read` and `events`. Phone numbers must be in E.164 form, for example `+15555550100`; a group chat is `chat:<id>`. The command works on the database in the data directory, prints which one that is, and does not need BlueBubbles to be running. From a built copy, use `node bin/homeline-key.mjs` in place of `pnpm key`.
+
+## The owner account
+
+The web app has one owner, and there is no sign-up: no page or API route creates an account. The owner is created in a terminal, on the machine that runs Homeline. The web app is on only when both `HOMELINE_BASE_URL` and `HOMELINE_AUTH_SECRET` (at least 32 characters) are set; `create` says which one is missing.
+
+```bash
+pnpm owner create owner@example.com   # prints the email and a generated password, once
+pnpm owner show                       # is there an owner, its email, is TOTP enrolled; never a secret
+pnpm owner reset                      # after a lost password or authenticator
+```
+
+`create` prints the password once, after the account exists. Copy it then; it cannot be shown again. The owner signs in with it, and sets up the authenticator app (TOTP) at the first sign-in; nothing else in the web app opens until that is done. `create` refuses when an owner already exists.
+
+`reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. Keys, messages and the audit log are untouched. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run without a terminal, so a script or a pipe cannot use them. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
 
 ## Sending a message
 

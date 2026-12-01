@@ -28,20 +28,23 @@ export default defineNuxtConfig({
         // The migration SQL files are read from disk at run time, so they are
         // copied beside the server output (core/db/client.ts looks for homeline-migrations there).
         cpSync(join(rootDir, 'core/db/migrations'), join(output.serverDir, 'homeline-migrations'), { recursive: true })
-        // The key command, so a machine that holds only the built output can manage keys (bin/homeline-key.mjs runs it).
-        // It sits beside the server entry so that better-sqlite3 resolves from the server's own node_modules.
-        await build({
-          entryPoints: [join(rootDir, 'scripts/key.ts')],
-          outfile: join(output.serverDir, 'key.mjs'),
-          bundle: true,
-          platform: 'node',
-          format: 'esm',
-          target: 'node22',
-          external: ['better-sqlite3'],
-          // The live feed's client (reached through the core) carries CommonJS requires of Node built-ins, which an ES module bundle needs a require for.
-          banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
-          logLevel: 'warning',
-        })
+        // The key and owner commands, so a machine that holds only the built output can manage keys and the owner account
+        // (bin/homeline-key.mjs and bin/homeline-owner.mjs run them).
+        // They sit beside the server entry so that better-sqlite3 resolves from the server's own node_modules.
+        for (const command of ['key', 'owner']) {
+          await build({
+            entryPoints: [join(rootDir, `scripts/${command}.ts`)],
+            outfile: join(output.serverDir, `${command}.mjs`),
+            bundle: true,
+            platform: 'node',
+            format: 'esm',
+            target: 'node22',
+            external: ['better-sqlite3'],
+            // The live feed's client (reached through the core) carries CommonJS requires of Node built-ins, which an ES module bundle needs a require for.
+            banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
+            logLevel: 'warning',
+          })
+        }
       },
     },
   },
