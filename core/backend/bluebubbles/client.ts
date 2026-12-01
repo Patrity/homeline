@@ -152,7 +152,9 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
           typeof m.guid === 'string' &&
           typeof m.dateCreated === 'number' &&
           m.dateCreated >= since.getTime() &&
-          !skip.has(m.guid)
+          !skip.has(m.guid) &&
+          // A non-zero error marks a message that failed inside Messages: it exists, but it was not sent.
+          !(typeof m.error === 'number' && m.error !== 0)
         ) {
           return m.guid
         }

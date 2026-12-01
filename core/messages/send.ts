@@ -9,7 +9,7 @@ import { IMMEDIATE_WAIT_MS, attempt, enqueue, loadMessage } from './queue'
 export interface SendInput { to: string; text: string; expiresInSeconds?: number }
 export type SendResult =
   | { ok: true; message: Message; replay: boolean }
-  | { ok: false; status: 400; code: 'invalid_recipient' | 'invalid_expiry' | 'message_too_long' | 'empty_message'; message: string }
+  | { ok: false; status: 400; code: 'invalid_recipient' | 'invalid_expiry' | 'invalid_idempotency_key' | 'message_too_long' | 'empty_message'; message: string }
   | { ok: false; status: 403; code: 'permission_denied' | 'recipient_not_allowed'; message: string }
   | { ok: false; status: 409; code: 'idempotency_conflict'; message: string }
   | { ok: false; status: 429; code: 'rate_limited' | 'daily_cap_reached'; message: string; retryAfterSeconds: number }
@@ -19,19 +19,36 @@ type Ctx = { idempotencyKey?: string; clientAddress?: string | null }
 
 const MIN_EXPIRY_SECONDS = 10
 const MAX_KEY_LENGTH = 255
+/** How often the accept step is tried when another request holds the same Idempotency-Key at that moment. */
+const MAX_ACCEPT_PASSES = 3
 
 /** Thrown inside the accept transaction to roll it back when a concurrent request already holds the key. */
 class KeyTaken extends Error {}
 
-/** Waits for the first attempt for at most `IMMEDIATE_WAIT_MS` of real time; the attempt keeps running if the wait ends first. */
+/** The name and code of an error, never its message: a message can quote message text or configuration. */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return 'unknown error'
+  const code = (err as { code?: unknown }).code
+  return typeof code === 'string' ? `${err.name} (${code})` : err.name
+}
+
+/**
+ * Waits for the first attempt for at most `IMMEDIATE_WAIT_MS` of real time; the attempt keeps running if the wait ends first.
+ * Never rejects: the message is already committed and the queue will try it again, so a failure of this attempt
+ * (whenever it comes) is logged and must not turn an accepted message into an error for the caller.
+ */
 async function attemptWithin(core: Core, id: string): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   const wait = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, IMMEDIATE_WAIT_MS)
     timer.unref()
   })
+  const first = attempt(core, id).then(
+    () => undefined,
+    (err: unknown) => console.error(`[homeline] first send attempt failed: ${describeError(err)}`),
+  )
   try {
-    await Promise.race([attempt(core, id).then(() => undefined), wait])
+    await Promise.race([first, wait])
   }
   finally {
     clearTimeout(timer)
@@ -57,19 +74,26 @@ function refuse(core: Core, caller: Caller, input: SendInput, ctx: Ctx, outcome:
 }
 
 export async function sendMessage(core: Core, caller: Caller, input: SendInput, ctx: Ctx): Promise<SendResult> {
-  const key = ctx.idempotencyKey !== undefined && ctx.idempotencyKey.length >= 1 && ctx.idempotencyKey.length <= MAX_KEY_LENGTH
-    ? ctx.idempotencyKey
-    : undefined
+  /** The recipient for an audit entry written before the recipient step has run. */
+  const recipientIfValid = (): Recipient | undefined => {
+    const parsed = parseRecipient(input.to)
+    return parsed.ok ? parsed.recipient : undefined
+  }
+
+  // 0. A key that was sent must be usable: ignoring it would leave the caller believing its retries are safe.
+  const key = ctx.idempotencyKey
+  if (key !== undefined && (key.trim() === '' || key.length > MAX_KEY_LENGTH)) {
+    return refuse(core, caller, input, ctx, { ok: false, status: 400, code: 'invalid_idempotency_key', message: `the Idempotency-Key must be 1 to ${MAX_KEY_LENGTH} characters and not blank` }, recipientIfValid())
+  }
   const hash = bodyHash(input)
 
-  for (;;) {
+  for (let pass = 1; pass <= MAX_ACCEPT_PASSES; pass++) {
     // 1. Idempotency lookup.
     if (key !== undefined) {
       const found = lookupIdempotent(core, caller.id, key)
       if (found) {
         if (found.bodyHash !== hash) {
-          const parsedTo = parseRecipient(input.to)
-          return refuse(core, caller, input, ctx, { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key was already used with a different request' }, parsedTo.ok ? parsedTo.recipient : undefined)
+          return refuse(core, caller, input, ctx, { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key was already used with a different request' }, recipientIfValid())
         }
         const original = loadMessage(core, found.messageId)
         if (original) {
@@ -123,6 +147,9 @@ export async function sendMessage(core: Core, caller: Caller, input: SendInput, 
     await attemptWithin(core, message.id)
     return { ok: true, message: loadMessage(core, message.id) ?? message, replay: false }
   }
+
+  // The key was held on every pass and never yielded a message to replay. Nothing was accepted.
+  return refuse(core, caller, input, ctx, { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key is in use by another request; try again' }, recipientIfValid())
 }
 
 /** A caller's own message, or null. Records `message.read`. */

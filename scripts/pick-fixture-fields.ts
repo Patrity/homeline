@@ -27,9 +27,9 @@ export const FIELD_ALLOWLIST: Readonly<Record<FixtureKind, Allowlist>> = {
       fields: { server_version: 'version', os_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
     },
   },
-  'send-ok': { data: { shape: 'object', fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
+  'send-ok': { data: { shape: 'object', fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number', error: 'number' } } },
   'send-400': { error: { fields: { type: 'string', message: 'string' } } },
-  'chat-messages': { data: { shape: 'objects', fields: { guid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
+  'chat-messages': { data: { shape: 'objects', fields: { guid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number', error: 'number' } } },
 }
 
 const BAD = '(unexpected type)'

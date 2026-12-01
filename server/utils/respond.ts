@@ -57,10 +57,12 @@ export function recipientText(r: Recipient): string {
   return r.kind === 'address' ? r.address : `chat:${r.chatId}`
 }
 
-export function serialiseMessage(m: Message): {
+export interface SerialisedMessage {
   id: string; status: MessageStatus; to: string; text: string; failure_reason: string | null
   created_at: string; expires_at: string; sent_at: string | null
-} {
+}
+
+export function serialiseMessage(m: Message): SerialisedMessage {
   return {
     id: m.id,
     status: m.status,
@@ -71,4 +73,19 @@ export function serialiseMessage(m: Message): {
     expires_at: m.expiresAt.toISOString(),
     sent_at: m.sentAt ? m.sentAt.toISOString() : null,
   }
+}
+
+/**
+ * The answer to a send that was accepted. 201 for a new message and 200 for a replay, while the message is sent
+ * or still queued. A message that has already failed answers 502 with the reason and the message, so a script
+ * that looks only at the status code does not read a text that never went as a success.
+ */
+export function sendResponse(message: Message, replay: boolean):
+  | { status: 200 | 201; body: SerialisedMessage }
+  | { status: 502; body: ErrorBody & { message: SerialisedMessage } } {
+  const serialised = serialiseMessage(message)
+  if (message.status === 'failed') {
+    return { status: 502, body: { ...errorBody('send_failed', message.failureReason ?? 'failed'), message: serialised } }
+  }
+  return { status: replay ? 200 : 201, body: serialised }
 }

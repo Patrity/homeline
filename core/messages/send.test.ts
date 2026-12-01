@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createTestCore, person } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { createCaller } from '../callers/callers'
 import { listAudit } from '../audit/audit'
 import { getMessage, sendMessage, whoami, type SendInput, type SendResult } from './send'
-import { messages } from '../db/schema'
+import { idempotencyKeys, messages } from '../db/schema'
+import { bodyHash } from './idempotency'
 import type { Caller } from '../types'
 import { tick } from './queue'
 
@@ -41,6 +42,31 @@ it('answers queued when BlueBubbles is down, and the message goes out later', as
   expect(r).toMatchObject({ ok: true, message: { status: 'queued' } })
   fake.setInfo({}); core.advance(30_001); await tick(core)
   expect(getMessage(core, caller, accepted(r).id)?.status).toBe('sent')
+})
+// The message is committed before the first attempt runs. If that attempt throws, the caller must still be told
+// "accepted": a caller told "error" sends again, and the person gets two texts.
+it('answers accepted when the first attempt throws, and logs the error by name only', async () => {
+  const { core, fake, caller } = setup()
+  core.health.check = async () => {
+    throw Object.assign(new Error('SECRET words from the failure'), { code: 'SQLITE_BUSY' })
+  }
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const r = await sendMessage(core, caller, { to: '+15555550100', text: 'hello' }, {})
+    expect(r).toMatchObject({ ok: true, replay: false, message: { status: 'queued', text: 'hello', attempts: 0 } })
+    expect(getMessage(core, caller, accepted(r).id)).toMatchObject({ status: 'queued' })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(unhandled).toEqual([])
+    expect(logged.mock.calls).toEqual([['[homeline] first send attempt failed: Error (SQLITE_BUSY)']])
+    expect(fake.sent).toHaveLength(0)
+  }
+  finally {
+    process.off('unhandledRejection', onUnhandled)
+    logged.mockRestore()
+  }
 })
 it('refuses a local-format number with a message that names E.164', async () => {
   const { core, caller } = setup()
@@ -99,11 +125,23 @@ describe('idempotency', () => {
     expect(accepted(a).id).toBe(accepted(b).id)
     expect(fake.sent).toHaveLength(1)
   })
-  it('ignores a key longer than 255 characters', async () => {
+  // A caller that sent a key believes its retries are safe; a key that cannot be used must be refused, not dropped.
+  it('refuses a key that is empty, blank or longer than 255 characters, and sends nothing', async () => {
     const { core, fake, caller } = setup()
-    const long = 'k'.repeat(300)
-    await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: long })
-    await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: long })
+    for (const bad of ['', '   ', 'k'.repeat(256)]) {
+      expect(await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: bad })).toMatchObject({ ok: false, status: 400, code: 'invalid_idempotency_key' })
+    }
+    expect(fake.sent).toHaveLength(0)
+    expect(core.db.select().from(messages).all()).toHaveLength(0)
+  })
+  it('accepts a key of exactly 255 characters, and no key at all', async () => {
+    const { core, fake, caller } = setup()
+    const longest = 'k'.repeat(255)
+    const a = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: longest })
+    const b = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: longest })
+    expect(b).toMatchObject({ ok: true, replay: true })
+    expect(accepted(b).id).toBe(accepted(a).id)
+    expect(await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, {})).toMatchObject({ ok: true, replay: false })
     expect(fake.sent).toHaveLength(2)
   })
   it('forgets keys after 24 hours', async () => {
@@ -112,6 +150,39 @@ describe('idempotency', () => {
     core.advance(24 * 3_600_000 + 1)
     await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })
     expect(fake.sent).toHaveLength(2)
+  })
+  it('still knows a key one millisecond short of 24 hours', async () => {
+    const { core, fake, caller } = setup()
+    const a = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })
+    core.advance(24 * 3_600_000 - 1)
+    const b = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })
+    expect(b).toMatchObject({ ok: true, replay: true })
+    expect(accepted(b).id).toBe(accepted(a).id)
+    expect(fake.sent).toHaveLength(1)
+  })
+  // The lookup and the clean-up must agree on the instant a key stops counting; otherwise the key is neither found nor replaceable.
+  it('forgets a key at exactly 24 hours and accepts it again as a new message', async () => {
+    const { core, fake, caller } = setup()
+    const a = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })
+    core.advance(24 * 3_600_000)
+    const b = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })
+    expect(b).toMatchObject({ ok: true, replay: false })
+    expect(accepted(b).id).not.toBe(accepted(a).id)
+    expect(fake.sent).toHaveLength(2)
+    expect(await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, { idempotencyKey: 'k1' })).toMatchObject({ ok: true, replay: true, message: { id: accepted(b).id } })
+  })
+  // A key that is held but cannot be replayed must end in an answer, never in an endless loop.
+  it('gives up with a conflict after three passes when a key is held but its message cannot be found', async () => {
+    const { core, fake, caller } = setup()
+    const input = { to: '+15555550100', text: 'hi' }
+    core.db.$client.pragma('foreign_keys = OFF')
+    core.db.insert(idempotencyKeys).values({ callerId: caller.id, key: 'k1', bodyHash: bodyHash(input), messageId: 'msg_gone', createdAt: core.clock().getTime() }).run()
+    core.db.$client.pragma('foreign_keys = ON')
+    const auditBefore = listAudit(core, { action: 'message.send' }).length
+    expect(await sendMessage(core, caller, input, { idempotencyKey: 'k1' })).toMatchObject({ ok: false, status: 409, code: 'idempotency_conflict' })
+    expect(fake.sent).toHaveLength(0)
+    expect(core.db.select().from(messages).all()).toHaveLength(0)
+    expect(listAudit(core, { action: 'message.send' })).toHaveLength(auditBefore + 1)
   })
 })
 it('a caller sees only its own messages', async () => {
@@ -136,6 +207,7 @@ describe('every refused send is audited once', () => {
     createCaller(core, { kind: 'key', name: 'refused-test', permissions: ['send'], recipients: [person], ...extra, } as Parameters<typeof createCaller>[1]).caller
   const cases: Case[] = [
     { code: 'invalid_recipient', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '555-555-0100', text: 'refused text' } }) },
+    { code: 'invalid_idempotency_key', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550100', text: 'refused text' }, ctx: { idempotencyKey: ' ' } }) },
     { code: 'invalid_expiry', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550100', text: 'refused text', expiresInSeconds: 1 } }) },
     { code: 'empty_message', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550100', text: '   ' } }) },
     { code: 'message_too_long', result: 'refused', prepare: async core => ({ caller: send({ maxLength: 5 })(core), input: { to: '+15555550100', text: 'refused text' } }) },

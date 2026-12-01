@@ -12,6 +12,8 @@ export const IMMEDIATE_WAIT_MS = 5_000
 export const BACKOFF_MS = [5_000, 15_000, 60_000] as const // then every 300_000 until expiry
 export const STEADY_RETRY_MS = 300_000
 export const SENDING_STALE_MS = 60_000
+/** After an outcome that may have been a send and a lookup that found nothing, the least time before the next send: a send still in flight inside the backend must have settled. */
+export const AMBIGUOUS_RETRY_MS = 75_000
 /** How far before the first attempt a lookup searches, to allow for clock differences with the backend. */
 const LOOKUP_SLACK_MS = 5_000
 /** GUIDs of other messages to the recipient sent this long before the lookup window are excluded from it. */
@@ -161,10 +163,11 @@ async function resolveAmbiguous(core: Core, row: MessageRow, claimedAt: number, 
     updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired', attempts: row.attempts + 1, lastError: error })
     return
   }
+  // Not found does not prove it will not arrive: the send may still be in flight inside the backend, so wait before sending again.
   updateClaimed(core, row.id, claimedAt, {
     status: 'queued',
     attempts: row.attempts + 1,
-    nextAttemptAt: at + backoffAfter(row.attempts + 1),
+    nextAttemptAt: at + Math.max(AMBIGUOUS_RETRY_MS, backoffAfter(row.attempts + 1)),
     lastError: error,
   })
 }
@@ -246,11 +249,17 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
       }
       return done()
     }
-    // Not found. The lookup was an await: send only if this attempt still holds the claim and the message has not expired.
+    // Not found. The lookup was an await: send only if this attempt still holds the claim, the message has not
+    // expired and its caller may still send to its recipient. No await from here until the send is issued.
     const current = getRow(core, messageId)
     if (!current || current.status !== 'sending' || current.claimedAt !== claimedAt) return done()
     if (now(core) >= current.expiresAt) {
       updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired' })
+      return done()
+    }
+    const refusal = recheckBeforeAttempt(core, row.callerId, recipientOf(row))
+    if (refusal) {
+      updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: refusal })
       return done()
     }
   }
@@ -270,7 +279,10 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
       if (!recordSent(core, claimed, claimedAt, outcome.guid, row.attempts + 1)) keepSending(core, row.id, claimedAt, 'guid_conflict')
       break
     case 'final':
-      updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'rejected', lastError: outcome.error, attempts: row.attempts + 1 })
+      // A rejection is trusted only on a message's first send. On a re-send it can mean that the earlier send is
+      // still in flight (the backend refuses a temporary identifier it is still working on), so the message is looked up.
+      if (issuedBefore) await resolveAmbiguous(core, claimed, claimedAt, outcome.error)
+      else updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'rejected', lastError: outcome.error, attempts: row.attempts + 1 })
       break
     case 'retryable':
       updateClaimed(core, row.id, claimedAt, {

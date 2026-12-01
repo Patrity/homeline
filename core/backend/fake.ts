@@ -4,8 +4,8 @@ import type { Recipient } from '../types'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from './types'
 
 export interface FakeBackend extends Backend {
-  /** Every text the fake "sent", in order. */
-  sent: { to: Recipient; text: string; tempId: string; guid: string; at: Date }[]
+  /** Every text the fake "sent", in order. An entry with a non-zero `error` failed inside Messages: it is held but was not sent. */
+  sent: { to: Recipient; text: string; tempId: string; guid: string; at: Date; error?: number }[]
   /** Outcomes for the next sendText calls, consumed in order; when empty, sends are accepted. */
   script(...outcomes: (SendOutcome['kind'] | 'accepted-then-ambiguous')[]): void
   setInfo(patch: Partial<BackendInfo> | 'down'): void
@@ -68,7 +68,7 @@ export function createFakeBackend(clock: Clock): FakeBackend {
       const key = recipientKey(to)
       for (let i = sent.length - 1; i >= 0; i--) {
         const s = sent[i]!
-        if (recipientKey(s.to) === key && s.text === text && s.at >= since && !exclude.includes(s.guid)) return s.guid
+        if (recipientKey(s.to) === key && s.text === text && s.at >= since && !exclude.includes(s.guid) && (s.error ?? 0) === 0) return s.guid
       }
       return null
     },

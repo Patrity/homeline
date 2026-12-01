@@ -1,5 +1,5 @@
 import { sendMessage, type SendInput } from '../../../core/messages/send'
-import { defineApiHandler, errorBody, serialiseMessage } from '../../utils/respond'
+import { defineApiHandler, errorBody, sendResponse } from '../../utils/respond'
 
 const FIELDS = new Set(['to', 'text', 'expires_in'])
 const BODY_SHAPE = 'The body must be a JSON object with "to" and "text" strings and an optional "expires_in" number, and nothing else.'
@@ -42,7 +42,7 @@ export default defineApiHandler(async (event, caller, core) => {
     if (result.status === 429) setResponseHeader(event, 'retry-after', result.retryAfterSeconds)
     return errorBody(result.code, result.message)
   }
-  // An accepted message is never reported as a failure, whatever state it is in now.
-  setResponseStatus(event, result.replay ? 200 : 201)
-  return serialiseMessage(result.message)
+  const response = sendResponse(result.message, result.replay)
+  setResponseStatus(event, response.status)
+  return response.body
 })

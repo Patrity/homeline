@@ -84,6 +84,23 @@ describe('BlueBubbles backend', () => {
       const { backend } = stub([json(500, { status: 500, message: 'boom' })])
       await expect(backend.findOwnMessage({ to: person, text: 'hi', since: new Date(0) })).rejects.toBeInstanceOf(BackendUnavailable)
     })
+    // BlueBubbles keeps a message that failed inside Messages, with a non-zero `error`. It was never delivered.
+    const own = (guid: string, error?: number | null) => ({ guid, text: 'hello', isFromMe: true, dateCreated: since.getTime() + 1000, ...(error === undefined ? {} : { error }) })
+    const list = (...data: unknown[]) => json(200, { status: 200, message: 'Success', data })
+    it('does not take a message that failed inside Messages for a sent one', async () => {
+      const { backend } = stub([list(own('errored', 22))])
+      expect(await backend.findOwnMessage({ to: person, text: 'hello', since })).toBeNull()
+    })
+    it('skips a failed message and returns the clean one after it', async () => {
+      const { backend } = stub([list(own('errored', 22), own('clean', 0))])
+      expect(await backend.findOwnMessage({ to: person, text: 'hello', since })).toBe('clean')
+    })
+    it('counts a missing or null error as no error', async () => {
+      const missing = stub([list(own('missing'))])
+      expect(await missing.backend.findOwnMessage({ to: person, text: 'hello', since })).toBe('missing')
+      const nil = stub([list(own('nil', null))])
+      expect(await nil.backend.findOwnMessage({ to: person, text: 'hello', since })).toBe('nil')
+    })
   })
 
   it.each([

@@ -65,6 +65,25 @@ describe('the messages and me routes', async () => {
     expect([a.status, b.status]).toEqual([201, 200])
     expect((await a.json()).id).toBe((await b.json()).id)
   })
+  // The fake backend in the server process cannot be scripted from here, so the row is marked failed in the
+  // database; what is tested is the route's answer for a message that has failed.
+  it('answers 502 send_failed, with the message, for a replay of a message that has failed', async () => {
+    const first = await post('/api/v1/messages', { to: '+15555550100', text: 'will fail' }, key, { 'idempotency-key': 'failed-one' })
+    expect(first.status).toBe(201)
+    const { id } = await first.json()
+    db.$client.prepare(`update messages set status = 'failed', failure_reason = 'rejected' where id = ?`).run(id)
+    const res = await post('/api/v1/messages', { to: '+15555550100', text: 'will fail' }, key, { 'idempotency-key': 'failed-one' })
+    expect(res.status).toBe(502)
+    expect(await res.json()).toEqual({
+      error: { code: 'send_failed', message: 'rejected' },
+      message: expect.objectContaining({ id, status: 'failed', failure_reason: 'rejected', to: '+15555550100', text: 'will fail' }),
+    })
+  })
+  it('refuses an Idempotency-Key header that is present but empty', async () => {
+    const res = await post('/api/v1/messages', { to: '+15555550100', text: 'hi' }, key, { 'idempotency-key': '' })
+    expect(res.status).toBe(400)
+    expect(await res.json()).toEqual({ error: { code: 'invalid_idempotency_key', message: expect.any(String) } })
+  })
   it('reports a refusal in the error envelope', async () => {
     const res = await post('/api/v1/messages', { to: '+15555550199', text: 'hi' }, key)
     expect(res.status).toBe(403)

@@ -15,11 +15,11 @@ describe('pickFixtureFields', () => {
     })
     expect(FIELD_ALLOWLIST['send-ok'].data).toEqual({
       shape: 'object',
-      fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' },
+      fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number', error: 'number' },
     })
     expect(FIELD_ALLOWLIST['chat-messages'].data).toEqual({
       shape: 'objects',
-      fields: { guid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' },
+      fields: { guid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number', error: 'number' },
     })
     expect(FIELD_ALLOWLIST['send-400'].error).toEqual({ fields: { type: 'string', message: 'string' } })
     expect(FIELD_ALLOWLIST['send-400'].data).toBeUndefined()
@@ -56,10 +56,17 @@ describe('pickFixtureFields', () => {
     expect(out).toEqual({ status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'm', _otherFields: ['trace'] }, _otherFields: ['data'] })
   })
 
-  it('keeps a send success to the five fields', () => {
-    const out = pick('send-ok', { status: 200, message: 'Message sent!', data: { guid: GOOD, tempGuid: GOOD, text: 'x', isFromMe: true, dateCreated: 5, handle: {}, chats: [] } })
-    expect(Object.keys(out.data).sort()).toEqual(['_otherFields', 'dateCreated', 'guid', 'isFromMe', 'tempGuid', 'text'])
+  it('keeps a send success to the six fields', () => {
+    const out = pick('send-ok', { status: 200, message: 'Message sent!', data: { guid: GOOD, tempGuid: GOOD, text: 'x', isFromMe: true, dateCreated: 5, error: 0, handle: {}, chats: [] } })
+    expect(Object.keys(out.data).sort()).toEqual(['_otherFields', 'dateCreated', 'error', 'guid', 'isFromMe', 'tempGuid', 'text'])
     expect(out.data._otherFields).toEqual(['chats', 'handle'])
+  })
+
+  // The client reads `error` to tell a message that failed inside Messages from a sent one.
+  it('keeps a numeric error on a message and drops any other kind', () => {
+    const out = pick('chat-messages', { status: 200, message: 'Success', data: [{ guid: GOOD, error: 22 }, { guid: GOOD2, error: 'Real Person Name' }] })
+    expect(out.data[0]).toEqual({ guid: GOOD, error: 22, _otherFields: [] })
+    expect(out.data[1]).toEqual({ guid: GOOD2, error: null, _otherFields: ['error(unexpected type)'] })
   })
 
   it('does not mutate its input', () => {
@@ -209,9 +216,9 @@ describe('pickFixtureFields', () => {
     const M = 'Real Person Name REALNUMBER15551234567 real.person@realdomain.test SECRETVALUE'
     const docs: Array<[Parameters<typeof pickFixtureFields>[0], unknown]> = [
       ['server-info', { status: 15551234567, message: `connect ECONNREFUSED 198.51.100.7:1234 ${M}`, data: { server_version: `1.9.12 ${M}`, os_version: M, private_api: M, helper_connected: M, detected_imessage: '(555) 555-0123 REALNUMBER15551234567' } }],
-      ['send-ok', { status: 200, message: M, data: { guid: M, tempGuid: `p:0/${M}`, text: M, isFromMe: M, dateCreated: M } }],
+      ['send-ok', { status: 200, message: M, data: { guid: M, tempGuid: `p:0/${M}`, text: M, isFromMe: M, dateCreated: M, error: M } }],
       ['send-400', { status: 400, message: M, error: { type: '/Users/someone/' + M, message: `/Users/someone/${M}` } }],
-      ['chat-messages', { status: 200, message: M, data: [{ guid: M, text: M, isFromMe: M, dateCreated: M }, M] }],
+      ['chat-messages', { status: 200, message: M, data: [{ guid: M, text: M, isFromMe: M, dateCreated: M, error: M }, M] }],
     ]
     for (const [kind, raw] of docs) {
       const text = JSON.stringify(scrubFixture(pickFixtureFields(kind, raw)))

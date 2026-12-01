@@ -4,7 +4,7 @@ import type { FakeBackend } from '../backend/fake'
 import { createCaller, revokeCaller } from '../callers/callers'
 import type { Recipient } from '../types'
 import { recipientKey } from '../addresses'
-import { SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
+import { AMBIGUOUS_RETRY_MS, SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
 
 function setup(opts: { recipients?: Recipient[] } = {}) {
   const core = createTestCore()
@@ -74,8 +74,61 @@ describe('send queue', () => {
     fake.script('ambiguous')
     const m = q('hello')
     expect((await attempt(core, m.id)).status).toBe('queued')
-    core.advance(5_000); await tick(core)
+    core.advance(AMBIGUOUS_RETRY_MS); await tick(core)
     expect(loadMessage(core, m.id)?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(1)
+  })
+  // A send that timed out may still be in flight inside the backend: a re-send too soon is refused there as a duplicate, or sent twice.
+  it('waits 75 s after an ambiguous outcome before sending again', async () => {
+    const { core, fake, q } = setup()
+    expect(AMBIGUOUS_RETRY_MS).toBe(75_000)
+    let sends = 0
+    const sendText = fake.sendText
+    fake.sendText = (input) => { sends++; return sendText(input) }
+    fake.script('ambiguous')
+    const m = q('hello')
+    expect(await attempt(core, m.id)).toMatchObject({ status: 'queued', attempts: 1 })
+    expect(sends).toBe(1)
+    for (const step of [5_000, 10_000, 45_000, 14_999]) { core.advance(step); await tick(core) } // 74.999 s after the outcome
+    expect(sends).toBe(1)
+    core.advance(1); await tick(core)
+    expect(sends).toBe(2)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', attempts: 2 })
+  })
+  it('waits the longer of 75 s and the normal backoff after an ambiguous outcome', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable', 'retryable', 'retryable', 'ambiguous')
+    const m = q('hello')
+    await attempt(core, m.id)
+    for (const step of [5_000, 15_000, 60_000]) { core.advance(step); await tick(core) }
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 4 })
+    core.advance(AMBIGUOUS_RETRY_MS); await tick(core) // the backoff after four sends is 300 s
+    expect(fake.sent).toHaveLength(0)
+    core.advance(300_000 - AMBIGUOUS_RETRY_MS); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', attempts: 5 })
+  })
+  it('waits 75 s after startup recovery finds nothing for an interrupted send', async () => {
+    const { core, fake, q } = setup()
+    const m = q('hello')
+    core.db.$client.prepare(`update messages set status = 'sending', claimed_at = ?, first_attempt_at = ? where id = ?`).run(core.clock().getTime(), core.clock().getTime(), m.id)
+    await recoverInterrupted(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 1 })
+    core.advance(AMBIGUOUS_RETRY_MS - 1); await tick(core)
+    expect(fake.sent).toHaveLength(0)
+    core.advance(1); await tick(core)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('waits 75 s after a stale sending row is looked up and not found', async () => {
+    const { core, fake, q } = setup()
+    fake.script('ambiguous'); fake.setLookupDown(true)
+    const m = q('hello')
+    await attempt(core, m.id) // left 'sending': the outcome is unknown and the lookup failed
+    fake.setLookupDown(false); core.advance(SENDING_STALE_MS + 1); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 1 })
+    core.advance(AMBIGUOUS_RETRY_MS - 1); await tick(core)
+    expect(fake.sent).toHaveLength(0)
+    core.advance(1); await tick(core)
     expect(fake.sent).toHaveLength(1)
   })
   it('never re-sends while it cannot look the message up', async () => {
@@ -142,7 +195,7 @@ describe('send queue', () => {
     fake.script('ambiguous')
     const m = q('same')
     expect((await attempt(core, m.id)).status).toBe('queued')
-    core.advance(5_000); await tick(core)
+    core.advance(AMBIGUOUS_RETRY_MS); await tick(core)
     const second = loadMessage(core, m.id)
     expect(second?.status).toBe('sent')
     expect(fake.sent).toHaveLength(2)
@@ -159,6 +212,20 @@ describe('send queue', () => {
     core.advance(5_000); await tick(core)
     expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', backendGuid: fake.sent[0].guid })
     expect(fake.sent).toHaveLength(1)
+  })
+  // BlueBubbles answers 500 for a send that failed inside Messages and keeps the failed row; that row is not a sent message.
+  it('re-sends a message whose first send left only a failed row behind', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    expect((await attempt(core, m.id)).status).toBe('queued')
+    fake.sent.push({ to: person, text: 'hello', tempId: 'whatever', guid: 'errored-guid', at: core.clock(), error: 22 })
+    core.advance(5_000); await tick(core)
+    const after = loadMessage(core, m.id)
+    expect(after).toMatchObject({ status: 'sent', attempts: 2 })
+    expect(after?.backendGuid).not.toBe('errored-guid')
+    expect(fake.sent.map(s => s.error ?? 0)).toEqual([22, 0])
+    expect(after?.backendGuid).toBe(fake.sent[1].guid)
   })
   it('does not re-send while the lookup before a re-send is failing', async () => {
     const { core, fake, q } = setup()
@@ -206,12 +273,33 @@ describe('send queue', () => {
     await held
     core.advance(SENDING_STALE_MS + 1); await tick(core) // taken over, looked up, re-queued
     expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 2 })
-    core.advance(15_000); await tick(core) // claimed, looked up, sent
+    core.advance(AMBIGUOUS_RETRY_MS); await tick(core) // claimed, looked up, sent
     expect(fake.sent).toHaveLength(1)
     release(null)
     await slow
     expect(fake.sent).toHaveLength(1)
     expect(loadMessage(core, m.id)?.status).toBe('sent')
+  })
+  // The lookup before a re-send can take many seconds; a caller revoked in that time must not get the text out.
+  it('does not send when the caller is revoked while the pre-send lookup is pending', async () => {
+    const { core, fake, q, caller } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    await attempt(core, m.id)
+    let release!: (guid: string | null) => void
+    let entered!: () => void
+    const held = new Promise<void>(resolve => { entered = resolve })
+    fake.findOwnMessage = () => {
+      entered()
+      return new Promise(resolve => { release = resolve })
+    }
+    core.advance(5_000)
+    const slow = attempt(core, m.id)
+    await held
+    revokeCaller(core, caller.id)
+    release(null)
+    expect(await slow).toMatchObject({ status: 'failed', failureReason: 'caller_revoked', attempts: 1 })
+    expect(fake.sent).toHaveLength(0)
   })
   it('fails a stale sending row as expired when the lookup finds nothing after its expiry', async () => {
     const { core, fake, q } = setup()
@@ -222,13 +310,42 @@ describe('send queue', () => {
     expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
     expect(fake.sent).toHaveLength(0)
   })
-  it('fails a retried message on a final error', async () => {
+  // A rejection of a re-send can mean "the first send is still in flight", so it is not trusted: the message is looked up instead.
+  it('does not fail a retried message on a final error: it looks the message up and queues it again', async () => {
     const { core, fake, q } = setup()
     fake.script('retryable', 'final')
     const m = q('hello')
     await attempt(core, m.id)
     core.advance(5_000); await tick(core)
-    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'rejected', attempts: 2 })
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', failureReason: null, attempts: 2 })
+    expect(fake.sent).toHaveLength(0)
+    core.advance(AMBIGUOUS_RETRY_MS - 1); await tick(core)
+    expect(fake.sent).toHaveLength(0)
+    core.advance(1); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', attempts: 3 })
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('records a retried message as sent when the re-send is rejected because the first send went out', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    await attempt(core, m.id)
+    // The first send lands while the re-send is being refused as a duplicate.
+    fake.sendText = async ({ to, text, tempId }) => {
+      fake.sent.push({ to, text, tempId, guid: 'landed-late', at: core.clock() })
+      return { kind: 'final', error: 'HTTP 400: duplicate' }
+    }
+    core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', backendGuid: 'landed-late', failureReason: null })
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('a retried message that keeps being rejected fails as expired, never as rejected', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable', 'final', 'final', 'final')
+    const m = q('hello', 600_000)
+    await attempt(core, m.id)
+    for (let i = 0; i < 8; i++) { core.advance(100_000); await tick(core) }
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
     expect(fake.sent).toHaveLength(0)
   })
   it('a tick that overlaps a running tick does nothing', async () => {
