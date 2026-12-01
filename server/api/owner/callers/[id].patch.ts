@@ -10,7 +10,7 @@ export default defineOwnerHandler(async (event, owner, core) => {
     setResponseStatus(event, 400)
     return errorBody('invalid', 'The body must be a JSON object with at least one field to change.')
   }
-  const parsed = parseCallerFields(body.value, { name: false })
+  const parsed = parseCallerFields(body.value, { name: false, now: core.clock().getTime() })
   if (!parsed.ok) {
     setResponseStatus(event, 400)
     return errorBody('invalid', parsed.message)

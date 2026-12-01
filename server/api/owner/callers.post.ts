@@ -11,7 +11,7 @@ export default defineOwnerHandler(async (event, owner, core) => {
     setResponseStatus(event, 400)
     return errorBody('invalid', SHAPE)
   }
-  const parsed = parseCallerFields(body.value, { name: true })
+  const parsed = parseCallerFields(body.value, { name: true, now: core.clock().getTime() })
   if (!parsed.ok) {
     setResponseStatus(event, 400)
     return errorBody('invalid', parsed.message)

@@ -108,7 +108,7 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d
  * The caller fields in a request body: unknown fields and wrong types are refused, and a recipient that is not an
  * address or `chat:<id>` is refused naming its position (never its text). Values are validated further by the core.
  */
-export function parseCallerFields(body: Record<string, unknown>, opts: { name: boolean }): { ok: true; fields: CallerFields } | { ok: false; message: string } {
+export function parseCallerFields(body: Record<string, unknown>, opts: { name: boolean; now: number }): { ok: true; fields: CallerFields } | { ok: false; message: string } {
   const allowed = new Set(['permissions', 'recipients', 'anyone', 'rate_per_minute', 'daily_cap', 'max_length', 'prefix', 'expires_at', ...(opts.name ? ['name'] : [])])
   for (const field of Object.keys(body)) {
     if (!allowed.has(field)) return { ok: false, message: `unknown field ${JSON.stringify(field.slice(0, 40))}` }
@@ -149,7 +149,11 @@ export function parseCallerFields(body: Record<string, unknown>, opts: { name: b
   }
   if (body.expires_at !== undefined) {
     if (body.expires_at === null) out.expiresAt = null
-    else if (typeof body.expires_at === 'string' && ISO_DATE.test(body.expires_at) && Number.isFinite(new Date(body.expires_at).getTime())) out.expiresAt = new Date(body.expires_at)
+    else if (typeof body.expires_at === 'string' && ISO_DATE.test(body.expires_at) && Number.isFinite(new Date(body.expires_at).getTime())) {
+      // A key that is already expired is a mistake; revoking is how a key is ended.
+      if (new Date(body.expires_at).getTime() <= opts.now) return bad('expires_at must be in the future')
+      out.expiresAt = new Date(body.expires_at)
+    }
     else return bad('expires_at must be an ISO 8601 date and time with a zone, such as 2027-01-31T12:00:00Z, or null')
   }
   return { ok: true, fields: out }

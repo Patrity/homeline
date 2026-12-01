@@ -401,6 +401,46 @@ describe('BlueBubbles backend', () => {
       const out = await long.backend.raw({ method: 'GET', path: '/api/v1/x' })
       expect((out.body as string).length).toBe(262_144)
     })
+    // A large answer (a file download, say) must not be read into memory whole: reading stops just past the limit.
+    it('stops reading an answer far larger than the limit, and returns its start as text', async () => {
+      let pulled = 0
+      let cancelled = false
+      const chunk = new TextEncoder().encode('a'.repeat(65_536))
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          pulled++
+          if (pulled > 10_000) controller.close()
+          else controller.enqueue(chunk)
+        },
+        cancel() { cancelled = true },
+      })
+      const { backend } = stub([new Response(body, { status: 200 })])
+      const out = await backend.raw({ method: 'GET', path: '/api/v1/x' })
+      expect(out.status).toBe(200)
+      expect((out.body as string).length).toBe(262_144)
+      expect(cancelled).toBe(true)
+      // 10 000 chunks were on offer (about 650 MB); only a few past the limit were taken.
+      expect(pulled).toBeLessThan(40)
+    })
+    it('scrubs the password from an oversized JSON answer where JSON has escaped it', async () => {
+      const password = 'pw"with\\slash'
+      const text = JSON.stringify({ settings: { password }, filler: 'a'.repeat(300_000) })
+      const { backend } = stub([new Response(text, { status: 200 })], password)
+      const out = await backend.raw({ method: 'GET', path: '/api/v1/x' })
+      expect(typeof out.body).toBe('string')
+      expect(out.body as string).not.toContain(JSON.stringify(password).slice(1, -1))
+      expect(out.body as string).not.toContain(password)
+    })
+    it('works when the configured address carries a path prefix', async () => {
+      const requests: string[] = []
+      const fetchImpl = (async (input: RequestInfo | URL) => {
+        requests.push(String(input))
+        return json(200, { ok: true })
+      }) as typeof fetch
+      const prefixed = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234/bb/', password: 'secret', fetchImpl })
+      expect(await prefixed.raw({ method: 'GET', path: '/api/v1/server/info' })).toEqual({ status: 200, body: { ok: true } })
+      expect(new URL(requests[0]!).pathname).toBe('/bb/api/v1/server/info')
+    })
     it('returns an error status with its body instead of throwing', async () => {
       const { backend } = stub([json(500, { message: 'broken' })])
       expect(await backend.raw({ method: 'GET', path: '/api/v1/x' })).toEqual({ status: 500, body: { message: 'broken' } })

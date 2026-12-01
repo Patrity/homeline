@@ -147,6 +147,7 @@ describe('the owner routes', async () => {
     ['permissions that are not a list', { name: 'odd', permissions: 'send' }],
     ['a limit that is not a number', { name: 'odd', rate_per_minute: '5' }],
     ['an expiry that is not a date', { name: 'odd', expires_at: 'tomorrow' }],
+    ['an expiry in the past', { name: 'odd', expires_at: '2001-01-01T00:00:00Z' }],
     ['anyone that is not a boolean', { name: 'odd', anyone: 'yes' }],
     ['a read and send key set to anyone', { name: 'odd', anyone: true, permissions: ['send', 'read'] }],
   ])('refuses %s with 400', async (_what, body) => {

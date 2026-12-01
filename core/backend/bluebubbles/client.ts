@@ -84,15 +84,45 @@ function scrubValue(value: unknown, scrub: (s: string) => string): unknown {
   return value
 }
 
-/** A pass-through answer: parsed JSON when it is JSON and not too long, otherwise text cut at MAX_RAW_BODY; scrubbed either way. */
-function rawBody(text: string, scrub: (s: string) => string): unknown {
-  if (text.length <= MAX_RAW_BODY) {
+/** The most bytes of a pass-through answer that are read: enough for MAX_RAW_BODY characters of any text, plus room for the scrub. */
+const MAX_RAW_BYTES = MAX_RAW_BODY * 4 + 1024
+
+/** Reads at most MAX_RAW_BYTES of a response and stops the transfer there, so a large answer is never held in memory. */
+async function readCapped(res: Response): Promise<{ text: string; complete: boolean }> {
+  if (!res.body) return { text: '', complete: true }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  let complete = true
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    const room = MAX_RAW_BYTES - size
+    if (value.byteLength > room) {
+      chunks.push(value.subarray(0, room))
+      size += room
+      complete = false
+      await reader.cancel().catch(() => {})
+      break
+    }
+    chunks.push(value)
+    size += value.byteLength
+  }
+  return { text: new TextDecoder().decode(Buffer.concat(chunks, size)), complete }
+}
+
+/** A pass-through answer: parsed JSON when it is whole, is JSON and is not too long; otherwise text cut at MAX_RAW_BODY. Scrubbed either way. */
+function rawBody(read: { text: string; complete: boolean }, scrub: (s: string) => string, password: string): unknown {
+  if (read.complete && read.text.length <= MAX_RAW_BODY) {
     try {
-      return scrubValue(JSON.parse(text), scrub)
+      return scrubValue(JSON.parse(read.text), scrub)
     } catch {
       // Not JSON: returned as text below.
     }
   }
+  // The text may be JSON that was too long to parse, in which JSON has escaped the password's quotes and backslashes.
+  const escaped = JSON.stringify(password).slice(1, -1)
+  const text = escaped === password ? read.text : read.text.split(escaped).join('[redacted]')
   // Scrubbed before it is cut, so a cut cannot leave the start of the password at the end of the text.
   return scrub(text).slice(0, MAX_RAW_BODY)
 }
@@ -238,14 +268,16 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
     async raw({ method, path, query, body }) {
       // The owner's route has validated the path; this is the second check, at the one place a request leaves.
       const target = new URL(`${base}${path}`)
-      if (!path.startsWith('/api/v1/') || target.origin !== new URL(base).origin || !target.pathname.startsWith('/api/v1/') || target.search !== '' || target.hash !== '') {
+      // The configured address may carry a path prefix; the request must stay under that prefix's /api/v1/.
+      const configured = new URL(`${base}/`)
+      if (!path.startsWith('/api/v1/') || target.origin !== configured.origin || !target.pathname.startsWith(`${configured.pathname}api/v1/`) || target.search !== '' || target.hash !== '') {
         throw new TypeError('raw: path is not a path under /api/v1/')
       }
       const params = new URLSearchParams()
       for (const [name, value] of Object.entries(query ?? {})) params.append(name, value)
       params.set('password', opts.password)
       let res: Response
-      let text: string
+      let read: { text: string; complete: boolean }
       try {
         res = await fetchImpl(`${target.origin}${target.pathname}?${params}`, {
           method,
@@ -255,11 +287,11 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
           redirect: 'manual',
           signal: AbortSignal.timeout(timeoutMs),
         })
-        text = await res.text()
+        read = await readCapped(res)
       } catch (e) {
         throw new BackendUnavailable(safe(`BlueBubbles unreachable (${describeNetworkError(e)})`))
       }
-      return { status: res.status, body: rawBody(text, scrub) }
+      return { status: res.status, body: rawBody(read, scrub, opts.password) }
     },
 
     subscribe(onEvent): () => void {
