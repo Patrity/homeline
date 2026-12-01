@@ -10,7 +10,7 @@ describe('normaliseAddress', () => {
   ])('%s -> %s', (input, address) => expect(normaliseAddress(input)).toEqual({ ok: true, address }))
 
   it.each([
-    ['555-555-0100', 'not_e164'],        // Review Focus 1: never guess a country
+    ['555-555-0100', 'not_e164'],        // never guess a country
     ['(555) 555-0100', 'not_e164'],
     ['15555550100', 'not_e164'],
     ['+0555555010', 'not_e164'],
