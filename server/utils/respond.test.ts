@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import type { Message } from '../../core/types'
 import type { OutEvent } from '../../core/events/read'
-import { sendResponse, serialiseEvent, serialiseMessage } from './respond'
+import type { ThreadItem } from '../../core/chats/read'
+import { sendResponse, serialiseEvent, serialiseMessage, serialiseThreadItem } from './respond'
 
 function message(patch: Partial<Message>): Message {
   return {
@@ -76,5 +77,31 @@ describe('the serialised event', () => {
     for (const type of ['delivered', 'read'] as const) {
       expect(keys({ ...base, from: null, type, messageId: 'msg_1' })).toEqual(['at', 'chat', 'from', 'message_id', 'seq', 'type'])
     }
+  })
+})
+
+describe('the serialised thread item', () => {
+  const base: ThreadItem = {
+    id: 'in_abc', type: 'message', at: new Date('2026-06-01T12:00:00Z'), fromMe: false, from: '+15555550100', sentBy: null,
+    text: 'are you home?', untrusted: true, targetMessageId: null, tapback: null, removed: false,
+  }
+  it('marks an inbound message untrusted and carries no tapback fields', () => {
+    expect(serialiseThreadItem(base)).toEqual({
+      id: 'in_abc', type: 'message', at: '2026-06-01T12:00:00.000Z', from_me: false, from: '+15555550100', sent_by: null,
+      text: 'are you home?', untrusted: true,
+    })
+  })
+  it('never writes untrusted: false', () => {
+    const out = serialiseThreadItem({ ...base, id: 'msg_1', fromMe: true, from: null, sentBy: 'alerts', untrusted: false })
+    expect(out).toMatchObject({ sent_by: 'alerts', text: 'are you home?' })
+    expect('untrusted' in out).toBe(false)
+  })
+  it('gives a tapback its fields and no text', () => {
+    const out = serialiseThreadItem({ ...base, type: 'tapback', text: null, untrusted: false, tapback: 'like', removed: true, targetMessageId: 'msg_1' })
+    expect(out).toEqual({
+      id: 'in_abc', type: 'tapback', at: '2026-06-01T12:00:00.000Z', from_me: false, from: '+15555550100', sent_by: null,
+      tapback: 'like', removed: true, target_message_id: 'msg_1',
+    })
+    expect('text' in out).toBe(false)
   })
 })

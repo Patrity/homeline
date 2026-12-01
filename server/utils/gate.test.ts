@@ -102,6 +102,25 @@ describe('runGate', () => {
     expect(o).toMatchObject({ caller: { name: 'alerts' } })
     rejected(gate('POST', '/api/v1/events', { ...auth, 'content-type': 'application/json' }), 404, 'not_found')
   })
+  it('passes the chat, tapback, typing and mark-as-read routes by method and exact shape, and no other', () => {
+    const auth = { authorization: `Bearer ${goodKey}` }
+    const json = { ...auth, 'content-type': 'application/json' }
+    pass(gate('GET', '/api/v1/chats', auth))
+    pass(gate('GET', '/api/v1/chats/+15555550100/messages?limit=5&before=9', auth))
+    pass(gate('GET', '/api/v1/chats/chat:abc123/messages', auth))
+    pass(gate('GET', '/api/v1/chats/name@example.com/messages', auth))
+    pass(gate('POST', '/api/v1/chats/+15555550100/typing', json))
+    pass(gate('POST', '/api/v1/chats/+15555550100/read', json))
+    pass(gate('POST', '/api/v1/messages/msg_1/reactions', json))
+    pass(gate('DELETE', '/api/v1/messages/msg_1/reactions/like', auth))
+    for (const [method, path] of [
+      ['PUT', '/api/v1/chats/x/typing'], ['GET', '/api/v1/chats/x'], ['GET', '/api/v1/chats/x/messages/y'],
+      ['POST', '/api/v1/messages/x/reactions/like'], ['POST', '/api/v1/chats'], ['GET', '/api/v1/chats/x/typing'],
+      ['GET', '/api/v1/messages/x/reactions'], ['DELETE', '/api/v1/messages/x/reactions'], ['DELETE', '/api/v1/messages/x'],
+      ['DELETE', '/api/v1/chats/x/messages'], ['POST', '/api/v1/chats/x/y/typing'],
+    ] as const) rejected(gate(method, path, auth), 404, 'not_found')
+    rejected(gate('GET', '/api/v1/chats/%2B15555550100/messages', auth), 400, 'invalid')
+  })
   it('lets health through without a credential', () => pass(gate('GET', '/api/health')))
   it('404s an unknown API path before looking at any credential', () => {
     const o = gate('GET', '/api/v1/nope', { authorization: 'Bearer hl_wrong' })

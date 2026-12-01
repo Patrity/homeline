@@ -18,6 +18,10 @@ export type GateOutcome =
 /** Query parameter names that look like a credential, compared in lower case. */
 const CREDENTIAL_PARAMS = new Set(['key', 'api_key', 'apikey', 'token', 'access_token', 'password', 'authorization'])
 const MESSAGE_PATH = /^\/api\/v1\/messages\/[^/]+$/
+const CHAT_GET_PATH = /^\/api\/v1\/chats\/[^/]+\/messages$/
+const CHAT_POST_PATH = /^\/api\/v1\/chats\/[^/]+\/(?:typing|read)$/
+const REACTIONS_PATH = /^\/api\/v1\/messages\/[^/]+\/reactions$/
+const REACTION_PATH = /^\/api\/v1\/messages\/[^/]+\/reactions\/[^/]+$/
 const BEARER = /^bearer\s+(\S+)$/i
 const UNKNOWN_CLIENT = 'unknown'
 
@@ -60,8 +64,10 @@ function isWellFormed(raw: string, routerPath: string): boolean {
 
 function isKnownRoute(method: string, path: string): boolean {
   if (method === 'POST' && path === '/api/v1/messages') return true
-  if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events')) return true
-  return method === 'GET' && MESSAGE_PATH.test(path)
+  if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events' || path === '/api/v1/chats')) return true
+  if (method === 'GET') return MESSAGE_PATH.test(path) || CHAT_GET_PATH.test(path)
+  if (method === 'POST') return CHAT_POST_PATH.test(path) || REACTIONS_PATH.test(path)
+  return method === 'DELETE' && REACTION_PATH.test(path)
 }
 
 /** Decides whether an HTTP request may reach a route. Pure: the framework adapter is server/middleware/gate.ts. */

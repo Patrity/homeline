@@ -1,4 +1,7 @@
 import type { H3Event } from 'h3'
+import { actorOf, recordAudit, type AuditInput } from '../../core/audit/audit'
+import { getCaller } from '../../core/callers/callers'
+import type { ThreadItem } from '../../core/chats/read'
 import type { OutEvent } from '../../core/events/read'
 import type { Core } from '../../core/index'
 import type { Caller, Message, MessageStatus, Recipient } from '../../core/types'
@@ -112,3 +115,71 @@ export function serialiseEvent(e: OutEvent): Record<string, unknown> {
   if (e.targetSentBy !== undefined) out.target_sent_by = e.targetSentBy
   return out
 }
+
+/** A thread item as it goes on the wire. `untrusted` appears only when true, and a tapback carries no `text`. */
+export function serialiseThreadItem(item: ThreadItem): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: item.id,
+    type: item.type,
+    at: item.at.toISOString(),
+    from_me: item.fromMe,
+    from: item.from,
+    sent_by: item.sentBy,
+  }
+  if (item.type === 'message') {
+    out.text = item.text
+    if (item.untrusted) out.untrusted = true
+  }
+  else {
+    out.tapback = item.tapback
+    out.removed = item.removed
+    out.target_message_id = item.targetMessageId
+  }
+  return out
+}
+
+/** Sets the status of a failed core result, and Retry-After when it carries one; returns the error body. */
+export function failureBody(
+  event: H3Event,
+  result: { status: number; code: string; message: string; retryAfterSeconds?: number },
+): ErrorBody {
+  setResponseStatus(event, result.status)
+  if (result.retryAfterSeconds !== undefined && (result.status === 429 || result.status === 503)) {
+    setResponseHeader(event, 'retry-after', result.retryAfterSeconds)
+  }
+  return errorBody(result.code, result.message)
+}
+
+/**
+ * The JSON object in a request body: `{ ok: true, value: undefined }` for no body, `{ ok: false }` when the body is
+ * not JSON or not an object. Reading the body is an await, so a caller must be reloaded afterwards (see freshCaller).
+ */
+export async function readJsonObject(event: H3Event): Promise<{ ok: true; value: Record<string, unknown> | undefined } | { ok: false }> {
+  const raw = await readRawBody(event, 'utf8')
+  if (raw === undefined || raw.trim() === '') return { ok: true, value: undefined }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  }
+  catch {
+    return { ok: false }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ok: false }
+  return { ok: true, value: parsed as Record<string, unknown> }
+}
+
+/**
+ * The caller as stored now, or null when it is gone, revoked or expired. A route that has awaited anything since
+ * authentication (reading a body) calls this before handing the caller to a core function that trusts it. A refusal
+ * is audited here, since the core function never runs.
+ */
+export function freshCaller(core: Core, caller: Caller, action: AuditInput['action'], clientAddress: string | null): Caller | null {
+  const fresh = getCaller(core, caller.id)
+  const usable = fresh !== null && fresh.id === caller.id && fresh.revokedAt === null
+    && (fresh.expiresAt === null || fresh.expiresAt.getTime() > core.clock().getTime())
+  if (usable) return fresh
+  recordAudit(core, { actor: actorOf(caller), action, result: 'refused', reason: 'permission_denied', clientAddress })
+  return null
+}
+
+export const REVOKED_BODY = errorBody('permission_denied', 'this caller is no longer allowed to make this request')

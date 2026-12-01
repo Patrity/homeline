@@ -546,6 +546,31 @@ Added 2026-12-01, after step A (inbound and send fixes) and its reviews. They we
 - Events are not pruned yet, and reads of the event log are not rate-limited.
 - Nothing limits how many long-polls one key holds open.
 
+## Amendments from the reads step
+
+Added 2026-12-01, after step B (reads and limits) and its reviews. They were decided during the build and await the maintainer's confirmation.
+
+**Routes**
+
+- **Six routes.** `GET /chats` answers `{"chats":[{"id":…}],"anyone":false}`. `GET /chats/{id}/messages?limit=&before=` answers `{"messages":[…],"next_before":<milliseconds or null>}`. `POST /chats/{id}/typing` takes `{"on":true}`. `POST /chats/{id}/read` takes no body or `{}`. `POST /messages/{id}/reactions` takes `{"type":"like"}`. `DELETE /messages/{id}/reactions/{type}` takes no body. The last four answer `{"ok":true}`. A body with an unknown field or a wrong type answers 400 `invalid`.
+- **A chat id is written as it is in the path** (`+15555550100`, `name@example.com`, `chat:abc123`). The gate refuses any path containing `%`, so a chat id is never percent-encoded.
+- **The gate knows the six routes by method and exact shape.** Any other method or shape stays an unknown route.
+- **`GET /chats` returns the caller's own list.** It does not list the chats BlueBubbles holds.
+- **In a thread, text is marked untrusted unless the reading key itself sent that message.** A message another key sent, and everything a person wrote, carries `"untrusted": true`. The field is left out when it would be false. `sent_by` names the key that sent a message through Homeline.
+- **A reaction to a message in a chat the caller may not use answers 404**, the same as a message that does not exist, so the answer never confirms that the message is there.
+
+**Limits**
+
+- **Every key is limited to 120 requests a minute**, counted at the gate for any request with a valid key. Only the first refusal in a window is written to the audit log, so a caller that keeps going cannot grow it. The answer is 429 `too_many_requests` with `Retry-After`.
+- **A key may hold 2 long-polls open.** A third answers 429 `too_many_waits`.
+- **Tapbacks, typing and mark-as-read are not queued.** When BlueBubbles cannot be reached the answer is 503 with `Retry-After` and the caller retries. Such a call still counts against the caller's per-minute rate (and a tapback against the daily cap), because its outcome is unknown; a call BlueBubbles refused does not count.
+
+**Retention and recovery**
+
+- **Retention runs hourly.** Events are kept 30 days and audit entries 90. Sent messages are deleted along with the audit entries that cover them.
+- **The catch-up scan re-reads the last hour** before its position, where the inbound step re-read five minutes.
+- **A message of unknown outcome is reported `queued` until BlueBubbles can be asked**, even past its expiry, and is never sent after its expiry. This is the intended behaviour and no longer a known gap.
+
 ## Revised build order
 
 Decided by the maintainer on 2026-12-01, after the first step was built and running. The seven-step order under "Build order" above is replaced by the first step (done) and these four. The rule for all of them: nothing is added unless something that uses Homeline needs it now.

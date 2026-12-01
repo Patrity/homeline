@@ -5,11 +5,12 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fetch, setup, url } from '@nuxt/test-utils/e2e'
-import { createCaller } from '../../../core/callers/callers'
+import { createCaller, revokeCaller } from '../../../core/callers/callers'
 import { loadConfig } from '../../../core/config'
 import { openDb, type Db } from '../../../core/db/client'
 import { createCore } from '../../../core/index'
-import { person } from '../../../core/testing'
+import { person, stranger } from '../../../core/testing'
+import type { Core } from '../../../core/index'
 
 // The data directory does not exist yet: the server must create it and migrate the empty database itself.
 const parent = mkdtempSync(join(tmpdir(), 'homeline-routes-'))
@@ -21,6 +22,16 @@ let slowKey: string
 let noneKey: string
 let eventsKey: string
 let waitKey: string
+let core: Core
+let posterKey: string
+let readerKey: string
+let readOnlyKey: string
+let reactKey: string
+let reactElsewhereKey: string
+let presenceKey: string
+let slowActionKey: string
+let revokableId: string
+let revokableKey: string
 
 function post(path: string, body: unknown, bearer: string, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(path, {
@@ -46,12 +57,23 @@ describe('the messages and me routes', async () => {
     expect(existsSync(file)).toBe(true)
     db = openDb(file)
     expect(db.$client.prepare(`select count(*) as n from sqlite_master where name = 'callers'`).get()).toEqual({ n: 1 })
-    const core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir }), db })
+    core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir }), db })
     key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
     slowKey = createCaller(core, { kind: 'key', name: 'slow', permissions: ['send'], recipients: [person], ratePerMinute: 1 }).key
     eventsKey = createCaller(core, { kind: 'key', name: 'inbox', permissions: ['events'], recipients: [person] }).key
     waitKey = createCaller(core, { kind: 'key', name: 'waiter', permissions: ['events'], recipients: [person] }).key
     noneKey = createCaller(core, { kind: 'key', name: 'none', recipients: [person] }).key
+    const group = { kind: 'group' as const, chatId: 'abc123' }
+    posterKey = createCaller(core, { kind: 'key', name: 'poster', permissions: ['send'], recipients: [person] }).key
+    readerKey = createCaller(core, { kind: 'key', name: 'reader', permissions: ['send', 'read'], recipients: [person, group] }).key
+    readOnlyKey = createCaller(core, { kind: 'key', name: 'lookout', permissions: ['read'], recipients: [person] }).key
+    reactKey = createCaller(core, { kind: 'key', name: 'reactor', permissions: ['react'], recipients: [person] }).key
+    reactElsewhereKey = createCaller(core, { kind: 'key', name: 'elsewhere', permissions: ['react'], recipients: [stranger] }).key
+    presenceKey = createCaller(core, { kind: 'key', name: 'presence', permissions: ['presence'], recipients: [person, group] }).key
+    slowActionKey = createCaller(core, { kind: 'key', name: 'slowpresence', permissions: ['presence'], recipients: [person], ratePerMinute: 3 }).key
+    const revokable = createCaller(core, { kind: 'key', name: 'revokable', permissions: ['presence'], recipients: [person] })
+    revokableId = revokable.caller.id
+    revokableKey = revokable.key
   })
 
   afterAll(() => {
@@ -231,6 +253,149 @@ describe('the messages and me routes', async () => {
     })
     it('refuses the other methods', async () => {
       expect((await post('/api/v1/events', {}, eventsKey)).status).toBe(404)
+    })
+  })
+
+  // The fake backend in the server process cannot be scripted from here: a thread holds only what was sent through
+  // the API, so inbound messages and tapbacks are covered by the serialiser's own tests.
+  describe('chats, tapbacks, typing and mark-as-read', () => {
+    const del = (path: string, bearer: string) => fetch(path, { method: 'DELETE', headers: { authorization: `Bearer ${bearer}` } })
+    const errorCode = async (res: Response) => (await res.json()).error.code
+
+    it('lists the key\'s own chats', async () => {
+      const res = await get('/api/v1/chats', readerKey)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ chats: [{ id: '+15555550100' }, { id: 'chat:abc123' }], anyone: false })
+    })
+    it('refuses every route without its permission', async () => {
+      expect(await errorCode(await get('/api/v1/chats', posterKey))).toBe('permission_denied')
+      expect(await errorCode(await get('/api/v1/chats/+15555550100/messages', posterKey))).toBe('permission_denied')
+      expect(await errorCode(await post('/api/v1/chats/+15555550100/typing', { on: true }, posterKey))).toBe('permission_denied')
+      expect(await errorCode(await post('/api/v1/chats/+15555550100/read', {}, posterKey))).toBe('permission_denied')
+      expect(await errorCode(await post('/api/v1/messages/msg_x/reactions', { type: 'like' }, posterKey))).toBe('permission_denied')
+      expect(await errorCode(await del('/api/v1/messages/msg_x/reactions/like', posterKey))).toBe('permission_denied')
+    })
+    it('reads a thread with the + written as it is, labelling each message by who sent it', async () => {
+      const first = await post('/api/v1/messages', { to: '+15555550100', text: 'from the poster' }, posterKey)
+      expect(first.status).toBe(201)
+      const second = await post('/api/v1/messages', { to: '+15555550100', text: 'from the reader' }, readerKey)
+      expect(second.status).toBe(201)
+      const res = await get('/api/v1/chats/+15555550100/messages?limit=50', readerKey)
+      expect(res.status).toBe(200)
+      const body = await res.json()
+      const byText = (text: string) => body.messages.find((m: { text?: string }) => m.text === text)
+      expect(byText('from the poster')).toMatchObject({ type: 'message', from_me: true, sent_by: 'poster', untrusted: true })
+      const mine = byText('from the reader')
+      expect(mine).toMatchObject({ type: 'message', from_me: true, sent_by: 'reader' })
+      expect('untrusted' in mine).toBe(false)
+      expect(typeof mine.at).toBe('string')
+      expect(body.next_before === null || Number.isInteger(body.next_before)).toBe(true)
+    })
+    it('pages with next_before when the page is full', async () => {
+      const page = await (await get('/api/v1/chats/+15555550100/messages?limit=1', readerKey)).json()
+      expect(page.messages).toHaveLength(1)
+      expect(Number.isInteger(page.next_before)).toBe(true)
+      const older = await get(`/api/v1/chats/+15555550100/messages?limit=1&before=${page.next_before}`, readerKey)
+      expect(older.status).toBe(200)
+    })
+    it('reaches the handler for a group id and an email address written as they are', async () => {
+      const group = await get('/api/v1/chats/chat:abc123/messages', readerKey)
+      expect(group.status).toBe(200)
+      expect((await group.json()).messages).toEqual([])
+      // An address that is not on the list is refused by the handler, which proves it read the whole text.
+      const email = await get('/api/v1/chats/name@example.com/messages', readerKey)
+      expect(email.status).toBe(403)
+      expect(await errorCode(email)).toBe('recipient_not_allowed')
+    })
+    it('refuses a chat that is not on the list, and a bad query', async () => {
+      expect(await errorCode(await get('/api/v1/chats/+15555550199/messages', readerKey))).toBe('recipient_not_allowed')
+      for (const query of ['limit=abc', 'before=-1', 'limit=1&limit=2', 'limit=0', 'limit=51']) {
+        const res = await get(`/api/v1/chats/+15555550100/messages?${query}`, readerKey)
+        expect(res.status, query).toBe(400)
+        expect(await errorCode(res)).toBe('invalid')
+      }
+    })
+    it('reacts to a message sent through Homeline, and removes the tapback', async () => {
+      const sent = await (await post('/api/v1/messages', { to: '+15555550100', text: 'react to me' }, posterKey)).json()
+      const added = await post(`/api/v1/messages/${sent.id}/reactions`, { type: 'like' }, reactKey)
+      expect(added.status).toBe(200)
+      expect(await added.json()).toEqual({ ok: true })
+      const removed = await del(`/api/v1/messages/${sent.id}/reactions/like`, reactKey)
+      expect(removed.status).toBe(200)
+      expect(await removed.json()).toEqual({ ok: true })
+    })
+    it('answers 404 for a message in a chat the key may not use, and for one that does not exist', async () => {
+      const sent = await (await post('/api/v1/messages', { to: '+15555550100', text: 'not yours' }, posterKey)).json()
+      for (const path of [`/api/v1/messages/${sent.id}/reactions`, '/api/v1/messages/msg_nope/reactions']) {
+        const res = await post(path, { type: 'like' }, reactElsewhereKey)
+        expect(res.status).toBe(404)
+        expect(await errorCode(res)).toBe('not_found')
+      }
+    })
+    it('refuses an unknown tapback name, in the body and in the path', async () => {
+      const sent = await (await post('/api/v1/messages', { to: '+15555550100', text: 'wow' }, posterKey)).json()
+      const inPath = await del(`/api/v1/messages/${sent.id}/reactions/wow`, reactKey)
+      expect(inPath.status).toBe(400)
+      expect(await errorCode(inPath)).toBe('invalid_tapback')
+      expect(await errorCode(await post(`/api/v1/messages/${sent.id}/reactions`, { type: 'wow' }, reactKey))).toBe('invalid_tapback')
+    })
+    it('refuses a reaction body with a missing or unknown field, a wrong type or no JSON object', async () => {
+      for (const body of [{}, { type: 1 }, { type: 'like', x: 1 }, [], 'like']) {
+        const res = await post('/api/v1/messages/msg_x/reactions', body, reactKey)
+        expect(res.status, JSON.stringify(body)).toBe(400)
+        expect(await errorCode(res)).toBe('invalid')
+      }
+    })
+    it('shows typing and marks a chat read', async () => {
+      expect(await (await post('/api/v1/chats/+15555550100/typing', { on: true }, presenceKey)).json()).toEqual({ ok: true })
+      expect((await post('/api/v1/chats/+15555550100/typing', { on: false }, presenceKey)).status).toBe(200)
+      expect(await (await post('/api/v1/chats/chat:abc123/read', {}, presenceKey)).json()).toEqual({ ok: true })
+      const noBody = await fetch('/api/v1/chats/+15555550100/read', { method: 'POST', headers: { authorization: `Bearer ${presenceKey}` } })
+      expect(noBody.status).toBe(200)
+    })
+    it('refuses a presence call for a chat not on the list', async () => {
+      expect(await errorCode(await post('/api/v1/chats/+15555550199/typing', { on: true }, presenceKey))).toBe('recipient_not_allowed')
+      expect(await errorCode(await post('/api/v1/chats/+15555550199/read', {}, presenceKey))).toBe('recipient_not_allowed')
+    })
+    it('refuses a typing or read body that is not the documented shape', async () => {
+      for (const body of [{}, { on: 'yes' }, { on: true, x: 1 }, [], 'on']) {
+        const res = await post('/api/v1/chats/+15555550100/typing', body, presenceKey)
+        expect(res.status, JSON.stringify(body)).toBe(400)
+        expect(await errorCode(res)).toBe('invalid')
+      }
+      for (const body of [{ x: 1 }, [], 'x']) {
+        const res = await post('/api/v1/chats/+15555550100/read', body, presenceKey)
+        expect(res.status, JSON.stringify(body)).toBe(400)
+        expect(await errorCode(res)).toBe('invalid')
+      }
+    })
+    it('answers 429 with Retry-After when the per-minute rate is used up', async () => {
+      for (let i = 0; i < 3; i++) expect((await post('/api/v1/chats/+15555550100/typing', { on: true }, slowActionKey)).status).toBe(200)
+      const res = await post('/api/v1/chats/+15555550100/typing', { on: true }, slowActionKey)
+      expect(res.status).toBe(429)
+      expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0)
+      expect(await errorCode(res)).toBe('rate_limited')
+    })
+    // A key revoked between two calls gets nothing on the second.
+    it('refuses a key that has been revoked', async () => {
+      expect((await post('/api/v1/chats/+15555550100/typing', { on: true }, revokableKey)).status).toBe(200)
+      revokeCaller(core, revokableId)
+      const res = await post('/api/v1/chats/+15555550100/typing', { on: true }, revokableKey)
+      expect(res.status).toBe(401)
+    })
+    it('refuses a key in the query string of a new route', async () => {
+      expect((await fetch(url(`/api/v1/chats?key=${readOnlyKey}`))).status).toBe(400)
+      expect((await fetch(url(`/api/v1/chats/+15555550100/messages?token=${readOnlyKey}`))).status).toBe(400)
+    })
+    it('refuses other methods and shapes as unknown routes', async () => {
+      const cases: [string, string][] = [
+        ['PUT', '/api/v1/chats/x/typing'], ['GET', '/api/v1/chats/x'], ['GET', '/api/v1/chats/x/messages/y'],
+        ['POST', '/api/v1/messages/x/reactions/like'], ['POST', '/api/v1/chats'], ['DELETE', '/api/v1/messages/x/reactions'],
+      ]
+      for (const [method, path] of cases) {
+        const res = await fetch(path, { method, headers: { authorization: `Bearer ${readerKey}` } })
+        expect(res.status, `${method} ${path}`).toBe(404)
+      }
     })
   })
 })
