@@ -49,6 +49,18 @@ describe('callers', () => {
     expect(() => updateCaller(core, ok.caller.id, { permissions: ['send', 'events'] })).toThrow()
     expect(createCaller(core, { kind: 'key', name: 'reader', anyone: true, permissions: ['read', 'events'] }).caller.anyone).toBe(true)
   })
+  it('anyone always means an empty recipient list', () => {
+    // A stale list under anyone would be stored but never enforced.
+    const core = createTestCore()
+    const count = () => (core.db.$client.prepare('select count(*) as n from caller_recipients').get() as { n: number }).n
+    const a = createCaller(core, { kind: 'key', name: 'a', permissions: ['send'], anyone: true, recipients: [person] })
+    expect(a.caller.recipients).toEqual([])
+    expect(count()).toBe(0)
+    const b = createCaller(core, { kind: 'key', name: 'b', permissions: ['send'], recipients: [person] })
+    expect(count()).toBe(1)
+    expect(updateCaller(core, b.caller.id, { anyone: true }).recipients).toEqual([])
+    expect(count()).toBe(0)
+  })
   it('never allows "anyone" on an OAuth connection', () => {
     const core = createTestCore()
     expect(() => createCaller(core, { kind: 'oauth', name: 'connector', anyone: true, permissions: ['send'] })).toThrow()

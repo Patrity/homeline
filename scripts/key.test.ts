@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { authenticateKey } from '../core/callers/callers'
+import { authenticateKey, getCallerByName } from '../core/callers/callers'
 import { loadConfig } from '../core/config'
 import { createCore } from '../core/index'
 import { runKeyCommand } from './key'
@@ -77,5 +77,46 @@ describe('key command', () => {
     const shown = run(['show', 'b']).out.join('\n')
     expect(shown).toMatch(/\+15555550100/)
     expect(shown).toMatch(/chat:abc/)
+  })
+  it('refuses --anyone together with --to on create and set, and changes nothing', () => {
+    const create = run(['create', 'a', '--may', 'send', '--to', '+15555550100', '--anyone'])
+    expect(create.code).toBe(64)
+    expect(create.err.join('\n')).toMatch(/--anyone cannot be combined with --to/)
+    expect(run(['list']).out).toEqual([])
+    run(['create', 'b', '--may', 'send', '--to', '+15555550100'])
+    const before = run(['show', 'b']).out
+    const set = run(['set', 'b', '--to', '+15555550101', '--anyone'])
+    expect(set.code).toBe(64)
+    expect(set.err.join('\n')).toMatch(/--anyone cannot be combined with --to/)
+    expect(run(['show', 'b']).out).toEqual(before)
+  })
+  it('set --anyone on a key with recipients leaves an empty list', () => {
+    // A stale recipient list under anyone would be stored but never enforced.
+    run(['create', 'b', '--may', 'send', '--to', '+15555550100'])
+    expect(run(['set', 'b', '--anyone']).code).toBe(0)
+    const core = createCore({ config: loadConfig({ HOMELINE_DATA_DIR: dir, HOMELINE_BACKEND: 'fake' }) })
+    try {
+      const caller = getCallerByName(core, 'b')!
+      expect(caller.anyone).toBe(true)
+      expect(caller.recipients).toEqual([])
+      expect(core.db.$client.prepare('select count(*) as n from caller_recipients').get()).toEqual({ n: 0 })
+    } finally {
+      core.db.$client.close()
+    }
+  })
+  it('warns on err only when the key may message anyone, and shows it plainly', () => {
+    const anyone = run(['create', 'a', '--may', 'send', '--anyone'])
+    expect(anyone.err).toContain('Warning: this key may message anyone.')
+    expect(run(['show', 'a']).out.join('\n')).toMatch(/Talk to:\s+anyone/)
+    expect(run(['set', 'a', '--per-day', '5']).err).toContain('Warning: this key may message anyone.')
+    const named = run(['create', 'n', '--may', 'send', '--to', '+15555550100'])
+    expect(named.err).toEqual([])
+    expect(run(['set', 'n', '--per-day', '5']).err).toEqual([])
+  })
+  it('set with no options changes nothing', () => {
+    run(['create', 'b', '--may', 'send', '--to', '+15555550100'])
+    const before = run(['show', 'b']).out
+    expect(run(['set', 'b']).code).toBe(0)
+    expect(run(['show', 'b']).out).toEqual(before)
   })
 })

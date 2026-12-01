@@ -52,6 +52,7 @@ type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositi
 
 /** Turns parsed flags into a caller patch. Only the flags given appear in it. */
 function toInput(values: Values): Partial<CallerInput> {
+  if (values.anyone && values.to !== undefined && values.to.length > 0) throw new UsageError('--anyone cannot be combined with --to')
   const input: Partial<CallerInput> = {}
   if (values.may !== undefined) {
     const list = values.may.split(',').map(p => p.trim()).filter(Boolean)
@@ -98,6 +99,8 @@ function state(caller: Caller, now: Date): string[] {
   return flags
 }
 
+const ANYONE_WARNING = 'Warning: this key may message anyone.'
+
 function showLines(caller: Caller, now: Date): string[] {
   const recipients = caller.anyone
     ? ['anyone']
@@ -108,7 +111,7 @@ function showLines(caller: Caller, now: Date): string[] {
     `Id:           ${caller.id}`,
     `Status:       ${flags.length ? flags.join(', ') : 'active'}`,
     `Permissions:  ${[...caller.permissions].join(', ') || '(none)'}`,
-    `Recipients:   ${recipients.join(', ') || '(none)'}`,
+    `Talk to:      ${recipients.join(', ') || '(none)'}`,
     `Per minute:   ${caller.ratePerMinute}`,
     `Per day:      ${caller.dailyCap}`,
     `Max length:   ${caller.maxLength}`,
@@ -178,6 +181,7 @@ export function runKeyCommand(argv: string[], io: Io): number {
     if (command === 'create') {
       const { caller, key } = createCaller(core, { ...input, name: name!, kind: 'key' })
       showLines(caller, now).forEach(l => io.out(l))
+      if (caller.anyone) io.err(ANYONE_WARNING)
       io.out(`Key (shown once): ${key}`)
       return OK
     }
@@ -189,7 +193,9 @@ export function runKeyCommand(argv: string[], io: Io): number {
     if (command === 'show') {
       showLines(existing, now).forEach(l => io.out(l))
     } else if (command === 'set') {
-      showLines(updateCaller(core, existing.id, input), now).forEach(l => io.out(l))
+      const updated = updateCaller(core, existing.id, input)
+      showLines(updated, now).forEach(l => io.out(l))
+      if (updated.anyone) io.err(ANYONE_WARNING)
     } else {
       showLines(revokeCaller(core, existing.id), now).forEach(l => io.out(l))
     }
