@@ -1,6 +1,6 @@
 import { drizzleAdapter } from '@better-auth/drizzle-adapter'
 import { betterAuth } from 'better-auth'
-import { createAuthMiddleware, getSessionFromCtx, isAPIError } from 'better-auth/api'
+import { APIError, createAuthMiddleware, getSessionFromCtx, isAPIError } from 'better-auth/api'
 import { twoFactor } from 'better-auth/plugins/two-factor'
 import { recordAudit, type Actor, type AuditInput } from '../../core/audit/audit'
 import { webAppEnabled } from '../../core/config'
@@ -23,6 +23,15 @@ const AUDITED: Record<string, AuditInput['action']> = {
   '/sign-out': 'owner.sign_out',
 }
 
+/** The routes that verify a second factor, where the two-factor plugin accepts `trustDevice`. */
+const VERIFY_PATHS = new Set(['/two-factor/verify-totp', '/two-factor/verify-backup-code', '/two-factor/verify-otp'])
+/** The sign-in routes where the two-factor plugin reads a trust-device cookie. */
+const SIGN_IN_PATHS = new Set(['/sign-in/email', '/sign-in/username', '/sign-in/phone-number'])
+/** The two-factor plugin's cookie name for a trusted device, before better-auth adds its prefixes. */
+const TRUST_DEVICE_COOKIE = 'trust_device'
+/** The longest part of a better-auth log message that is printed. */
+const MAX_LOG_MESSAGE = 200
+
 type SessionUser = { id: string; email: string }
 
 /** Whoever made a request that has no session: the one owner, unnamed. */
@@ -42,6 +51,24 @@ export function replaceForwardedFor(headers: Headers, clientAddress: string | nu
   copy.delete('x-forwarded-for')
   if (clientAddress !== null) copy.set('x-forwarded-for', clientAddress)
   return copy
+}
+
+/**
+ * better-auth's log lines, without what it passes after the message (an error object, whose message and properties
+ * can quote a query's parameters: a session token, a password hash) and with only the first line of the message.
+ */
+function logAuth(level: string, message: string): void {
+  const line = `[homeline] auth ${level}: ${String(message).split('\n')[0]!.slice(0, MAX_LOG_MESSAGE)}`
+  if (level === 'error') console.error(line)
+  else if (level === 'warn') console.warn(line)
+  else console.log(line)
+}
+
+/** A Cookie header without the cookie named `name`, or null when the header has no such cookie. */
+function withoutCookie(cookie: string, name: string): string | null {
+  const pairs = cookie.split(';').map(pair => pair.trim()).filter(pair => pair !== '')
+  const kept = pairs.filter(pair => pair.split('=')[0] !== name)
+  return kept.length === pairs.length ? null : kept.join('; ')
 }
 
 /**
@@ -74,7 +101,14 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
       useSecureCookies: new URL(baseUrl).protocol === 'https:',
       // The only header read for the client address; the route handler replaces it (see replaceForwardedFor).
       ipAddress: { ipAddressHeaders: ['x-forwarded-for'] },
+      // On in every environment: better-auth turns the origin check off by default when NODE_ENV is "test".
+      disableOriginCheck: false,
+      disableCSRFCheck: false,
     },
+    // An unexpected error is thrown to the route handler, which logs only its name and code; better-auth would
+    // otherwise log the whole error, and a failed query's error can quote its parameters.
+    onAPIError: { throw: true },
+    logger: { log: logAuth },
     rateLimit: {
       enabled: true,
       storage: 'memory',
@@ -90,6 +124,25 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
     telemetry: { enabled: false },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        // Homeline asks for the second factor at every sign-in, so no device is ever trusted to skip it.
+        if (VERIFY_PATHS.has(ctx.path) && (ctx.body as { trustDevice?: unknown } | undefined)?.trustDevice) {
+          recordAudit(core, {
+            actor: UNKNOWN_OWNER,
+            action: 'owner.totp',
+            result: 'refused',
+            reason: 'trust_device_not_allowed',
+            clientAddress: ctx.headers?.get('x-forwarded-for') ?? null,
+          })
+          throw new APIError('BAD_REQUEST', { code: 'TRUST_DEVICE_NOT_ALLOWED', message: 'Homeline does not trust devices: the code is asked for at every sign-in.' })
+        }
+        // A trust-device cookie, from anywhere, must not let the password alone sign in: drop it before the plugin reads it.
+        if (SIGN_IN_PATHS.has(ctx.path) && ctx.headers) {
+          const kept = withoutCookie(ctx.headers.get('cookie') ?? '', ctx.context.createAuthCookie(TRUST_DEVICE_COOKIE).name)
+          if (kept === null) return
+          const headers = new Headers(ctx.headers)
+          headers.set('cookie', kept)
+          return { context: { headers } }
+        }
         if (ctx.path !== '/sign-out' || !ctx.request) return
         const session = await getSessionFromCtx(ctx).catch(() => null)
         if (session) signingOut.set(ctx.request, { id: session.user.id, email: session.user.email })

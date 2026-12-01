@@ -1,26 +1,96 @@
 import { createHmac, randomBytes } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { drizzleAdapter } from '@better-auth/drizzle-adapter'
+import { betterAuth } from 'better-auth'
+import { twoFactor } from 'better-auth/plugins/two-factor'
+import type { H3Event } from 'h3'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { listAudit } from '../../core/audit/audit'
+import * as schema from '../../core/db/schema'
 import { createTestCore } from '../../core/testing'
 import { createAuth, getAuth, ownerSession, replaceForwardedFor } from './auth'
+import { logUnexpected } from './respond'
 
 const BASE_URL = 'http://127.0.0.1:4747'
+const FOREIGN_ORIGIN = 'https://evil.example.com'
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
 const WRONG_PASSWORD = 'not the password at all'
+const NEW_PASSWORD = 'a different long passphrase'
 
-function webAppCore() {
-  return createTestCore({ env: { HOMELINE_BASE_URL: BASE_URL, HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64') } })
+function webAppCore(secret = randomBytes(32).toString('base64')) {
+  return createTestCore({ env: { HOMELINE_BASE_URL: BASE_URL, HOMELINE_AUTH_SECRET: secret } })
 }
 
 type Auth = NonNullable<ReturnType<typeof getAuth>>
 
-/** A JSON POST as the browser sends it from Homeline's own page, from `address`. */
-function post(path: string, body: unknown, opts: { cookie?: string; address: string }): Request {
-  const headers = new Headers({ 'content-type': 'application/json', 'origin': BASE_URL, 'x-forwarded-for': opts.address })
+/**
+ * A JSON POST as the browser sends it from Homeline's own page, from `address`. The origin is the base URL's
+ * unless the test names another: better-auth refuses a cookie-carrying POST from any other origin.
+ */
+function post(path: string, body: unknown, opts: { cookie?: string; address: string; origin?: string }): Request {
+  const headers = new Headers({ 'content-type': 'application/json', 'origin': opts.origin ?? BASE_URL, 'x-forwarded-for': opts.address })
   if (opts.cookie) headers.set('cookie', opts.cookie)
   return new Request(`${BASE_URL}/api/auth${path}`, { method: 'POST', headers, body: JSON.stringify(body) })
 }
+
+/** Everything written to the console while `fn` runs, as one string, with the console kept quiet. */
+async function consoleDuring<T>(fn: () => Promise<T>): Promise<{ result: PromiseSettledResult<T>; printed: string }> {
+  const lines: unknown[][] = []
+  const spies = (['error', 'warn', 'log', 'info', 'debug'] as const)
+    .map(level => vi.spyOn(console, level).mockImplementation((...args: unknown[]) => { lines.push(args) }))
+  try {
+    const [result] = await Promise.allSettled([fn()])
+    return { result: result!, printed: lines.map(args => args.map(printable).join(' ')).join('\n') }
+  }
+  finally {
+    for (const spy of spies) spy.mockRestore()
+  }
+}
+
+/** What console.* would show for a value: errors with their message, stack and cause, objects as JSON. */
+function printable(value: unknown): string {
+  if (value instanceof Error) return `${value.name}: ${value.message}\n${value.stack}\n${value.cause === undefined ? '' : printable(value.cause)}`
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  }
+  catch {
+    return String(value)
+  }
+}
+
+/**
+ * Makes every insert into the session table fail inside the driver, after its parameters are bound, with an error
+ * whose message quotes them, as drizzle's DrizzleQueryError does ("Failed query: ... params: ..."). Returns the
+ * parameters each failed insert was given (the new session's token among them).
+ */
+function failSessionInserts(core: ReturnType<typeof webAppCore>): unknown[][] {
+  const client = core.db.$client
+  const prepare = client.prepare.bind(client)
+  const bound: unknown[][] = []
+  const failing = (args: unknown[]) => {
+    bound.push(args)
+    throw Object.assign(new Error(`disk I/O error\nparams: ${args.map(String).join(',')}`), { code: 'SQLITE_IOERR' })
+  }
+  client.prepare = ((sql: string) => {
+    const statement = prepare(sql)
+    if (!/^insert into "session"/i.test(sql)) return statement
+    const proxy: unknown = new Proxy(statement, {
+      get(target, property) {
+        if (property === 'run' || property === 'all' || property === 'get' || property === 'iterate') return (...args: unknown[]) => failing(args)
+        if (property === 'raw' || property === 'pluck' || property === 'expand') return () => proxy
+        const value: unknown = Reflect.get(target, property)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+    return proxy
+  }) as typeof client.prepare
+  return bound
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 /** The `name=value` pairs of a response's Set-Cookie headers, as a Cookie header; expired cookies are dropped. */
 function cookiesOf(response: Response): string {
@@ -70,17 +140,34 @@ async function signIn(auth: Auth, address: string, password = PASSWORD): Promise
 }
 
 /** Signs in with the password and enrols TOTP; returns the TOTP URI and the session cookie. */
-async function enrol(core: ReturnType<typeof webAppCore>, auth: Auth, address: string): Promise<{ uri: string; cookie: string }> {
+async function enrol(core: ReturnType<typeof webAppCore>, auth: Auth, address: string): Promise<{ uri: string; cookie: string; backupCodes: string[] }> {
   const signedIn = await signIn(auth, address)
   expect(signedIn.status).toBe(200)
   const cookie = cookiesOf(signedIn)
   const enabled = await auth.handler(post('/two-factor/enable', { password: PASSWORD }, { cookie, address }))
   expect(enabled.status).toBe(200)
-  const { totpURI } = await enabled.json() as { totpURI: string }
+  const { totpURI, backupCodes } = await enabled.json() as { totpURI: string; backupCodes: string[] }
   expect(totpURI).toMatch(/^otpauth:\/\/totp\//)
   const verified = await auth.handler(post('/two-factor/verify-totp', { code: totp(totpURI) }, { cookie, address }))
   expect(verified.status).toBe(200)
-  return { uri: totpURI, cookie: cookiesOf(verified) || cookie }
+  return { uri: totpURI, cookie: cookiesOf(verified) || cookie, backupCodes }
+}
+
+/** A cookie jar as a browser keeps it: later Set-Cookie headers replace or expire earlier cookies of the same name. */
+function jar(cookie: string, response: Response): string {
+  const cookies = new Map(cookie.split('; ').filter(Boolean).map(pair => [pair.split('=')[0]!, pair] as const))
+  for (const line of response.headers.getSetCookie()) {
+    const pair = line.split(';')[0]!
+    const name = pair.split('=')[0]!
+    if (/max-age=0\b/i.test(line)) cookies.delete(name)
+    else cookies.set(name, pair)
+  }
+  return [...cookies.values()].join('; ')
+}
+
+/** The names of the cookies a response sets. */
+function cookieNamesSet(response: Response): string[] {
+  return response.headers.getSetCookie().map(line => line.split('=')[0]!)
 }
 
 function userCount(core: ReturnType<typeof webAppCore>): number {
@@ -237,5 +324,188 @@ describe('the auth instance', () => {
     expect(entry).toMatchObject({ result: 'refused' })
     expect(entry!.actor).toMatchObject({ kind: 'owner', id: null })
     expect((entry!.actor as { name: string }).name).toHaveLength(200)
+  })
+})
+
+describe('an unexpected failure inside better-auth', () => {
+  // drizzle quotes a failed query's parameters in its message (here the new session's token); the library must not
+  // print that error, and Homeline's own log line for it carries only a name and a code.
+  it('prints no password, password hash or session token when a query fails during a sign-in', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const { password: hash } = core.db.$client.prepare('select password from account').get() as { password: string }
+    const bound = failSessionInserts(core)
+
+    const { result, printed } = await consoleDuring(() => signIn(auth, '192.0.2.20'))
+    expect(result.status).toBe('rejected')
+    const thrown = (result as PromiseRejectedResult).reason as unknown
+    const event = { method: 'POST', path: '/api/auth/sign-in/email' } as H3Event
+    const logged = await consoleDuring(async () => logUnexpected(event, thrown))
+    expect(logged.printed).toBe('[homeline] POST /api/auth/sign-in/email failed: Error (SQLITE_IOERR)')
+
+    const secrets = [PASSWORD, hash, ...bound.flat().filter((v): v is string => typeof v === 'string' && v.length >= 16)]
+    expect(bound.length).toBeGreaterThan(0)
+    expect(secrets.length).toBeGreaterThan(2)
+    // The thrown error does carry the token: what matters is that nobody prints it.
+    expect(printable(thrown)).toContain(secrets[2])
+    for (const secret of secrets) {
+      expect(printed).not.toContain(secret)
+      expect(logged.printed).not.toContain(secret)
+    }
+  })
+
+  // better-auth passes error objects after its log messages; those can quote a query's parameters.
+  it('prints only the first line of better-auth\'s own log messages, never what is passed with them', async () => {
+    const context = await getAuth(webAppCore())!.$context
+    const { printed } = await consoleDuring(async () => {
+      context.logger.error('Something failed\nparams: first-secret-value', new Error('second-secret-value'))
+      context.logger.warn('A warning', { token: 'third-secret-value' })
+    })
+    expect(printed).toBe('[homeline] auth error: Something failed\n[homeline] auth warn: A warning')
+  })
+
+  it('still answers a wrong password with 401 and audits it as refused', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const { result, printed } = await consoleDuring(() => signIn(getAuth(core)!, '192.0.2.21', WRONG_PASSWORD))
+    expect(result.status).toBe('fulfilled')
+    expect((result as PromiseFulfilledResult<Response>).value.status).toBe(401)
+    expect(printed).not.toContain(WRONG_PASSWORD)
+    expect(listAudit(core, { action: 'owner.sign_in' })).toEqual([expect.objectContaining({ result: 'refused', reason: 'invalid_email_or_password' })])
+  })
+})
+
+// better-auth turns its origin check off by default under NODE_ENV=test, which vitest sets: these tests pass only
+// because Homeline turns it on explicitly.
+describe('the origin check', () => {
+  it('refuses a sign-out with the session cookie from a foreign origin, and accepts it from the base URL', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const cookie = cookiesOf(await signIn(auth, '192.0.2.22'))
+
+    const foreign = await auth.handler(post('/sign-out', {}, { cookie, address: '192.0.2.22', origin: FOREIGN_ORIGIN }))
+    expect(foreign.status).toBe(403)
+    expect(await foreign.json()).toMatchObject({ code: 'INVALID_ORIGIN' })
+    expect(await ownerSession(core, new Headers({ cookie }))).toMatchObject({ email: EMAIL })
+
+    const own = await auth.handler(post('/sign-out', {}, { cookie, address: '192.0.2.22' }))
+    expect(own.status).toBe(200)
+    expect(await ownerSession(core, new Headers({ cookie }))).toBeNull()
+  })
+
+  it('refuses a password change with the session cookie from a foreign origin, and accepts it from the base URL', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const cookie = cookiesOf(await signIn(auth, '192.0.2.23'))
+    const change = { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }
+
+    const foreign = await auth.handler(post('/change-password', change, { cookie, address: '192.0.2.23', origin: FOREIGN_ORIGIN }))
+    expect(foreign.status).toBe(403)
+    expect((await signIn(auth, '192.0.2.23')).status).toBe(200)
+    expect((await signIn(auth, '192.0.2.23', NEW_PASSWORD)).status).toBe(401)
+
+    const own = await auth.handler(post('/change-password', change, { cookie, address: '192.0.2.24' }))
+    expect(own.status).toBe(200)
+    expect((await signIn(auth, '192.0.2.24', NEW_PASSWORD)).status).toBe(200)
+  })
+
+  it('refuses a sign-in with no cookie from a foreign origin, and creates no session', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const response = await getAuth(core)!.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { address: '192.0.2.25', origin: FOREIGN_ORIGIN }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toMatchObject({ code: 'INVALID_ORIGIN' })
+    expect(response.headers.getSetCookie().filter(line => line.includes('session_token='))).toEqual([])
+    expect(listAudit(core, { action: 'owner.sign_in' })).toEqual([expect.objectContaining({ result: 'refused', reason: 'invalid_origin' })])
+  })
+})
+
+// Homeline asks for the TOTP code at every sign-in: a "trust this device" cookie would let the password alone
+// sign in for 30 days.
+describe('trusted devices', () => {
+  it('refuses verify-totp and verify-backup-code with trustDevice, and signs nobody in', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.26'
+    const { uri, backupCodes } = await enrol(core, auth, address)
+    const pending = cookiesOf(await signIn(auth, address))
+
+    const byCode = await auth.handler(post('/two-factor/verify-totp', { code: totp(uri), trustDevice: true }, { cookie: pending, address }))
+    expect(byCode.status).toBe(400)
+    expect(await byCode.json()).toMatchObject({ code: 'TRUST_DEVICE_NOT_ALLOWED' })
+    expect(cookieNamesSet(byCode).filter(name => name.includes('trust'))).toEqual([])
+    expect(await ownerSession(core, new Headers({ cookie: jar(pending, byCode) }))).toBeNull()
+
+    const byBackup = await auth.handler(post('/two-factor/verify-backup-code', { code: backupCodes[0], trustDevice: true }, { cookie: pending, address }))
+    expect(byBackup.status).toBe(400)
+    expect(cookieNamesSet(byBackup).filter(name => name.includes('trust'))).toEqual([])
+    expect(await ownerSession(core, new Headers({ cookie: jar(pending, byBackup) }))).toBeNull()
+    expect(listAudit(core, { action: 'owner.totp', limit: 2 })).toEqual([
+      expect.objectContaining({ result: 'refused', reason: 'trust_device_not_allowed', clientAddress: address }),
+      expect.objectContaining({ result: 'refused', reason: 'trust_device_not_allowed', clientAddress: address }),
+    ])
+  })
+
+  it('asks for the code again at the next sign-in from the same browser', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.27'
+    const { uri } = await enrol(core, auth, address)
+
+    const first = await signIn(auth, address)
+    let cookies = jar('', first)
+    const verified = await auth.handler(post('/two-factor/verify-totp', { code: totp(uri) }, { cookie: cookies, address }))
+    expect(verified.status).toBe(200)
+    cookies = jar(cookies, verified)
+    expect(await ownerSession(core, new Headers({ cookie: cookies }))).toMatchObject({ email: EMAIL })
+
+    const again = await auth.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { cookie: cookies, address }))
+    expect(again.status).toBe(200)
+    expect(await again.json()).toMatchObject({ twoFactorRedirect: true })
+    for (const response of [first, verified, again]) expect(cookieNamesSet(response).filter(name => name.includes('trust'))).toEqual([])
+  })
+
+  it('ignores a genuine trust-device cookie at sign-in', async () => {
+    const secret = randomBytes(32).toString('base64')
+    const core = webAppCore(secret)
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.28'
+    const { uri } = await enrol(core, auth, address)
+
+    // A plain better-auth over the same database and secret, without Homeline's refusal, issues a real cookie.
+    const plain = betterAuth({
+      baseURL: BASE_URL,
+      basePath: '/api/auth',
+      secret,
+      database: drizzleAdapter(core.db, { provider: 'sqlite', schema }),
+      emailAndPassword: { enabled: true },
+      plugins: [twoFactor({ issuer: 'Homeline' })],
+      rateLimit: { enabled: false },
+      telemetry: { enabled: false },
+    })
+    let cookies = jar('', await plain.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { address })))
+    const trusted = await plain.handler(post('/two-factor/verify-totp', { code: totp(uri), trustDevice: true }, { cookie: cookies, address }))
+    expect(trusted.status).toBe(200)
+    expect(cookieNamesSet(trusted)).toContain('better-auth.trust_device')
+    cookies = jar(cookies, trusted)
+    // The cookie works where it was issued: the password alone signs in.
+    const plainAgain = await plain.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { cookie: cookies, address }))
+    expect(await plainAgain.json()).not.toHaveProperty('twoFactorRedirect')
+    // Each use replaces the cookie with a new one, as a browser would store it.
+    cookies = jar(cookies, plainAgain)
+    expect(cookies).toMatch(/better-auth\.trust_device=/)
+
+    const homeline = await auth.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { cookie: cookies, address }))
+    expect(homeline.status).toBe(200)
+    expect(await homeline.json()).toMatchObject({ twoFactorRedirect: true })
+    // A cookie may be expired (Max-Age=0), never set.
+    expect(homeline.headers.getSetCookie().filter(line => line.includes('trust') && !/max-age=0\b/i.test(line))).toEqual([])
+    expect(await ownerSession(core, new Headers({ cookie: jar(cookies, homeline) }))).toBeNull()
   })
 })

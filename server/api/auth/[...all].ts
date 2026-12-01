@@ -6,6 +6,8 @@ import { errorBody, internalError } from '../../utils/respond'
 /**
  * better-auth's routes under /api/auth. The request is rebuilt against the configured base URL, with
  * X-Forwarded-For replaced by the client address the gate derived, so better-auth never sees a client's own value.
+ * better-auth answers refusals itself and throws anything unexpected (`onAPIError.throw`), which becomes a bare 500
+ * logged by name and code only: the error can quote a failed query's parameters.
  */
 export default defineEventHandler(async (event) => {
   try {
