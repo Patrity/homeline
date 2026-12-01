@@ -1,0 +1,10 @@
+{
+  "status": 400,
+  "message": "[text removed]",
+  "error": {
+    "type": "Validation Error",
+    "message": "The chatGuid field is required.",
+    "_otherFields": []
+  },
+  "_otherFields": []
+}

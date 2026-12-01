@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": {
+    "server_version": "1.9.12",
+    "private_api": true,
+    "helper_connected": true,
+    "detected_imessage": "agent@example.com",
+    "_otherFields": [
+      "computer_id",
+      "detected_icloud",
+      "local_ipv4s",
+      "local_ipv6s",
+      "macos_time_sync",
+      "os_version",
+      "proxy_service"
+    ]
+  },
+  "_otherFields": []
+}
