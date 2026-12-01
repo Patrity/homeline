@@ -49,6 +49,23 @@ describe('parseBackendMessage', () => {
     expect(withAssociation(2006)).toEqual({ kind: 'other', targetGuid: '00000000-0000-4000-8000-000000000099' })
     expect(withAssociation(undefined)).toMatchObject({ kind: 'other' })
   })
+  it('treats a fractional tapback code as other, not a tapback with no name', () => {
+    expect(withAssociation(2000.5)).toMatchObject({ kind: 'other' })
+    expect(withAssociation(3004.2)).toMatchObject({ kind: 'other' })
+  })
+  it('uses the epoch or null for dates too large to represent', () => {
+    const m = parseBackendMessage({ guid: 'g', dateCreated: 1e300, dateDelivered: 1e300, dateRead: -5 })!
+    expect(m.createdAt).toEqual(new Date(0))
+    expect(m.deliveredAt).toBeNull()
+    expect(m.readAt).toBeNull()
+  })
+  // A stored Date that is invalid throws RangeError at toISOString, so none may leave the parser.
+  it.each([1e300, -1, 0, 'x', null, 8.64e15, 8.64e15 + 1e3])('returns only valid dates for %j', (v) => {
+    const m = parseBackendMessage({ guid: 'g', dateCreated: v, dateDelivered: v, dateRead: v })!
+    for (const d of [m.createdAt, m.deliveredAt, m.readAt]) {
+      if (d !== null) expect(Number.isNaN(d.getTime())).toBe(false)
+    }
+  })
   it('has no association without a target', () => {
     expect(parseBackendMessage({ guid: 'g', associatedMessageType: 2000 })!.association).toBeNull()
     expect(parseBackendMessage({ guid: 'g', associatedMessageGuid: '' })!.association).toBeNull()

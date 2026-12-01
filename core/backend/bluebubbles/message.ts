@@ -25,11 +25,12 @@ export function recipientFromChatGuid(guid: unknown): Recipient | null {
 }
 
 function tapbackFrom(type: unknown): { tapback: Tapback; removed: boolean } | null {
-  if (typeof type === 'number') {
+  if (typeof type === 'number' && Number.isInteger(type)) {
     if (type >= 2000 && type <= 2005) return { tapback: TAPBACKS[type - 2000]!, removed: false }
     if (type >= 3000 && type <= 3005) return { tapback: TAPBACKS[type - 3000]!, removed: true }
     return null
   }
+  if (typeof type === 'number') return null
   if (typeof type === 'string') {
     const removed = type.startsWith('-')
     const name = removed ? type.slice(1) : type
@@ -47,7 +48,9 @@ function associationOf(raw: Record<string, unknown>): BackendMessage['associatio
   return tb ? { kind: 'tapback', targetGuid, ...tb } : { kind: 'other', targetGuid }
 }
 
-const positive = (v: unknown): v is number => typeof v === 'number' && v > 0
+/** The largest time a Date can hold; anything above makes an Invalid Date. */
+const MAX_DATE = 8.64e15
+const positive = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= MAX_DATE
 
 /** One BlueBubbles message object -> BackendMessage, or null when it has no usable `guid`. Never throws. */
 export function parseBackendMessage(raw: unknown): BackendMessage | null {
