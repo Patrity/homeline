@@ -6,7 +6,7 @@ Homeline is a small self-hosted service that sits next to [BlueBubbles Server](h
 
 - a REST API with a separate key for each service, so each one gets only the access it needs
 - a web app to manage those keys and read what Homeline has done
-- an MCP endpoint so agents such as Claude Code can use it
+- an MCP endpoint so agents such as Claude Code can use it, with the same keys and limits
 
 ## Development
 
@@ -201,5 +201,50 @@ These calls are not queued. If Homeline cannot reach BlueBubbles it answers 503 
 - Every request with a valid key counts against a separate request limit: 120 requests a minute, and 2 long-polls (`wait` greater than 0) open at once. Reading a thread, listing chats and reading events count against this limit and against neither the per-minute rate nor the daily cap.
 - Past 120 requests a minute a key gets 429 `too_many_requests` with a `Retry-After` header. A third open long-poll gets 429 `too_many_waits`; try again when one of the others has returned.
 - Events are kept for 30 days (`HOMELINE_EVENTS_RETENTION_DAYS`) and audit entries for 90 (`HOMELINE_AUDIT_RETENTION_DAYS`). Messages sent through Homeline are deleted along with the audit entries that cover them. Pruning runs hourly.
+
+## MCP
+
+Homeline also speaks MCP, for agents and assistants that use tools. It is the same service with the same limits: a key can do through MCP only what it can do through the REST API, and every tool call is limited, refused and audited as the matching REST call would be.
+
+The endpoint is `https://homeline.example.com/api/mcp`. It takes a service key in the `Authorization: Bearer` header, and nothing else: a key in the URL is refused, and a web app session is not accepted. Sign-in through a browser (OAuth), which hosted assistants' connectors need, is not built yet, so for now the client has to be able to send a header.
+
+| Tool | Needs | What it does |
+|---|---|---|
+| `whoami` | nothing | Shows the key's name, permissions, list of people and chats, limits and today's usage |
+| `send_message` | `send` | Sends a text to a person or group chat on the key's list |
+| `list_chats` | `read` | Lists the people and group chats the key may read |
+| `read_messages` | `read` | Reads a chat, newest first, including what other keys sent; `before` pages back |
+| `react` | `react` | Adds a tapback to a message, or removes one with `remove: true` |
+| `check_inbox` | `events` | Returns new messages, tapbacks and delivery news, and can wait for one (`wait`, up to 25 seconds) |
+
+Add it to an MCP client that can send a header. The exact form depends on the client; the common shape is a server entry like this:
+
+```json
+{
+  "mcpServers": {
+    "homeline": {
+      "type": "http",
+      "url": "https://homeline.example.com/api/mcp",
+      "headers": { "Authorization": "Bearer hl_..." }
+    }
+  }
+}
+```
+
+For Claude Code, one command does it:
+
+```sh
+claude mcp add --transport http homeline https://homeline.example.com/api/mcp --header "Authorization: Bearer $HOMELINE_KEY"
+```
+
+Things to know:
+
+- **Message text is other people's words.** `read_messages` and `check_inbox` return it as data, in objects marked `"untrusted": true`, and say so in their descriptions. An agent that can both read and send can be steered by what it reads. That is why a key should list only the people it needs, and why a key set to "anyone" can hold the sending permissions or the reading permissions, not both.
+- **`check_inbox` acknowledges with `after`.** Pass the `next_after` of the last answer as `after`. Without it the same events come again.
+- **`send_message` takes an optional `idempotency_key`**, the same as the REST `Idempotency-Key` header. Pass the same one when retrying a call, so a retry does not send twice.
+- **Not offered:** attachments, typing and mark-as-read. The owner's pass-through is never reachable over MCP.
+- **Errors.** A refusal comes back as a tool result marked as an error, holding `{"error":{"code":"...","message":"..."}}` with the same codes as the REST API (a 429 adds `retry_after_seconds`). A call with arguments of the wrong type is answered by the MCP library with its own plain-text error, also marked as an error.
+- **Limits.** Each MCP request counts against the key's 120 requests a minute, as one call; a batch of several messages in one request is refused. `check_inbox` with a `wait` shares the two long-poll slots with `GET /api/v1/events`.
+- **Protocol.** The endpoint is stateless and answers with plain JSON: no sessions and no event stream, so `GET` and `DELETE` on it answer 405. It serves the 2025 revisions of the protocol.
 
 Homeline is not affiliated with BlueBubbles or Apple.

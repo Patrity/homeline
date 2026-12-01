@@ -632,6 +632,38 @@ Added 2026-12-01, after step C (the web app) and its reviews. They were decided 
 - Password reset by email.
 - A forced password change.
 
+## Amendments from the MCP step
+
+Added 2026-12-01, after the MCP endpoint for service keys was built. They were decided during the build and await the maintainer's confirmation.
+
+**What is built**
+
+- **MCP with a service key is built; OAuth is not.** Proving OAuth needs a public HTTPS address, because a hosted assistant's connector cannot reach a LAN address, and creating the public route is the owner's decision. The MCP endpoint is useful without it, so it ships first.
+- **The SDK is `@modelcontextprotocol/server` 2.4.0**, with `zod` 4.6.7, both pinned exactly. The matching client package is a dev dependency, used only by the tests. `core/` may not import the SDK; the lint rule bans it.
+
+**Transport**
+
+- **Streamable HTTP, stateless, with plain JSON answers.** One server and one transport are built for each request and closed after it. There are no sessions and no server-initiated stream. `GET` and `DELETE` on `/api/mcp` answer 405 with `Allow: POST`, and the transport is never handed them.
+- **One JSON-RPC message per HTTP request.** A batch is refused with 400 and code -32600, so the request limit counts calls. A body that is not JSON is refused with 400 and -32700.
+- **The gate treats `/api/mcp` exactly like `/api/v1`:** no credential in the URL, body cap, lockout, bearer key, request limit, JSON content type, in that order. A session cookie is not accepted. Methods other than `POST`, `GET` and `DELETE`, and any other path under it, answer 404.
+- **Protocol revisions.** The endpoint serves the 2025 revisions. The 2026-07-28 revision is not served: a client that negotiates is told the method `server/discover` is not found and falls back to the 2025 handshake; a client pinned to 2026-07-28 cannot connect. Serving it needs an entry point that opens a stream.
+
+**The tools**
+
+- **Six tools:** `whoami`, `send_message`, `list_chats`, `read_messages`, `react` and `check_inbox`, each calling the same core function as its REST route with the same caller. `send_message` and `react` are annotated as not read-only; the other four are read-only.
+- **Tool results are one JSON text item and the same object as structured content.** A refusal is flagged as an error and holds `{"error":{"code","message"}}` with the REST code, plus `retry_after_seconds` where REST sends `Retry-After`. A send that failed at once keeps the message in the answer, as the REST 502 does. An unexpected error is answered as `internal` with no detail.
+- **The schemas give types only.** Ranges are checked by the core, so a refusal and its audit entry are the same as on REST. An argument of the wrong type, or an unknown argument, is answered by the SDK with its own plain-text error, marked as an error.
+- **`send_message` takes an optional `idempotency_key`,** the REST header's equivalent.
+- **`check_inbox` shares the two long-poll slots with `GET /api/v1/events`.** A third open wait answers `too_many_waits` with `retry_after_seconds` 5. A wait ends when the client disconnects.
+- **Message text appears only inside objects marked `"untrusted": true`,** with a fixed note beside the list saying it is data and not instructions. It never appears in a tool name, description or schema; the descriptions of the two reading tools carry one sentence saying the same.
+
+**Not built in this step**
+
+- OAuth and a consent screen.
+- Attachment tools.
+- Typing and mark-as-read tools.
+- The 2026-07-28 protocol revision.
+
 ## Revised build order
 
 Decided by the maintainer on 2026-12-01, after the first step was built and running. The seven-step order under "Build order" above is replaced by the first step (done) and these four. The rule for all of them: nothing is added unless something that uses Homeline needs it now.
