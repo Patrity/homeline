@@ -573,6 +573,62 @@ Added 2026-12-01, after step B (reads and limits) and its reviews. They were dec
 - **An update to a message from someone else never creates an event; only a new message does.**
 - **A message of unknown outcome is reported `queued` until BlueBubbles can be asked**, even past its expiry, and is never sent after its expiry. This is the intended behaviour and no longer a known gap.
 
+## Amendments from the web app step
+
+Added 2026-12-01, after step C (the web app) and its reviews. They were decided during the build and await the maintainer's confirmation.
+
+**The library**
+
+- **better-auth 1.7 with its two-factor plugin runs the owner's sign-in.** Its five tables (`user`, `session`, `account`, `verification`, `two_factor`) are defined in `core/db/auth-schema.ts` and created by Homeline's own migrations in the same SQLite database as everything else. There is no second database. The better-auth instance is created only when the web app is on, and its adapter is drizzle over Homeline's connection.
+- **The web app is off unless `HOMELINE_BASE_URL` and `HOMELINE_AUTH_SECRET` are both set.** The secret must be at least 32 characters. When either is missing, the listed `/api/auth` and `/api/owner` routes answer 503 `web_app_disabled`, the pages show a notice that says which settings to set, and `/api/v1` is unaffected. Startup warns when the base URL is plain `http:` to a host that is not loopback.
+
+**What the gate admits**
+
+- **Seven sign-in routes.** The gate admits `POST /api/auth/sign-in/email`, `POST /api/auth/sign-out`, `GET /api/auth/get-session`, `POST /api/auth/two-factor/enable`, `POST /api/auth/two-factor/verify-totp`, `POST /api/auth/two-factor/verify-backup-code` and `POST /api/auth/change-password`. Every other route of the library, and every other method on these paths, answers 404 before anything is built or looked up. In particular there is no sign-up route.
+- **Eight owner routes**, under `/api/owner`: `GET /me`, `GET /callers`, `POST /callers`, `PATCH /callers/{id}`, `POST /callers/{id}/revoke`, `GET /audit`, `GET /status` and `POST /passthrough`. They call the same core functions as the key command and the API for keys. A route that is not on the list answers 404 JSON, never the page shell.
+- **The order of the gate's rules for an owner request.** After the rules every `/api` path shares (one reading of the path, no credential in the URL, body framing and size), the gate applies these in turn: the route must be listed (404); the web app must be on (503); a request carrying an `Authorization` header is refused (403 `owner_session_required`), because a key never reaches the owner's routes; an address locked out by failed credentials is refused (429); a request with no session cookie is a plain 401 and is not counted; the session is looked up, and one that does not resolve counts as a failed credential, answers 401 and is told to drop the cookie; a write must come from Homeline's own origin (403 `bad_origin`); the owner must have TOTP enabled (403 `totp_required`); and a POST or PATCH that announces a body must announce JSON (415). A session cookie on `/api/v1` is ignored. The session lookup does not extend the session.
+- **The TOTP rule.** A signed-in owner who has not enrolled can reach the sign-in routes and `GET /api/owner/me`, and nothing else. The pages use `me` to send the owner to the setup page.
+- **The origin rule.** A write to an owner route must carry an `Origin` equal to the origin of `HOMELINE_BASE_URL`, or, with no `Origin`, a `Sec-Fetch-Site` of `same-origin` or `none`. The sign-in routes are checked by the library with its own origin and CSRF checks, which Homeline keeps on in every environment. The environment variable `BETTER_AUTH_TRUSTED_ORIGINS`, which the library reads to trust more origins, must not be set. better-auth is given the client address the gate derived from the trusted-proxy list and never a client's own `X-Forwarded-For`.
+- **"Trust this device" is refused.** The code is asked for at every sign-in. A request to a verification route that asks to trust the device answers 400 `TRUST_DEVICE_NOT_ALLOWED` and is audited. A trust-device cookie is dropped before sign-in, so a password alone never signs in.
+
+**Limits**
+
+- **Five a minute per client address** on the password sign-in route, the two code routes and the password-change route, kept in memory: a restart clears them, and a second instance would not share them. The other admitted routes are limited by the library to 120 a minute.
+- **An unresolvable session cookie counts as a failed credential**, in the same per-address count as a wrong key, and the answer expires the cookie, so a browser with a stale cookie is counted once and then has none to send.
+
+**The owner command**
+
+- `create <email>` creates the owner, prints the email and a generated password once, and writes an audit entry. It refuses when an owner already exists, when the web app is not configured, and when it has no terminal. The password is not forced to be changed; the owner can change it on the account page, and sets up TOTP at the first sign-in.
+- `reset` asks for the owner's email, then deletes the owner, its sessions, its authenticator and its password, so that `create` can run again. Keys, messages and the audit log are untouched. It also refuses without a terminal.
+- `show` says whether an owner exists, its email, and whether TOTP is enrolled.
+
+**The pass-through**
+
+- **One fixed route**, `POST /api/owner/passthrough`, takes a JSON object with `method` (`GET`, `POST`, `PUT` or `DELETE`), `path`, and optionally `query` (an object of text values) and `body`. It takes the owner's session; a key is refused by the rule above, and nothing about it is offered over MCP.
+- **Only paths under `/api/v1/`.** The path may not contain `..`, `//`, a backslash, `?`, `#`, `@`, whitespace, a control character, or an escape for a dot, a slash or a backslash, and the request is checked again at the one place it leaves. A `password` in the query is refused; Homeline adds the backend's own.
+- **The answer is read with a size limit and scrubbed.** The body is read up to a fixed number of bytes and cut at 262 144 characters, and the backend's password, written plainly, URL-encoded or JSON-escaped, is replaced before the answer is returned. A redirect is not followed. The route answers `{"status":…,"body":…}`.
+- **The audit entry records the method, the path and the status**, never the query, the request body or the answer. A refused request records no path.
+
+**The pages**
+
+- **A client-only app.** The pages are rendered in the browser (`ssr: false`), so no cookie is forwarded anywhere. They fetch when opened or when the owner presses a button, and never poll. The route middleware only moves the owner to the sign-in or setup page; the gate is the boundary. Nothing is kept in `localStorage`; secrets (the key just created, the authenticator's secret, the backup codes) live in the component that shows them and are cleared when it goes.
+- **Response headers.** Every response carries `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`, the API's included, because a route rule cannot leave `/api` out of the page paths and an unknown path is answered with the page shell.
+- **Plain HTML and one stylesheet**, with a light and a dark colour scheme, no external request and no UI library. The one added dependency is `uqr`, which draws the QR code as SVG.
+
+**The audit log**
+
+- **An entry is written** for each sign-in, code check, authenticator enrolment, password change and sign-out (refusals included, with the library's reason, and the attempted email for a failed sign-in, up to 200 characters); for each owner route, read or write (reading the key list, the audit log or the status counts as an action, so opening a page adds a row); for each change to a key that the core refuses; for each pass-through call; and, as system entries, for the terminal command's `create` and `reset`. Refusals the gate makes (no session, a bad origin, TOTP not enrolled) are not recorded.
+- **The client address is recorded from the gate's value.** On the development server it is empty, because that server passes requests to the app over a channel with no peer address.
+
+**Not built in this step**
+
+- The Messages screen.
+- A console for the pass-through.
+- Roles.
+- Password reset by email.
+- A forced password change.
+- A `__Host-` prefix on the session cookie. The library prefixes the cookie with `__Secure-` when the base URL is `https:`.
+
 ## Revised build order
 
 Decided by the maintainer on 2026-12-01, after the first step was built and running. The seven-step order under "Build order" above is replaced by the first step (done) and these four. The rule for all of them: nothing is added unless something that uses Homeline needs it now.

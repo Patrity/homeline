@@ -5,7 +5,7 @@ Your own messaging line, hosted on your own Mac.
 Homeline is a small self-hosted service that sits next to [BlueBubbles Server](https://github.com/BlueBubblesApp/bluebubbles-server) on a Mac and gives your scripts, services and AI agents a controlled way to send and receive iMessages:
 
 - a REST API with a separate key for each service, so each one gets only the access it needs
-- a web app to read and send messages and to manage those keys
+- a web app to manage those keys and read what Homeline has done
 - an MCP endpoint so agents such as Claude Code can use it
 
 ## Development
@@ -52,6 +52,36 @@ pnpm key revoke alerts
 ```
 
 Permissions are `send`, `react`, `presence`, `read` and `events`. Phone numbers must be in E.164 form, for example `+15555550100`; a group chat is `chat:<id>`. The command works on the database in the data directory, prints which one that is, and does not need BlueBubbles to be running. From a built copy, use `node bin/homeline-key.mjs` in place of `pnpm key`.
+
+## The web app
+
+The web app is for the one person who owns the instance. It manages keys and shows what has happened; it does not send or read messages. It is off until both of these are set, and everything under `/api/v1` works the same either way:
+
+```sh
+HOMELINE_BASE_URL=http://localhost:4747     # the exact address you type into the browser
+HOMELINE_AUTH_SECRET=...                    # at least 32 random characters
+```
+
+Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies, and changing it signs the owner out. `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
+
+Create the owner as described under "The owner account", then open the base URL in a browser:
+
+1. Sign in with the email and the printed password.
+2. The first sign-in goes straight to the setup page: confirm the password, scan the QR code with an authenticator app (or type the secret into it), and enter the six-digit code it shows. Homeline then shows ten backup codes, once. Each lets you sign in once without the authenticator. Store them, tick the box, and continue.
+3. From then on every sign-in asks for a code. Choose "Use a backup code" if you do not have the authenticator. Homeline never trusts a device to skip the code.
+
+What each page is for:
+
+- **Keys** lists every key with what it may do, who it may talk to, how much it has used today, when it was last used and its state. A mark shows when two keys receive the same inbound messages. **New key** creates one and shows it once; open a key to change its limits, list, permissions or expiry (press Save after "Remove the expiry"), or to revoke it.
+- **Audit** shows every recorded action, newest first, filtered by key and by action, 50 at a time. The text of a send can be shown on demand.
+- **Status** shows whether Homeline can reach BlueBubbles and the Private API, whether the live feed is connected, the send queue and the event log.
+- **Account** changes the owner's password and signs out.
+
+There is no sign-up, and no password reset by email: nothing in Homeline sends email. A lost password or authenticator is fixed in a terminal on the machine, with `pnpm owner reset` and then `pnpm owner create`.
+
+Over plain `http:` to another machine, the password, the code and the session cookie cross the network unencrypted. Use the web app on the machine that runs Homeline, or put HTTPS in front of it and set `HOMELINE_BASE_URL` to the `https:` address. Homeline prints a warning at startup when the base URL is plain `http:` to a host that is not loopback.
+
+The owner can also send a request to BlueBubbles' own API through Homeline, which adds the BlueBubbles password on the server side: `POST /api/owner/passthrough` with `{"method": "GET", "path": "/api/v1/server/info"}` (and optionally `query` and `body`). It needs the owner's signed-in session; a key cannot use it, and it has no page.
 
 ## The owner account
 
