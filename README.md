@@ -93,7 +93,7 @@ pnpm owner show                       # is there an owner, its email, is TOTP en
 pnpm owner reset                      # after a lost password or authenticator
 ```
 
-`create` prints the password once, after the account exists. Copy it then; it cannot be shown again. The owner signs in with it, and sets up the authenticator app (TOTP) at the first sign-in; nothing else in the web app opens until that is done. `create` refuses when an owner already exists.
+`create` prints the password once, after the account exists. Copy it then; it cannot be shown again. The owner signs in with it, and sets up the authenticator app (TOTP) at the first sign-in; nothing else in the web app opens until that is done. Sign in and set up TOTP straight after `create`: until then the password alone is enough to do so, from any browser. Completing the setup ends every other session of the owner. `create` refuses when an owner already exists.
 
 `reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. Keys, messages and the audit log are untouched. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run without a terminal, so a script or a pipe cannot use them. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
 

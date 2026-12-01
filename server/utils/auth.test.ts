@@ -373,6 +373,41 @@ describe('the gate\'s session lookup', () => {
   })
 })
 
+// Before TOTP is enrolled the password alone makes a session. Enrolling from one browser must not turn a session
+// another browser made with the password alone into a full owner session.
+describe('enrolment', () => {
+  it('ends every other session of the owner, and leaves the enrolling one and later sign-ins working', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.42'
+    const a = cookiesOf(await signIn(auth, address))
+    const b = cookiesOf(await signIn(auth, address))
+    expect(await ownerSession(core, new Headers({ cookie: a }))).toMatchObject({ totpEnabled: false })
+
+    const enabled = await auth.handler(post('/two-factor/enable', { password: PASSWORD }, { cookie: b, address }))
+    expect(enabled.status).toBe(200)
+    const { totpURI } = await enabled.json() as { totpURI: string }
+    // Issuing the secret is not yet enrolment: A still resolves.
+    expect(await ownerSession(core, new Headers({ cookie: a }))).toMatchObject({ totpEnabled: false })
+    const verified = await auth.handler(post('/two-factor/verify-totp', { code: totp(totpURI) }, { cookie: b, address }))
+    expect(verified.status).toBe(200)
+    const enrolled = jar(b, verified)
+
+    expect(await ownerSession(core, new Headers({ cookie: a }))).toBeNull()
+    expect(await ownerSession(core, new Headers({ cookie: enrolled }))).toMatchObject({ email: EMAIL, totpEnabled: true })
+    // Only the enrolling browser's session is left.
+    expect((core.db.$client.prepare('select count(*) as n from session').get() as { n: number }).n).toBe(1)
+
+    // A later sign-in with the password and a code is a session of its own, and does not end the enrolling one.
+    const pending = cookiesOf(await signIn(auth, '192.0.2.43'))
+    const later = await auth.handler(post('/two-factor/verify-totp', { code: totp(totpURI) }, { cookie: pending, address: '192.0.2.43' }))
+    expect(later.status).toBe(200)
+    expect(await ownerSession(core, new Headers({ cookie: jar(pending, later) }))).toMatchObject({ totpEnabled: true })
+    expect(await ownerSession(core, new Headers({ cookie: enrolled }))).toMatchObject({ totpEnabled: true })
+  })
+})
+
 // A browser removes a cookie only when the name, path and domain all match the one it holds.
 describe('the cookie the gate expires', () => {
   for (const [label, baseUrl] of [['http', BASE_URL], ['https', 'https://homeline.example.com']] as const) {

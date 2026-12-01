@@ -1,3 +1,4 @@
+import { and, eq, ne } from 'drizzle-orm'
 import { drizzleAdapter } from '@better-auth/drizzle-adapter'
 import { betterAuth } from 'better-auth'
 import { APIError, createAuthMiddleware, getSessionFromCtx, isAPIError } from 'better-auth/api'
@@ -72,6 +73,20 @@ function withoutCookie(cookie: string, name: string): string | null {
   return kept.length === pairs.length ? null : kept.join('; ')
 }
 
+type HookContext = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0]
+
+/**
+ * The session the request's session cookie resolves to, or null. Read-only: unlike the library's own lookup it does
+ * not refresh the session, set a cookie or remember the session on the request's context.
+ */
+async function resolvedSession(ctx: HookContext) {
+  const token = await ctx.getSignedCookie(ctx.context.authCookies.sessionToken.name, ctx.context.secret)
+  if (!token) return null
+  const found = await ctx.context.internalAdapter.findSession(token)
+  if (!found || found.session.expiresAt.getTime() <= Date.now()) return null
+  return found
+}
+
 /**
  * The better-auth instance for the owner's web app, over Homeline's database. Sign-up is closed unless
  * `allowSignUp` is set, which only the owner-creation command does; that instance is never served over HTTP.
@@ -82,6 +97,8 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
 
   // Who is signing out has to be read before the session is deleted; keyed by the request, which both hooks see.
   const signingOut = new WeakMap<object, SessionUser>()
+  // A verify-totp request made with a session whose owner has not enrolled yet: the one that may complete enrolment.
+  const enrolling = new WeakMap<object, SessionUser>()
 
   const attemptLimit = { window: RATE_WINDOW_SECONDS, max: ATTEMPTS_PER_WINDOW }
 
@@ -144,15 +161,28 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
           headers.set('cookie', kept)
           return { context: { headers } }
         }
+        if (ctx.path === '/two-factor/verify-totp' && ctx.request) {
+          const session = await resolvedSession(ctx)
+          if (session && session.user.twoFactorEnabled !== true) enrolling.set(ctx.request, { id: session.user.id, email: session.user.email })
+          return
+        }
         if (ctx.path !== '/sign-out' || !ctx.request) return
         const session = await getSessionFromCtx(ctx).catch(() => null)
         if (session) signingOut.set(ctx.request, { id: session.user.id, email: session.user.email })
       }),
       after: createAuthMiddleware(async (ctx) => {
-        const action = AUDITED[ctx.path]
-        if (!action) return
         const returned = ctx.context.returned
         const refused = isAPIError(returned)
+        // Enrolment is complete: the flag went from off to on. A session made earlier with the password alone, in this
+        // browser or another, would now pass for a full owner session, so every session but the one this request ends
+        // with is deleted.
+        const enroller = ctx.request ? enrolling.get(ctx.request) : undefined
+        const kept = ctx.context.newSession
+        if (enroller && !refused && kept && kept.user.id === enroller.id && (kept.user as { twoFactorEnabled?: boolean }).twoFactorEnabled === true) {
+          core.db.delete(schema.session).where(and(eq(schema.session.userId, enroller.id), ne(schema.session.token, kept.session.token))).run()
+        }
+        const action = AUDITED[ctx.path]
+        if (!action) return
         let actor: Actor = UNKNOWN_OWNER
         const user = ctx.context.newSession?.user ?? ctx.context.session?.user
         if (action === 'owner.sign_out') {
