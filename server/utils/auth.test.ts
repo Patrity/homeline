@@ -412,6 +412,34 @@ describe('enrolment', () => {
   })
 })
 
+// The TOTP secret and the backup codes are stored encrypted with HOMELINE_AUTH_SECRET. The README and .env.example say
+// what a changed secret does; this pins it, so they cannot drift from it unnoticed.
+describe('a changed auth secret', () => {
+  it('still accepts the password, but no TOTP code or backup code can complete a sign-in', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const { uri, backupCodes } = await enrol(core, getAuth(core)!, '192.0.2.60')
+    const changed = createAuth({ ...core, config: { ...core.config, authSecret: randomBytes(32).toString('base64') } })
+    const address = '192.0.2.61'
+
+    const byCode = await changed.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { address }))
+    expect(byCode.status).toBe(200)
+    expect(await byCode.json()).toMatchObject({ twoFactorRedirect: true })
+    // The stored secret cannot be decrypted: the library throws, and the route answers 500.
+    const code = await Promise.allSettled([changed.handler(post('/two-factor/verify-totp', { code: totp(uri) }, { cookie: cookiesOf(byCode), address }))])
+    expect(code[0]!.status).toBe('rejected')
+
+    const byBackup = await changed.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { address }))
+    const backup = await Promise.allSettled([changed.handler(post('/two-factor/verify-backup-code', { code: backupCodes[0] }, { cookie: cookiesOf(byBackup), address }))])
+    expect(backup[0]!.status).toBe('rejected')
+
+    // With the secret it was enrolled under, the same code still signs in.
+    const auth = getAuth(core)!
+    const control = cookiesOf(await signIn(auth, '192.0.2.62'))
+    expect((await auth.handler(post('/two-factor/verify-totp', { code: totp(uri) }, { cookie: control, address: '192.0.2.62' }))).status).toBe(200)
+  })
+})
+
 function auditCount(core: ReturnType<typeof webAppCore>): number {
   return (core.db.$client.prepare('select count(*) as n from audit').get() as { n: number }).n
 }

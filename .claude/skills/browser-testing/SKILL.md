@@ -14,7 +14,7 @@ Use one set of variables for the server, the seed script and the owner command. 
 ```bash
 export HOMELINE_BACKEND=fake
 export HOMELINE_DATA_DIR=<scratch>/data
-export HOMELINE_AUTH_SECRET=$(openssl rand -hex 24)     # 32+ characters; changing it signs the owner out
+export HOMELINE_AUTH_SECRET=$(openssl rand -hex 24)     # 32+ characters; it also encrypts the TOTP secret: change it and every code fails until `owner reset` and `owner create`
 ```
 
 **Dev server** (hot reload). It binds `127.0.0.1`, so the base URL must say `127.0.0.1`:

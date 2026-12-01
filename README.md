@@ -62,7 +62,7 @@ HOMELINE_BASE_URL=http://localhost:4747     # the exact address you type into th
 HOMELINE_AUTH_SECRET=...                    # at least 32 random characters
 ```
 
-Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies, and changing it signs the owner out. `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
+Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies and encrypts the owner's TOTP secret and backup codes. Do not change it once the owner has set up TOTP. After a change the password is still accepted, but the code step fails every time (the server answers 500), with a TOTP code and with a backup code alike; only `pnpm owner reset` followed by `pnpm owner create` lets the owner in again. `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
 
 Create the owner as described under "The owner account", then open the base URL in a browser:
 
