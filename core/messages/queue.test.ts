@@ -1,0 +1,141 @@
+import { describe, expect, it } from 'vitest'
+import { createTestCore, person, stranger } from '../testing'
+import type { FakeBackend } from '../backend/fake'
+import { createCaller, revokeCaller } from '../callers/callers'
+import type { Recipient } from '../types'
+import { SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
+
+function setup(opts: { recipients?: Recipient[] } = {}) {
+  const core = createTestCore()
+  const fake = core.backend as FakeBackend
+  const { caller } = createCaller(core, { kind: 'key', name: 'queue-test', permissions: ['send'], recipients: opts.recipients ?? [person] })
+  const q = (text: string, expiresInMs = 3_600_000) =>
+    enqueue(core, { callerId: caller.id, to: person, text, expiresAt: new Date(core.clock().getTime() + expiresInMs) })
+  return { core, fake, caller, q }
+}
+
+describe('send queue', () => {
+  it('sends a queued message', async () => {
+    const { core, fake, q } = setup()
+    const m = q('hello')
+    const after = await attempt(core, m.id)
+    expect(after).toMatchObject({ status: 'sent', attempts: 1, failureReason: null })
+    expect(after.backendGuid).toBe(fake.sent[0].guid)
+    expect(fake.sent[0]).toMatchObject({ text: 'hello', to: person })
+  })
+  it('backs off 5 s, 15 s, 60 s, then every 300 s', () => {
+    expect([1, 2, 3, 4, 5].map(backoffAfter)).toEqual([5_000, 15_000, 60_000, 300_000, 300_000])
+  })
+  it('retries a retryable failure on the backoff schedule', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable', 'retryable')
+    const m = q('hello')
+    expect((await attempt(core, m.id)).status).toBe('queued')
+    expect((await tick(core)).attempted).toBe(0) // not due
+    core.advance(5_000); await tick(core)
+    core.advance(15_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', attempts: 3 })
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('fails at once on a final error', async () => {
+    const { core, fake, q } = setup()
+    fake.script('final')
+    expect(await attempt(core, q('hello').id)).toMatchObject({ status: 'failed', failureReason: 'rejected', attempts: 1 })
+  })
+  it('expires', async () => {
+    const { core, fake, q } = setup()
+    fake.setInfo('down')
+    const m = q('hello', 10_000)
+    await attempt(core, m.id)
+    core.advance(10_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
+    expect(fake.sent).toHaveLength(0)
+  })
+  it('treats a disconnected helper and an unreachable server as "try later", without spending an attempt', async () => {
+    const { core, fake, q } = setup()
+    fake.setInfo({ helperConnected: false })
+    const m = q('hello')
+    expect(await attempt(core, m.id)).toMatchObject({ status: 'queued', attempts: 0 })
+    fake.setInfo({ helperConnected: true }); core.advance(30_001)
+    await tick(core)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+  })
+  it('does not send twice when the reply was lost', async () => {
+    const { core, fake, q } = setup()
+    fake.script('accepted-then-ambiguous')
+    const after = await attempt(core, q('hello').id)
+    expect(after.status).toBe('sent')
+    expect(after.backendGuid).toBe(fake.sent[0].guid)
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('re-sends after an ambiguous outcome only when the message is not there', async () => {
+    const { core, fake, q } = setup()
+    fake.script('ambiguous')
+    const m = q('hello')
+    expect((await attempt(core, m.id)).status).toBe('queued')
+    core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('never re-sends while it cannot look the message up', async () => {
+    const { core, fake, q } = setup()
+    fake.script('accepted-then-ambiguous'); fake.setLookupDown(true)
+    const m = q('hello')
+    await attempt(core, m.id)
+    for (let i = 0; i < 5; i++) { core.advance(SENDING_STALE_MS + 1); await tick(core) }
+    expect(fake.sent).toHaveLength(1)
+    fake.setLookupDown(false); core.advance(SENDING_STALE_MS + 1); await tick(core)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(1)
+  })
+  // A crash between the backend accepting a send and the row recording it must not lead to a second send.
+  it('after a crash mid-send, finds the message instead of sending it again', async () => {
+    const { core, fake, q } = setup()
+    const m = q('hello')
+    // BlueBubbles accepted it, then the process died before recording that.
+    await fake.sendText({ to: person, text: 'hello', tempId: 'whatever' })
+    core.db.$client.prepare(`update messages set status = 'sending', claimed_at = ?, first_attempt_at = ? where id = ?`).run(core.clock().getTime(), core.clock().getTime(), m.id)
+    await recoverInterrupted(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', backendGuid: fake.sent[0].guid })
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('keeps one recipient in order and does not let it hold up another', async () => {
+    const { core, fake, q, caller } = setup({ recipients: [person, stranger] })
+    fake.script('retryable')
+    const first = q('one'); const second = q('two')
+    const elsewhere = enqueue(core, { callerId: caller.id, to: stranger, text: 'three', expiresAt: new Date(core.clock().getTime() + 3_600_000) })
+    await tick(core)
+    expect(loadMessage(core, first.id)?.status).toBe('queued')
+    expect(loadMessage(core, second.id)?.status).toBe('queued') // waits behind 'one'
+    expect(loadMessage(core, elsewhere.id)?.status).toBe('sent')
+    core.advance(5_000); await tick(core); await tick(core)
+    expect(fake.sent.filter(s => s.to.kind === 'address' && s.to.address === person.address).map(s => s.text)).toEqual(['one', 'two'])
+  })
+  it('does not send for a caller revoked while the message waited', async () => {
+    const { core, fake, q, caller } = setup()
+    fake.script('retryable')
+    const m = q('hello'); await attempt(core, m.id)
+    revokeCaller(core, caller.id)
+    core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'caller_revoked' })
+    expect(fake.sent).toHaveLength(0)
+  })
+  // A lookup that returns the GUID of another message with the same text does not prove this one went out, so it must not be re-sent either.
+  it('does not re-send when the lookup only finds an earlier identical message', async () => {
+    const { core, fake, q } = setup()
+    const earlier = q('same')
+    expect((await attempt(core, earlier.id)).status).toBe('sent')
+    fake.script('ambiguous')
+    const m = q('same')
+    expect((await attempt(core, m.id)).status).toBe('queued')
+    for (let i = 0; i < 3; i++) { core.advance(SENDING_STALE_MS + 1); await tick(core) }
+    expect(fake.sent.map(s => s.text)).toEqual(['same'])
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', backendGuid: null })
+  })
+  it('a tick that overlaps a running tick does nothing', async () => {
+    const { core, q } = setup()
+    q('hello')
+    const [a, b] = await Promise.all([tick(core), tick(core)])
+    expect(a.attempted + b.attempted).toBe(1)
+  })
+})

@@ -21,3 +21,18 @@ export interface Caller {
   createdAt: Date
   lastUsedAt: Date | null
 }
+
+export type MessageStatus = 'queued' | 'sent' | 'delivered' | 'failed'
+export interface Message {
+  id: string
+  callerId: string
+  to: Recipient
+  text: string // as sent: prefix already applied
+  status: MessageStatus // the internal 'sending' state is reported as 'queued'
+  failureReason: string | null
+  backendGuid: string | null
+  attempts: number
+  acceptedAt: Date
+  expiresAt: Date
+  sentAt: Date | null
+}
