@@ -63,4 +63,43 @@ describe.skipIf(!present)('recorded BlueBubbles fixtures', () => {
       expect(text, `${name}: long digit run`).not.toMatch(/\d{7,}/)
     }
   })
+
+  // Every string in a recorded file must be one of these, so a field holding something unexpected cannot slip through.
+  const PLACEHOLDER_GUID = /^(?:p:\d+\/|bp:)?00000000-0000-4000-8000-\d{12}$/
+  const VERSION = /^\d+(\.\d+){0,3}$/
+  const FREE_TEXT = /^[A-Za-z][A-Za-z0-9 .,!?'":;()_/-]*$/
+  const isFreeText = (s: string) => s.length <= 200 && FREE_TEXT.test(s) && !/\d{4,}/.test(s) && !/\d{1,3}(\.\d{1,3}){3}/.test(s)
+  const FIXED = new Set(['agent@example.com', '+15555550100', '[homeline test] fixture', '[text removed]'])
+  const KEYS = new Set([
+    'status', 'message', 'data', 'error', '_otherFields', 'type',
+    'server_version', 'os_version', 'private_api', 'helper_connected', 'detected_imessage',
+    'guid', 'tempGuid', 'text', 'isFromMe', 'dateCreated',
+  ])
+  const OTHER_NAME = /^[A-Za-z_][A-Za-z0-9_]*(\((unexpected type|unexpected format)\))?$/
+
+  /** Problems found in one parsed value: a stray key, a stray string or a bad dropped-field name. */
+  function problems(value: unknown, path: string): string[] {
+    if (typeof value === 'string') {
+      const ok = FIXED.has(value) || PLACEHOLDER_GUID.test(value) || VERSION.test(value) || isFreeText(value)
+      return ok ? [] : [`${path} holds a string of no allowed kind`]
+    }
+    if (Array.isArray(value)) return value.flatMap((v, i) => problems(v, `${path}[${i}]`))
+    if (typeof value === 'object' && value !== null) {
+      return Object.entries(value).flatMap(([k, v]) => {
+        if (!KEYS.has(k)) return [`${path}.${k} is not an allowed key`]
+        if (k === '_otherFields') {
+          return Array.isArray(v) && v.every(n => typeof n === 'string' && OTHER_NAME.test(n)) ? [] : [`${path}._otherFields holds a bad name`]
+        }
+        return problems(v, `${path}.${k}`)
+      })
+    }
+    return []
+  }
+
+  it('holds only allowed keys and allowed kinds of string, and clean _otherFields names', () => {
+    for (const name of readdirSync(dir).filter(f => f.endsWith('.json'))) {
+      const found = problems(JSON.parse(readFileSync(new URL(name, dir), 'utf8')), name)
+      expect(found).toEqual([])
+    }
+  })
 })

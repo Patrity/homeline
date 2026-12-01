@@ -73,21 +73,41 @@ describe('scrubFixture', () => {
       expect(out.data.message).toBe(TEXT)
     })
 
-    it('keeps an error object message (the server\'s own words) while still scrubbing identifiers in it', () => {
+    it('keeps an error object own words, but removes the text when it holds an identifier', () => {
       const out = scrub({ status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'no chat +15555550123' } })
-      expect(out.error).toEqual({ type: 'Validation Error', message: 'no chat +15555550100' })
+      expect(out.error).toEqual({ type: 'Validation Error', message: '[text removed]' })
     })
 
-    it('strips file-system paths from the envelope message and error message and cuts them to 200 characters', () => {
+    it('replaces server text that holds a path, however long, with [text removed]', () => {
       const trace = 'Error: boom at run (/Users/someone/project/file.js:10:5) and C:\\Users\\someone\\app\\x.js ' + 'x'.repeat(300)
       const out = scrub({ status: 500, message: trace, error: { type: 'Server Error', message: trace } })
-      for (const m of [out.message, out.error.message]) {
-        expect(m).toContain('[path]')
-        expect(m).not.toContain('someone')
-        expect(m).not.toContain('file.js')
-        expect(m.length).toBeLessThanOrEqual(200)
-      }
+      expect(out.message).toBe('[text removed]')
+      expect(out.error.message).toBe('[text removed]')
+      expect(JSON.stringify(out)).not.toMatch(/someone|file\.js/)
       expect(out.error.type).toBe('Server Error')
+    })
+
+    it('replaces a path in error.type', () => {
+      expect(scrub({ status: 500, error: { type: '/Users/someone/app/x.js' } }).error.type).toBe('[text removed]')
+    })
+
+    it('replaces a message with an IP address and a name', () => {
+      const out = scrub({ status: 500, message: 'connect ECONNREFUSED 198.51.100.7:1234 Real Person Name' })
+      expect(out.message).toBe('[text removed]')
+    })
+
+    it('keeps only conservative server text', () => {
+      const keep = ['Message sent!', 'Validation Error', "chatGuid is required (see: docs/api)", 'It works, ok? Yes: "fine"']
+      for (const m of keep) expect(scrub({ message: m }).message).toBe(m)
+      const drop = ['1 starts with a digit', 'has 1234 digits', 'ip 203.0.113.9 here', 'a@b.test', 'caf\u00e9', 'a'.repeat(201), '', '[brackets]', 'a\nb']
+      for (const m of drop) expect(scrub({ message: m }).message, m).toBe('[text removed]')
+      expect(scrub({ message: 'a'.repeat(200) }).message).toBe('a'.repeat(200))
+      expect(scrub({ message: 'v 1.9.12 ok' }).message).toBe('v 1.9.12 ok')
+    })
+
+    it('counts a replaced server text as scrubbed and still reports success', () => {
+      const r = scrubFixtureWithReport({ status: 500, message: '/a/b/c' })
+      expect(r.scrubbed).toBe(1)
     })
 
     it('leaves a plain server message alone', () => {

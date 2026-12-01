@@ -19,6 +19,11 @@ const GUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 /** Two or more path segments after a `/` or a backslash: a file-system path in a server's stack trace or error text. */
 const FILE_PATH = /[/\\][^\s/\\'"()<>|]+(?:[/\\][^\s/\\'"()<>|]+)+/g
 const MAX_SERVER_TEXT = 200
+/** Server text is kept only when it is plain words: a letter first, then letters, digits and light punctuation. */
+const SERVER_TEXT = /^[A-Za-z][A-Za-z0-9 .,!?'":;()_/-]*$/
+const SERVER_TEXT_REMOVED = '[text removed]'
+/** A run of four or more digits, or a dotted quad, could be a number, a port or an address. */
+const NUMBER_LIKE = /\d{4,}|\d{1,3}(?:\.\d{1,3}){3}/
 const CHAT_IDENTIFIER = /^([A-Za-z]+;[-+];)([\s\S]*)$/
 
 /** Names (lower case) whose value is message content. */
@@ -118,9 +123,11 @@ export function scrubFixtureWithReport(input: unknown): ScrubReport {
   function walkField(lk: string, value: unknown, ctx: Ctx, child: Ctx): unknown {
     if (KEEP_NAMES.has(lk)) return walk(value, child)
 
-    // The server's own words (envelope message, error message): free text, so paths go and the length is capped.
-    if (lk === 'message' && typeof value === 'string' && (ctx.depth === 0 || ctx.inError)) {
-      return leaf(scrubString(value).replace(FILE_PATH, '[path]').slice(0, MAX_SERVER_TEXT), value, child.path)
+    // The server's own words (envelope message, error message and type): free text, kept only when plainly harmless.
+    if (typeof value === 'string' && ((lk === 'message' && (ctx.depth === 0 || ctx.inError)) || (lk === 'type' && ctx.inError))) {
+      const cleaned = scrubString(value).replace(FILE_PATH, '[path]')
+      const plain = cleaned.length <= MAX_SERVER_TEXT && SERVER_TEXT.test(cleaned) && !NUMBER_LIKE.test(cleaned)
+      return leaf(plain ? cleaned : SERVER_TEXT_REMOVED, value, child.path)
     }
 
     if (TEXT_NAMES.has(lk) || lk.includes('text') || (lk === 'message' && ctx.depth > 0 && !ctx.inError)) {

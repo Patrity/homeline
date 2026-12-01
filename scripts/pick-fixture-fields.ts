@@ -5,7 +5,12 @@
  */
 
 export type FixtureKind = 'server-info' | 'send-ok' | 'send-400' | 'chat-messages'
-export type FieldType = 'string' | 'number' | 'boolean'
+/**
+ * A kept field's expected type, and for strings the format it must have. A string of the right type but the wrong
+ * format is treated like a wrong type: the value is not written and the recorder refuses.
+ * `detected-address` is not checked but replaced: whatever it holds becomes a placeholder.
+ */
+export type FieldType = 'string' | 'number' | 'boolean' | 'guid' | 'version' | 'detected-address'
 
 export interface Allowlist {
   /** The shape `data` must have: one object, or an array of objects. Absent when the kind keeps no `data`. */
@@ -19,15 +24,41 @@ export const FIELD_ALLOWLIST: Readonly<Record<FixtureKind, Allowlist>> = {
   'server-info': {
     data: {
       shape: 'object',
-      fields: { server_version: 'string', os_version: 'string', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'string' },
+      fields: { server_version: 'version', os_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
     },
   },
-  'send-ok': { data: { shape: 'object', fields: { guid: 'string', tempGuid: 'string', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
+  'send-ok': { data: { shape: 'object', fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
   'send-400': { error: { fields: { type: 'string', message: 'string' } } },
-  'chat-messages': { data: { shape: 'objects', fields: { guid: 'string', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
+  'chat-messages': { data: { shape: 'objects', fields: { guid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number' } } },
 }
 
 const BAD = '(unexpected type)'
+const BAD_FORMAT = '(unexpected format)'
+const GUID = /^(?:p:\d+\/|bp:)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const VERSION = /^\d+(\.\d+){0,3}$/
+
+/** Replaces a detected account: an address with an @ becomes the placeholder email, anything else the placeholder number. */
+const DETECTED_EMAIL = 'agent@example.com'
+const DETECTED_PHONE = '+15555550100'
+
+type Check = { ok: true; value: unknown } | { ok: false; reason: 'type' | 'format' }
+
+function check(type: FieldType, value: unknown): Check {
+  if (value === null) return { ok: true, value }
+  switch (type) {
+    case 'string':
+    case 'number':
+    case 'boolean':
+      return typeof value === type ? { ok: true, value } : { ok: false, reason: 'type' }
+    case 'guid':
+    case 'version':
+      if (typeof value !== 'string') return { ok: false, reason: 'type' }
+      return (type === 'guid' ? GUID : VERSION).test(value) ? { ok: true, value } : { ok: false, reason: 'format' }
+    case 'detected-address':
+      if (typeof value !== 'string') return { ok: false, reason: 'type' }
+      return { ok: true, value: value === '' ? '' : value.includes('@') ? DETECTED_EMAIL : DETECTED_PHONE }
+  }
+}
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 export interface PickResult {
@@ -45,12 +76,16 @@ export function pickFixtureFieldsChecked(kind: FixtureKind, raw: unknown): PickR
     const out: Record<string, unknown> = {}
     const notes: string[] = []
     for (const [name, value] of Object.entries(obj)) {
-      const type = fields[name]
-      if (!type) notes.push(name)
-      else if (value === null || typeof value === type) out[name] = value
+      const type = Object.hasOwn(fields, name) ? fields[name] : undefined
+      if (!type) {
+        notes.push(name)
+        continue
+      }
+      const result = check(type, value)
+      if (result.ok) out[name] = result.value
       else {
         out[name] = null
-        notes.push(`${name}${BAD}`)
+        notes.push(`${name}${result.reason === 'type' ? BAD : BAD_FORMAT}`)
         unexpected.push(`${path}${name}`)
       }
     }
@@ -62,15 +97,15 @@ export function pickFixtureFieldsChecked(kind: FixtureKind, raw: unknown): PickR
 
   const out: Record<string, unknown> = {}
   const notes: string[] = []
-  const drop = (name: string, as: string = name) => {
+  const drop = (name: string, as: string = name, suffix: string = BAD) => {
     out[name] = null
-    notes.push(`${as}${BAD}`)
+    notes.push(`${as}${suffix}`)
     unexpected.push(as)
   }
   for (const [name, value] of Object.entries(raw)) {
     if (name === 'status') {
-      if (value === null || typeof value === 'number') out.status = value
-      else drop('status')
+      if (value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599)) out.status = value
+      else drop('status', 'status', typeof value === 'number' ? BAD_FORMAT : BAD)
     }
     else if (name === 'message') {
       if (value === null || typeof value === 'string') out.message = value

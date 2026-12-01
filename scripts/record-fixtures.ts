@@ -117,7 +117,7 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
   for (const [name, kind, raw] of files) {
     const picked = pickFixtureFieldsChecked(kind, raw)
     if (picked.unexpected.length > 0) {
-      out(`${name}: unexpected type in field(s): ${picked.unexpected.join(', ')}. No fixture was written.`)
+      out(`${name}: unexpected type or format in field(s): ${picked.unexpected.join(', ')}. No fixture was written.`)
       return 1
     }
     const report = scrubFixtureWithReport(picked.value)

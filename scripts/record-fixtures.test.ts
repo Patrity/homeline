@@ -164,6 +164,18 @@ describe('recordFixtures', () => {
     expect(list.data[0]._otherFields).toEqual(['chats', 'handle'])
   })
 
+  it('replaces the detected account and server text that holds an address or a name, and still writes', async () => {
+    const mutate = (p: string, b: any) =>
+      p.endsWith('/server/info')
+        ? { ...b, message: 'connect ECONNREFUSED 198.51.100.7:1234 Real Person Name', data: { ...b.data, detected_imessage: '(555) 555-0123' } }
+        : b
+    const r = run(goodEnv, server({ mutate }))
+    expect(await r.done).toBe(0)
+    const info = JSON.parse(r.files.get('server-info.json')!)
+    expect(info.data.detected_imessage).toBe('+15555550100')
+    expect(info.message).toBe('[text removed]')
+  })
+
   it('reports field names and counts per file', async () => {
     const r = run(goodEnv)
     await r.done
@@ -177,6 +189,9 @@ describe('recordFixtures', () => {
       ['string data in the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: 'Real Person Name' } : b), 'data'],
       ['string error in the 400 response', 'send-text-400.json', (p, b) => (b.status === 400 ? { ...b, error: 'at /Users/someone/app.js:1:2' } : b), 'error'],
       ['object-valued guid in the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: { ...b.data, guid: { a: 'Real Person Name' } } } : b), 'data.guid'],
+      ['free text in the guid of the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: { ...b.data, guid: 'Real Person Name 5555550123' } } : b), 'data.guid'],
+      ['a name in the OS version', 'server-info.json', (p, b) => (p.endsWith('/server/info') ? { ...b, data: { ...b.data, os_version: '15.8 Real Person Name' } } : b), 'data.os_version'],
+      ['an out-of-range status', 'send-text-400.json', (p, b) => (b.status === 400 ? { ...b, status: 15555550123 } : b), 'status'],
       ['string item in the chat messages', 'chat-messages.json', (p, b) => (p.endsWith('/message') ? { ...b, data: [...b.data, 'Real Person Name'] } : b), 'data[]'],
     ]
     for (const [label, file, mutate, field] of cases) {
