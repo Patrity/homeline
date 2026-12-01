@@ -276,6 +276,44 @@ describe('every refused send is audited once', () => {
     expect(added[0]).toMatchObject({ action: 'message.send', result, reason: code, text: input.text, clientAddress: '192.0.2.10' })
     expect(core.db.select().from(messages).all()).toHaveLength(messagesBefore)
   })
+  // Refused text is stored, uncounted by any limit; without a bound, one valid key could fill the disk.
+  it('cuts the recorded text of a refused send to 4,000 code points and says so', async () => {
+    const core = createTestCore()
+    const caller = send()(core)
+    const long = '\u{1F600}'.repeat(5_000) // one code point each, two UTF-16 units
+    expect(await sendMessage(core, caller, { to: '+15555550100', text: long }, {})).toMatchObject({ ok: false, code: 'message_too_long' })
+    const entry = listAudit(core, { action: 'message.send' })[0]!
+    expect([...entry.text!]).toHaveLength(4_000)
+    expect(entry.text).toBe('\u{1F600}'.repeat(4_000))
+    expect(entry.detail).toEqual({ truncated: true, length: 5_000 })
+  })
+  it('records a refused text of exactly 4,000 code points whole, with no truncation note', async () => {
+    const core = createTestCore()
+    const caller = send()(core)
+    const text = '\u{1F600}'.repeat(4_000)
+    await sendMessage(core, caller, { to: '+15555550100', text }, {})
+    const entry = listAudit(core, { action: 'message.send' })[0]!
+    expect(entry.reason).toBe('message_too_long')
+    expect(entry.text).toBe(text)
+    expect(entry.detail).toBeUndefined()
+  })
+  it('cuts the recorded text of a send refused with an error, and keeps the unparseable recipient beside the note', async () => {
+    const core = createTestCore()
+    const fake = core.backend as FakeBackend
+    fake.setInfo({ version: '1.9.9' }); await core.health.check(true)
+    const caller = send({ maxLength: 20_000 })(core)
+    await sendMessage(core, caller, { to: '+15555550100', text: 'a'.repeat(4_001) }, {})
+    expect(listAudit(core, { action: 'message.send' })[0]).toMatchObject({ result: 'error', reason: 'backend_unsupported', text: 'a'.repeat(4_000), detail: { truncated: true, length: 4_001 } })
+    await sendMessage(core, caller, { to: 'nobody', text: 'b'.repeat(4_001) }, {})
+    expect(listAudit(core, { action: 'message.send' })[0]).toMatchObject({ reason: 'invalid_recipient', text: 'b'.repeat(4_000), detail: { to: 'nobody', truncated: true, length: 4_001 } })
+  })
+  it('keeps the whole text of an accepted send', async () => {
+    const core = createTestCore()
+    const caller = send({ maxLength: 20_000 })(core)
+    const text = 'c'.repeat(5_000)
+    expect(await sendMessage(core, caller, { to: '+15555550100', text }, {})).toMatchObject({ ok: true })
+    expect(listAudit(core, { action: 'message.send' })[0]).toMatchObject({ result: 'ok', text })
+  })
   it('puts an unparseable recipient in detail, truncated, and omits to', async () => {
     const core = createTestCore()
     const caller = send()(core)

@@ -1,3 +1,4 @@
+import { isAbsolute, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig } from './config'
 
@@ -5,10 +6,17 @@ describe('loadConfig', () => {
   it('applies the defaults', () => {
     const c = loadConfig({ BLUEBUBBLES_PASSWORD: 'x' })
     expect(c).toMatchObject({
-      host: '127.0.0.1', port: 4747, baseUrl: null, dataDir: './data', backend: 'bluebubbles',
+      host: '127.0.0.1', port: 4747, baseUrl: null, dataDir: resolve('data'), backend: 'bluebubbles',
       blueBubblesUrl: 'http://127.0.0.1:1234', trustedProxies: [],
       defaultExpirySeconds: 3600, maxExpirySeconds: 86400, testRecipient: null, migrationsDir: null,
     })
+  })
+  // A relative data directory read against whatever the current directory happens to be must at least be stated in full.
+  it('always returns the data directory as an absolute path', () => {
+    expect(isAbsolute(loadConfig({ HOMELINE_BACKEND: 'fake' }).dataDir)).toBe(true)
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: 'var/homeline' }).dataDir).toBe(resolve('var/homeline'))
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: '  ' }).dataDir).toBe(resolve('data'))
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: '/srv/homeline-data' }).dataDir).toBe('/srv/homeline-data')
   })
   it('requires the BlueBubbles password for the real backend', () => {
     expect(() => loadConfig({})).toThrow(ConfigError)

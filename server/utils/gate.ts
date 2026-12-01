@@ -2,7 +2,8 @@ import type { Caller } from '../../core/types'
 import type { FailureLimiter } from './failures'
 import { errorBody } from './respond'
 
-export const MAX_BODY_BYTES = 1_048_576
+/** The largest request body, in bytes. A send is a recipient and a text; the text of a refused send is kept in the audit log, so the cap is small. */
+export const MAX_BODY_BYTES = 262_144
 
 /**
  * `url` is the raw request target. `routerPath` is the path the router will match (h3's `event.path`, which is

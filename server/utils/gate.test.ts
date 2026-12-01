@@ -3,7 +3,7 @@ import { createCaller, authenticateKey } from '../../core/callers/callers'
 import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
-import { gateResponse, GateUnavailable, runGate, type GateOutcome } from './gate'
+import { gateResponse, GateUnavailable, MAX_BODY_BYTES, runGate, type GateOutcome } from './gate'
 
 let clock: ReturnType<typeof createTestCore>
 let goodKey: string
@@ -77,7 +77,9 @@ describe('runGate', () => {
       rejected(gate('GET', `/api/health?${p}=hl_abc`), 400, 'credential_in_url')
   })
   it('caps and frames bodies from the headers', () => {
-    rejected(gate('POST', '/api/v1/messages', { 'content-length': '1048577', 'authorization': `Bearer ${goodKey}` }), 413, 'too_large')
+    expect(MAX_BODY_BYTES).toBe(262_144)
+    rejected(gate('POST', '/api/v1/messages', { 'content-length': '262145', 'authorization': `Bearer ${goodKey}` }), 413, 'too_large')
+    pass(gate('POST', '/api/v1/messages', { 'content-length': '262144', 'content-type': 'application/json', 'authorization': `Bearer ${goodKey}` }))
     rejected(gate('POST', '/api/v1/messages', { 'transfer-encoding': 'chunked' }), 411, 'length_required')
     rejected(gate('POST', '/api/v1/messages', { 'content-length': 'abc' }), 400, 'invalid')
   })

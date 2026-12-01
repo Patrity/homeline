@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { openDb, migrate, type Db } from './db/client'
 import type { Config } from './config'
 import type { Clock } from './clock'
@@ -17,13 +18,26 @@ export interface Core {
   state: { ticking: boolean }
 }
 
+/** Sets a database file, and its `-wal` and `-shm` files when they exist, to mode 0600. */
+function restrictToOwner(file: string): void {
+  for (const path of [file, `${file}-wal`, `${file}-shm`]) {
+    if (existsSync(path)) chmodSync(path, 0o600)
+  }
+}
+
 export function createCore(opts: { config: Config; db?: Db; clock?: Clock; backend?: Backend }): Core {
   let db = opts.db
   if (!db) {
     // Created owner-only when missing; an existing directory keeps its mode.
-    mkdirSync(opts.config.dataDir, { recursive: true, mode: 0o700 })
-    db = openDb(`${opts.config.dataDir}/homeline.db`)
+    const created = mkdirSync(opts.config.dataDir, { recursive: true, mode: 0o700 }) !== undefined
+    if (created) chmodSync(opts.config.dataDir, 0o700)
+    const file = join(opts.config.dataDir, 'homeline.db')
+    db = openDb(file)
+    // The database holds key hashes and message text. SQLite gives its write-ahead files the mode of the main
+    // file, so that is set first; files left by an earlier run are set as well.
+    restrictToOwner(file)
     migrate(db, opts.config.migrationsDir ?? undefined)
+    restrictToOwner(file)
   }
   const clock = opts.clock ?? (() => new Date())
   let backend = opts.backend

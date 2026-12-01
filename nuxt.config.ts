@@ -1,6 +1,8 @@
 import { cpSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { build } from 'esbuild'
 
 const require = createRequire(import.meta.url)
 
@@ -14,14 +16,30 @@ export default defineNuxtConfig({
     // .node binary, in .output/server/node_modules.
     externals: {
       external: ['better-sqlite3'],
+      // The launcher's helpers are plain .mjs outside the server folder; the server uses one of them
+      // (server/plugins/core.ts), and the dev server would otherwise leave that import pointing at a wrong path.
+      inline: [fileURLToPath(new URL('./bin/', import.meta.url))],
       // Nothing imports it yet at build time, so name it for the tracer.
       traceInclude: [require.resolve('better-sqlite3')],
     },
     hooks: {
-      // The migration SQL files are read from disk at run time, so they are
-      // copied beside the server output (core/db/client.ts looks for homeline-migrations there).
-      compiled(nitro) {
-        cpSync(join(nitro.options.rootDir, 'core/db/migrations'), join(nitro.options.output.serverDir, 'homeline-migrations'), { recursive: true })
+      async compiled(nitro) {
+        const { rootDir, output } = nitro.options
+        // The migration SQL files are read from disk at run time, so they are
+        // copied beside the server output (core/db/client.ts looks for homeline-migrations there).
+        cpSync(join(rootDir, 'core/db/migrations'), join(output.serverDir, 'homeline-migrations'), { recursive: true })
+        // The key command, so a machine that holds only the built output can manage keys (bin/homeline-key.mjs runs it).
+        // It sits beside the server entry so that better-sqlite3 resolves from the server's own node_modules.
+        await build({
+          entryPoints: [join(rootDir, 'scripts/key.ts')],
+          outfile: join(output.serverDir, 'key.mjs'),
+          bundle: true,
+          platform: 'node',
+          format: 'esm',
+          target: 'node22',
+          external: ['better-sqlite3'],
+          logLevel: 'warning',
+        })
       },
     },
   },

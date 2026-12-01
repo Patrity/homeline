@@ -161,7 +161,10 @@ export function runKeyCommand(argv: string[], io: Io): number {
   // Never contacts BlueBubbles: the fake backend only lets the Core be built without a password.
   let core
   try {
-    core = createCore({ config: loadConfig({ ...io.env, HOMELINE_BACKEND: 'fake' }) })
+    const config = loadConfig({ ...io.env, HOMELINE_BACKEND: 'fake' })
+    // A key lives in one database. Saying which one makes a key made in the wrong place visible at once.
+    io.err(`Data directory: ${config.dataDir}`)
+    core = createCore({ config })
   } catch (error) {
     if (error instanceof ConfigError) {
       io.err(error.message)

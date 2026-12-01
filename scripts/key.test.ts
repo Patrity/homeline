@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { authenticateKey, getCallerByName } from '../core/callers/callers'
 import { loadConfig } from '../core/config'
@@ -110,8 +110,27 @@ describe('key command', () => {
     expect(run(['show', 'a']).out.join('\n')).toMatch(/Talk to:\s+anyone/)
     expect(run(['set', 'a', '--per-day', '5']).err).toContain('Warning: this key may message anyone.')
     const named = run(['create', 'n', '--may', 'send', '--to', '+15555550100'])
-    expect(named.err).toEqual([])
-    expect(run(['set', 'n', '--per-day', '5']).err).toEqual([])
+    expect(named.err).not.toContain('Warning: this key may message anyone.')
+    expect(run(['set', 'n', '--per-day', '5']).err).not.toContain('Warning: this key may message anyone.')
+  })
+  // A key created in one data directory is unknown to a server reading another, so every run says which one it used.
+  it('states the absolute data directory on err, once, before its result', () => {
+    const lines: string[] = []
+    const code = runKeyCommand(['create', 'n', '--may', 'send', '--to', '+15555550100'], {
+      out: l => lines.push(`out ${l}`),
+      err: l => lines.push(`err ${l}`),
+      env: { HOMELINE_DATA_DIR: dir },
+    })
+    expect(code).toBe(0)
+    expect(lines[0]).toBe(`err Data directory: ${dir}`)
+    expect(lines.filter(l => l.startsWith('err '))).toHaveLength(1)
+    for (const argv of [['list'], ['show', 'n'], ['set', 'n', '--per-day', '5'], ['revoke', 'n'], ['show', 'nobody']])
+      expect(run(argv).err[0]).toBe(`Data directory: ${dir}`)
+  })
+  it('states a relative data directory in full', () => {
+    const fromHere = relative(process.cwd(), dir)
+    expect(isAbsolute(fromHere)).toBe(false)
+    expect(run(['list'], { HOMELINE_DATA_DIR: fromHere }).err).toEqual([`Data directory: ${dir}`])
   })
   it('set with no options changes nothing', () => {
     run(['create', 'b', '--may', 'send', '--to', '+15555550100'])

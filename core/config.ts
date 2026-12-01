@@ -1,9 +1,11 @@
 import { isIP } from 'node:net'
+import { resolve } from 'node:path'
 
 export interface Config {
   host: string
   port: number
   baseUrl: string | null
+  /** Always absolute: a relative HOMELINE_DATA_DIR is resolved against the current directory when the configuration is read. */
   dataDir: string
   backend: 'bluebubbles' | 'fake'
   blueBubblesUrl: string
@@ -77,7 +79,7 @@ export function loadConfig(env: Env): Config {
     host: text(env, 'HOMELINE_HOST') ?? '127.0.0.1',
     port: integer(env, 'HOMELINE_PORT', 4747, 1, 65535),
     baseUrl: text(env, 'HOMELINE_BASE_URL') ?? null,
-    dataDir: text(env, 'HOMELINE_DATA_DIR') ?? './data',
+    dataDir: resolve(text(env, 'HOMELINE_DATA_DIR') ?? './data'),
     backend,
     blueBubblesUrl: text(env, 'BLUEBUBBLES_URL') ?? 'http://127.0.0.1:1234',
     blueBubblesPassword,

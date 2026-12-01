@@ -57,18 +57,39 @@ async function attemptWithin(core: Core, id: string): Promise<void> {
 
 type Refused = Extract<SendResult, { ok: false }>
 
-/** Records the one audit entry for a call that did not send: the text as the caller sent it, and the recipient when it parsed. */
+/** The most text, in Unicode code points, the audit log keeps for a send that was not accepted. */
+export const MAX_REFUSED_TEXT = 4_000
+
+/** `text` cut to MAX_REFUSED_TEXT code points, with its full length in code points when it was cut. */
+function clipRefusedText(text: string): { text: string; cutFrom: number | null } {
+  // A string has at least as many UTF-16 units as code points, so a short one needs no counting.
+  if (text.length <= MAX_REFUSED_TEXT) return { text, cutFrom: null }
+  const points = [...text]
+  if (points.length <= MAX_REFUSED_TEXT) return { text, cutFrom: null }
+  return { text: points.slice(0, MAX_REFUSED_TEXT).join(''), cutFrom: points.length }
+}
+
+/**
+ * Records the one audit entry for a call that did not send: the text as the caller sent it, and the recipient when it parsed.
+ * Refused text counts against no limit, so it is cut to MAX_REFUSED_TEXT code points; `detail` then says so and holds the full length.
+ */
 function refuse(core: Core, caller: Caller, input: SendInput, ctx: Ctx, outcome: Refused, to?: Recipient): Refused {
-  const detail = to === undefined && typeof input.to === 'string' ? { to: input.to.slice(0, 200) } : undefined
+  const text = typeof input.text === 'string' ? clipRefusedText(input.text) : null
+  const detail: Record<string, unknown> = {}
+  if (to === undefined && typeof input.to === 'string') detail.to = input.to.slice(0, 200)
+  if (text && text.cutFrom !== null) {
+    detail.truncated = true
+    detail.length = text.cutFrom
+  }
   recordAudit(core, {
     actor: actorOf(caller),
     action: 'message.send',
     result: outcome.status === 503 ? 'error' : 'refused',
     reason: outcome.code,
     ...(to !== undefined ? { to } : {}),
-    ...(typeof input.text === 'string' ? { text: input.text } : {}),
+    ...(text ? { text: text.text } : {}),
     clientAddress: ctx.clientAddress,
-    ...(detail ? { detail } : {}),
+    ...(Object.keys(detail).length > 0 ? { detail } : {}),
   })
   return outcome
 }
