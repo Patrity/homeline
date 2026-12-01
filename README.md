@@ -243,8 +243,8 @@ Things to know:
 - **`check_inbox` acknowledges with `after`.** Pass the `next_after` of the last answer as `after`. Without it the same events come again.
 - **`send_message` takes an optional `idempotency_key`**, the same as the REST `Idempotency-Key` header. Pass the same one when retrying a call, so a retry does not send twice.
 - **Not offered:** attachments, typing and mark-as-read. The owner's pass-through is never reachable over MCP.
-- **Errors.** A refusal comes back as a tool result marked as an error, holding `{"error":{"code":"...","message":"..."}}` with the same codes as the REST API (a 429 adds `retry_after_seconds`). A call with arguments of the wrong type is answered by the MCP library with its own plain-text error, also marked as an error.
+- **Errors.** A refusal comes back as a tool result marked as an error, holding `{"error":{"code":"...","message":"..."}}` with the same codes as the REST API. Where the REST API would send `Retry-After` (a limit reached, or BlueBubbles unreachable) the error holds `retry_after_seconds`. A send that failed at once also holds the `message`, with its id, beside the error. A call with arguments of the wrong type is answered by the MCP library with its own plain-text error, also marked as an error.
 - **Limits.** Each MCP request counts against the key's 120 requests a minute, as one call; a batch of several messages in one request is refused. `check_inbox` with a `wait` shares the two long-poll slots with `GET /api/v1/events`.
-- **Protocol.** The endpoint is stateless and answers with plain JSON: no sessions and no event stream, so `GET` and `DELETE` on it answer 405. It serves the 2025 revisions of the protocol.
+- **Protocol.** The endpoint is stateless and answers with plain JSON: no sessions and no event stream, so `GET` and `DELETE` on it answer 405. It serves the protocol revisions up to 2025-11-25; a client that only speaks a newer one cannot connect.
 
 Homeline is not affiliated with BlueBubbles or Apple.

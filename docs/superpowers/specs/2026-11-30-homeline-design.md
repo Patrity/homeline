@@ -646,7 +646,7 @@ Added 2026-12-01, after the MCP endpoint for service keys was built. They were d
 - **Streamable HTTP, stateless, with plain JSON answers.** One server and one transport are built for each request and closed after it. There are no sessions and no server-initiated stream. `GET` and `DELETE` on `/api/mcp` answer 405 with `Allow: POST`, and the transport is never handed them.
 - **One JSON-RPC message per HTTP request.** A batch is refused with 400 and code -32600, so the request limit counts calls. A body that is not JSON is refused with 400 and -32700.
 - **The gate treats `/api/mcp` exactly like `/api/v1`:** no credential in the URL, body cap, lockout, bearer key, request limit, JSON content type, in that order. A session cookie is not accepted. Methods other than `POST`, `GET` and `DELETE`, and any other path under it, answer 404.
-- **Protocol revisions.** The endpoint serves the 2025 revisions. The 2026-07-28 revision is not served: a client that negotiates is told the method `server/discover` is not found and falls back to the 2025 handshake; a client pinned to 2026-07-28 cannot connect. Serving it needs an entry point that opens a stream.
+- **Protocol revisions.** The endpoint serves the revisions up to 2025-11-25. The 2026-07-28 revision is not served: a request that names it in its `MCP-Protocol-Version` header is answered 400 "Unsupported protocol version". A client that negotiates takes that as an older server and falls back to the 2025 handshake; a client pinned to 2026-07-28 cannot connect. Serving it needs an entry point that opens a stream.
 
 **The tools**
 
@@ -655,7 +655,7 @@ Added 2026-12-01, after the MCP endpoint for service keys was built. They were d
 - **The schemas give types only.** Ranges are checked by the core, so a refusal and its audit entry are the same as on REST. An argument of the wrong type, or an unknown argument, is answered by the SDK with its own plain-text error, marked as an error.
 - **`send_message` takes an optional `idempotency_key`,** the REST header's equivalent.
 - **`check_inbox` shares the two long-poll slots with `GET /api/v1/events`.** A third open wait answers `too_many_waits` with `retry_after_seconds` 5. A wait ends when the client disconnects.
-- **Message text appears only inside objects marked `"untrusted": true`,** with a fixed note beside the list saying it is data and not instructions. It never appears in a tool name, description or schema; the descriptions of the two reading tools carry one sentence saying the same.
+- **Text that other people wrote appears only inside objects marked `"untrusted": true`,** with a fixed note beside the list saying it is data and not instructions. It never appears in a tool name, description or schema; the descriptions of the two reading tools carry one sentence saying the same. A message the reading key itself sent carries no mark.
 
 **Not built in this step**
 

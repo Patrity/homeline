@@ -114,7 +114,7 @@ describe('send_message', () => {
     expect((out as { extra: { message: { id: string } } }).extra.message.id).toMatch(/^msg_/)
   })
   // The core refuses and audits a number out of range; the tool's own schema must not get there first and leave no record.
-  it('leaves range checks to the core, which refuses and audits them as for REST', async () => {
+  it('leaves range checks to the core, which refuses them as it does for REST', async () => {
     const { core, ctx, make } = setup()
     const blind = make('blind', ['send'])
     const out = await readMessages(core, blind, { chat: '+15555550100', limit: 51 }, ctx)
