@@ -203,11 +203,15 @@ export function getAuth(core: Core): Auth | null {
   return auth
 }
 
-/** The signed-in owner for a request's headers, or null when there is no valid session or the web app is off. */
+/**
+ * The signed-in owner for a request's headers, or null when there is no valid session or the web app is off. The
+ * lookup does not extend the session: the gate does not pass on the library's renewed cookie, so a refresh here would
+ * keep the session alive in the database after the browser's cookie had run out.
+ */
 export async function ownerSession(core: Core, headers: Headers): Promise<{ userId: string; email: string; totpEnabled: boolean } | null> {
   const auth = getAuth(core)
   if (!auth) return null
-  const session = await auth.api.getSession({ headers })
+  const session = await auth.api.getSession({ headers, query: { disableRefresh: true } })
   if (!session) return null
   return { userId: session.user.id, email: session.user.email, totpEnabled: session.user.twoFactorEnabled === true }
 }

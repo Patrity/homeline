@@ -6,7 +6,7 @@ import { getAuth, ownerSession, replaceForwardedFor } from '../utils/auth'
 import { clientAddress } from '../utils/client-address'
 import { useCore } from '../utils/core'
 import { createFailureLimiter } from '../utils/failures'
-import { gateWithSession, GateUnavailable, isApiBound, webAppFamily, type OwnerSession, type WebApp } from '../utils/gate'
+import { gateWithSession, GateUnavailable, isApiBound, type OwnerSession, type WebApp } from '../utils/gate'
 import { requestLimiter } from '../utils/requests'
 import { internalError, logUnexpected } from '../utils/respond'
 
@@ -51,23 +51,15 @@ export default defineEventHandler(async (event) => {
     const client = clientAddress(event.node.req.socket.remoteAddress ?? null, getRequestHeader(event, 'x-forwarded-for') ?? null, trusted)
     event.context.clientAddress = client
 
-    // Read only for a path under /api/auth or /api/owner; the gate asks for it only once the route is known to be listed.
-    let webApp: WebApp | null | GateUnavailable = new GateUnavailable()
-    if (core && webAppFamily(url.split('?')[0]!) !== null) {
-      webApp = await webAppOf(core).catch((err: unknown) => {
-        logUnexpected(event, err)
-        return new GateUnavailable()
-      })
-    }
-
     const response = await gateWithSession({ method: event.method, url, routerPath, headers: event.headers, client }, {
       authenticate(key) {
         if (!core) throw new GateUnavailable()
         return authenticateKey(core, key)
       },
-      webApp() {
-        if (webApp instanceof GateUnavailable) throw webApp
-        return webApp
+      // Called only for a route on AUTH_ROUTES or OWNER_ROUTES: nothing is built or read for any other path.
+      loadWebApp() {
+        if (!core) throw new GateUnavailable()
+        return webAppOf(core)
       },
       // Only after the route is known, the web app is on, and the request is for /api/owner with a session cookie
       // and no key. better-auth sees the client address the gate derived, never a client's own X-Forwarded-For.

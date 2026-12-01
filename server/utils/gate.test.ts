@@ -3,7 +3,7 @@ import { createCaller, authenticateKey } from '../../core/callers/callers'
 import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
-import { AUTH_ROUTES, gateResponse, GateUnavailable, gateWithSession, MAX_BODY_BYTES, OWNER_ROUTES, runGate, type GateOutcome, type OwnerSession, type WebApp } from './gate'
+import { AUTH_ROUTES, expiredSessionCookie, gateResponse, GateUnavailable, gateWithSession, isListedWebAppRoute, MAX_BODY_BYTES, OWNER_ROUTES, runGate, type GateOutcome, type OwnerSession, type WebApp } from './gate'
 import { createRequestLimiter, type RequestLimiter } from './requests'
 
 let clock: ReturnType<typeof createTestCore>
@@ -495,6 +495,154 @@ describe('the web app routes', () => {
     it('maps a refusal after the lookup to its response', async () => {
       const r = run('POST', '/api/owner/callers', own({ origin: 'https://evil.example' }), found)
       expect(await r.result).toEqual({ action: 'respond', status: 403, headers: {}, body: { error: { code: 'bad_origin', message: expect.any(String) } } })
+    })
+  })
+
+  // A browser keeps sending a cookie whose session is gone; each such request counts against the owner's own address,
+  // so the refusal also tells the browser to drop the cookie.
+  describe('a cookie that resolves to no session is expired by the refusal', () => {
+    const PLAIN = 'better-auth.session_token'
+    function withApp(app: WebApp, method: string, url: string, headers: Record<string, string>, opts: { session?: OwnerSession | null; on?: boolean } = {}): GateOutcome {
+      return runGate(
+        { method, url, routerPath: routerView(url), headers: new Headers(headers), client: ADDRESS },
+        { ...deps(), webApp: () => (opts.on === false ? null : app), ...('session' in opts ? { session: opts.session } : {}) },
+      )
+    }
+
+    it('writes the expiring cookie in the form the library uses, Secure exactly for the secure-prefixed name', () => {
+      expect(expiredSessionCookie(COOKIE)).toBe(`${COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`)
+      expect(expiredSessionCookie(PLAIN)).toBe(`${PLAIN}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`)
+    })
+    it('sends it with the 401, under the secure-prefixed name, and still counts the failure', () => {
+      const o = web('GET', '/api/owner/me', own(), { session: null })
+      rejected(o, 401, 'unauthenticated')
+      expect(headersOf(o)['set-cookie']).toBe(`${COOKIE}=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax`)
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+    it('sends it with the 401 under a plain name, without Secure', () => {
+      const o = withApp({ origin: 'http://127.0.0.1:4747', sessionCookie: PLAIN }, 'GET', '/api/owner/callers', { cookie: `${PLAIN}=made.up` }, { session: null })
+      rejected(o, 401, 'unauthenticated')
+      expect(headersOf(o)['set-cookie']).toBe(`${PLAIN}=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax`)
+    })
+    it('sends it with no other refusal', () => {
+      const others: GateOutcome[] = [
+        web('GET', '/api/owner/me', {}, {}),
+        web('GET', '/api/owner/x', own(), { session: null }),
+        web('GET', '/api/owner/me', own(), { on: false, session: null }),
+        web('GET', '/api/owner/me', own({ authorization: `Bearer ${goodKey}` }), { session: null }),
+        web('POST', '/api/owner/callers', own({ origin: 'https://evil.example' }), { session: OWNER }),
+        web('GET', '/api/owner/callers', own(), { session: NO_TOTP }),
+        web('POST', '/api/owner/callers', own({ 'content-length': '5', 'content-type': 'text/plain' }), { session: OWNER }),
+      ]
+      for (let i = 0; i < 10; i++) failures.fail('192.0.2.40')
+      others.push(runGate({ method: 'GET', url: '/api/owner/me', routerPath: '/api/owner/me', headers: new Headers(own()), client: '192.0.2.40' }, { ...deps(), webApp: () => webApp, session: null }))
+      for (const o of others) {
+        expect(o.action).toBe('reject')
+        expect(headersOf(o)['set-cookie']).toBeUndefined()
+      }
+      expect(others.map(o => o.action === 'reject' && o.status)).toEqual([401, 404, 503, 403, 403, 403, 415, 429])
+    })
+    it('is not sent when the lookup fails (503)', async () => {
+      const r = await gateWithSession(
+        { method: 'GET', url: '/api/owner/me', routerPath: '/api/owner/me', headers: new Headers(own()), client: ADDRESS },
+        { ...deps(), webApp: () => webApp, onError: () => {}, lookupSession: async () => { throw new Error('disk I/O error') } },
+      )
+      expect(r).toMatchObject({ action: 'respond', status: 503, headers: {} })
+    })
+    it('reaches the response through gateWithSession', async () => {
+      const r = await gateWithSession(
+        { method: 'GET', url: '/api/owner/me', routerPath: '/api/owner/me', headers: new Headers(own()), client: ADDRESS },
+        { ...deps(), webApp: () => webApp, onError: () => {}, lookupSession: async () => null },
+      )
+      expect(r).toMatchObject({ action: 'respond', status: 401, headers: { 'set-cookie': expiredSessionCookie(COOKIE) } })
+    })
+  })
+
+  describe('isListedWebAppRoute', () => {
+    it('is true for every entry of both lists', () => {
+      for (const r of AUTH_ROUTES) expect(isListedWebAppRoute(r.method, r.path)).toBe(true)
+      for (const r of OWNER_ROUTES) expect(isListedWebAppRoute(r.method, concrete(r.path))).toBe(true)
+    })
+    it('is false for near misses', () => {
+      for (const [method, path] of [
+        ['GET', '/api/auth/sign-in/email'], ['POST', '/api/auth/get-session'], ['DELETE', '/api/owner/callers/clr_1'], ['GET', '/api/owner/passthrough'],
+        ['GET', '/api/owner/me/x'], ['POST', '/api/owner/callers/clr_1/revoke/x'], ['POST', '/api/auth/sign-in/email/x'], ['PATCH', '/api/owner/callers/a/b'],
+        ['GET', '/api/owner/me/'], ['POST', '/api/auth/sign-out/'], ['PATCH', '/api/owner/callers/'], ['POST', '/api/owner/callers//revoke'],
+        ['GET', '/API/owner/me'], ['GET', '/api/owner/ME'], ['POST', '/api/auth/Sign-In/email'],
+        ['GET', '/api/owner/x'], ['POST', '/api/auth/x'], ['GET', '/api/owner'], ['GET', '/api/v1/me'], ['GET', '/api/health'],
+      ] as const) expect(isListedWebAppRoute(method, path), `${method} ${path}`).toBe(false)
+    })
+  })
+
+  // Building the auth instance or reading the database for a route that will be refused 404 is work an anonymous
+  // client could make the server do for nothing.
+  describe('the web app is resolved only for a listed route', () => {
+    function load(method: string, url: string, headers: Record<string, string> = {}) {
+      const calls = { load: 0, lookup: 0 }
+      const result = gateWithSession(
+        { method, url, routerPath: routerView(url), headers: new Headers(headers), client: ADDRESS },
+        {
+          ...deps(),
+          onError: () => {},
+          loadWebApp: async () => {
+            calls.load++
+            return webApp
+          },
+          lookupSession: async () => {
+            calls.lookup++
+            return OWNER
+          },
+        },
+      )
+      return { result, calls }
+    }
+    it('answers 404 to an unlisted route without loading the web app or looking a session up', async () => {
+      for (const [method, url] of [['GET', '/api/owner/x'], ['POST', '/api/auth/x'], ['DELETE', '/api/owner/callers/clr_1'], ['POST', '/api/auth/sign-up/email']] as const) {
+        const r = load(method, url, own())
+        expect(await r.result).toMatchObject({ action: 'respond', status: 404, body: { error: { code: 'not_found' } } })
+        expect(r.calls).toEqual({ load: 0, lookup: 0 })
+      }
+    })
+    it('does not load it for /api/v1 or health', async () => {
+      for (const url of ['/api/v1/me', '/api/health']) {
+        const r = load('GET', url, { authorization: `Bearer ${goodKey}` })
+        expect((await r.result).action).toBe('pass')
+        expect(r.calls).toEqual({ load: 0, lookup: 0 })
+      }
+    })
+    it('loads it once for a listed route and uses it', async () => {
+      const owner = load('GET', '/api/owner/me', own())
+      expect(await owner.result).toEqual({ action: 'pass', owner: OWNER })
+      expect(owner.calls).toEqual({ load: 1, lookup: 1 })
+      const signIn = load('POST', '/api/auth/sign-in/email', { 'content-type': 'application/json' })
+      expect(await signIn.result).toEqual({ action: 'pass' })
+      expect(signIn.calls).toEqual({ load: 1, lookup: 0 })
+    })
+    it('answers 503 when loading fails, reporting an unexpected error, and keeps the earlier checks first', async () => {
+      const errors: unknown[] = []
+      const boom = new Error('cannot build')
+      const run = (url: string, fail: unknown) => gateWithSession(
+        { method: 'GET', url, routerPath: routerView(url), headers: new Headers(own()), client: ADDRESS },
+        { ...deps(), onError: err => errors.push(err), loadWebApp: async () => { throw fail }, lookupSession: async () => OWNER },
+      )
+      expect(await run('/api/owner/me', boom)).toMatchObject({ action: 'respond', status: 503, body: { error: { code: 'unavailable' } } })
+      expect(errors).toEqual([boom])
+      expect(await run('/api/owner/me', new GateUnavailable())).toMatchObject({ action: 'respond', status: 503 })
+      expect(errors).toEqual([boom])
+      expect(await run('/api/owner/me?token=x', boom)).toMatchObject({ action: 'respond', status: 400, body: { error: { code: 'credential_in_url' } } })
+    })
+  })
+
+  describe('two rule pairs', () => {
+    it('web app off, a listed owner route with an Authorization header: 503 web_app_disabled, not 403', () => {
+      rejected(web('GET', '/api/owner/callers', { authorization: `Bearer ${goodKey}` }, { on: false }), 503, 'web_app_disabled')
+      rejected(web('POST', '/api/owner/callers', own({ authorization: `Bearer ${goodKey}` }), { on: false, session: OWNER }), 503, 'web_app_disabled')
+      expect(failures.failed).toEqual([])
+    })
+    it('an unresolvable cookie and a foreign Origin on a POST: 401 unauthenticated, counted', () => {
+      const o = web('POST', '/api/owner/callers', own({ origin: 'https://evil.example' }), { session: null })
+      rejected(o, 401, 'unauthenticated')
+      expect(failures.failed).toEqual([ADDRESS])
     })
   })
 })

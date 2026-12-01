@@ -107,11 +107,30 @@ export function webAppFamily(path: string): 'auth' | 'owner' | null {
   return null
 }
 
-/** True when `path` matches the route `pattern`, where a `:name` segment matches any one segment. */
+/** True when `path` matches the route `pattern`, where a `:name` segment matches any one non-empty segment. */
 function matchesShape(pattern: string, path: string): boolean {
   const want = pattern.split('/')
   const got = path.split('/')
-  return want.length === got.length && want.every((segment, i) => segment.startsWith(':') || segment === got[i])
+  return want.length === got.length && want.every((segment, i) => (segment.startsWith(':') ? got[i] !== '' : segment === got[i]))
+}
+
+/**
+ * True when `method` and `path` (without its query) are on AUTH_ROUTES or OWNER_ROUTES, read as the router reads the
+ * path, case included. The method is compared in upper case, as the gate reads it. The gate decides rule 1 with this,
+ * and the web app is resolved only when it is true, so the two cannot disagree.
+ */
+export function isListedWebAppRoute(method: string, path: string): boolean {
+  const m = method.toUpperCase()
+  return AUTH_ROUTES.some(r => r.method === m && r.path === path)
+    || OWNER_ROUTES.some(r => r.method === m && matchesShape(r.path, path))
+}
+
+/**
+ * A Set-Cookie value that removes the session cookie `name` from the browser, written as better-auth writes it when it
+ * signs out: empty value, Max-Age=0, Path=/, HttpOnly, Secure exactly when the name has the `__Secure-` prefix, SameSite=Lax.
+ */
+export function expiredSessionCookie(name: string): string {
+  return `${name}=; Max-Age=0; Path=/; HttpOnly${name.startsWith('__Secure-') ? '; Secure' : ''}; SameSite=Lax`
 }
 
 /** True when the Cookie header carries a cookie named `name`, whatever its value; names are trimmed, as better-auth reads them. */
@@ -249,10 +268,7 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 /** The rules for /api/auth and /api/owner, in order. Steps 0 to 2 of runGate have already run. */
 function webAppGate(req: GateRequest, method: string, path: string, family: 'auth' | 'owner', deps: GateDeps): GateOutcome {
   // 1. Only the listed routes, before anything is looked up.
-  const listed = family === 'auth'
-    ? AUTH_ROUTES.some(r => r.method === method && r.path === path)
-    : OWNER_ROUTES.some(r => r.method === method && matchesShape(r.path, path))
-  if (!listed) return reject(404, 'not_found', 'No such route.')
+  if (!isListedWebAppRoute(method, path)) return reject(404, 'not_found', 'No such route.')
 
   // 2. The web app is on.
   const webApp = deps.webApp?.() ?? null
@@ -276,7 +292,8 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
   if (deps.session === undefined) return { action: 'session' }
   if (deps.session === null) {
     deps.failures.fail(client)
-    return reject(401, 'unauthenticated', 'The session is not valid; sign in again.')
+    // The browser is told to drop the cookie, so it does not keep counting against its own address.
+    return reject(401, 'unauthenticated', 'The session is not valid; sign in again.', { 'set-cookie': expiredSessionCookie(webApp.sessionCookie) })
   }
   if (method !== 'GET' && !isSameOrigin(req.headers, webApp.origin)) return reject(403, 'bad_origin', 'A change must come from Homeline\'s own pages.')
   if (!deps.session.totpEnabled && !(method === BEFORE_TOTP.method && path === BEFORE_TOTP.path)) {
@@ -316,14 +333,36 @@ export function gateResponse(
 }
 
 /**
- * gateResponse, with the owner's session looked up when the gate asks for it, and the gate run again with the result.
- * `lookupSession` is called at most once, and only then. A lookup that throws (the database is unavailable) answers
- * 503: it must neither sign the owner out nor count against the address. An error other than GateUnavailable goes to `onError`.
+ * gateResponse, with the web app loaded and the owner's session looked up when they are needed, and the gate run again
+ * with the session.
+ * - `loadWebApp`, when given, is called once, and only for a listed /api/auth or /api/owner route (isListedWebAppRoute);
+ *   its result answers the gate's `webApp()`. When it throws, the gate's `webApp()` throws GateUnavailable (503), and
+ *   an error other than GateUnavailable goes to `onError`. Without it, `webApp` from the deps is used as given.
+ * - `lookupSession` is called at most once, and only when the gate asks for it. A lookup that throws (the database is
+ *   unavailable) answers 503: it must neither sign the owner out nor count against the address. An error other than
+ *   GateUnavailable goes to `onError`.
  */
 export async function gateWithSession(
   req: GateRequest,
-  deps: GateDeps & { onError(err: unknown): void; lookupSession(): Promise<OwnerSession | null> },
+  deps: GateDeps & { onError(err: unknown): void; lookupSession(): Promise<OwnerSession | null>; loadWebApp?(): Promise<WebApp | null> },
 ): Promise<Exclude<GateResponse, { action: 'session' }>> {
+  if (deps.loadWebApp && isListedWebAppRoute(req.method, beforeQuery(req.url))) {
+    let loaded: WebApp | null | GateUnavailable
+    try {
+      loaded = await deps.loadWebApp()
+    }
+    catch (err) {
+      if (!(err instanceof GateUnavailable)) deps.onError(err)
+      loaded = new GateUnavailable()
+    }
+    deps = {
+      ...deps,
+      webApp() {
+        if (loaded instanceof GateUnavailable) throw loaded
+        return loaded
+      },
+    }
+  }
   const first = gateResponse(req, deps)
   if (first.action !== 'session') return first
   let session: OwnerSession | null

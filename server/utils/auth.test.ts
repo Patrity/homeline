@@ -8,6 +8,7 @@ import { listAudit } from '../../core/audit/audit'
 import * as schema from '../../core/db/schema'
 import { createTestCore } from '../../core/testing'
 import { createAuth, getAuth, ownerSession, replaceForwardedFor } from './auth'
+import { expiredSessionCookie } from './gate'
 import { logUnexpected } from './respond'
 
 const BASE_URL = 'http://127.0.0.1:4747'
@@ -378,6 +379,53 @@ describe('an unexpected failure inside better-auth', () => {
 
 // better-auth turns its origin check off by default under NODE_ENV=test, which vitest sets: these tests pass only
 // because Homeline turns it on explicitly.
+// The gate drops the library's Set-Cookie, so a lookup that pushed the expiry forward in the database would leave the
+// browser's cookie to run out first; the session must end for both at the same time.
+describe('the gate\'s session lookup', () => {
+  it('does not extend the session, even past the library\'s update age', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const cookie = cookiesOf(await signIn(getAuth(core)!, '192.0.2.40'))
+    // Creating the owner signed it in too, so there are two sessions; the one in the cookie is among them.
+    const expiry = () => core.db.$client.prepare('select id, expires_at as e from session order by id').all()
+    const before = expiry()
+    expect(before).toHaveLength(2)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      // Two days on: past the default update age of one day, well inside the default lifetime of seven.
+      vi.setSystemTime(Date.now() + 2 * 86_400_000)
+      expect(await ownerSession(core, new Headers({ cookie }))).toMatchObject({ email: EMAIL })
+      expect(expiry()).toEqual(before)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+})
+
+// A browser removes a cookie only when the name, path and domain all match the one it holds.
+describe('the cookie the gate expires', () => {
+  for (const [label, baseUrl] of [['http', BASE_URL], ['https', 'https://homeline.example.com']] as const) {
+    it(`is written exactly as sign-out expires the session cookie (${label})`, async () => {
+      const core = createTestCore({ env: { HOMELINE_BASE_URL: baseUrl, HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64') } })
+      await createOwner(core)
+      const auth = getAuth(core)!
+      const request = (path: string, cookie?: string) => new Request(`${baseUrl}/api/auth${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'origin': baseUrl, 'x-forwarded-for': '192.0.2.41', ...(cookie ? { cookie } : {}) },
+        body: JSON.stringify(path === '/sign-in/email' ? { email: EMAIL, password: PASSWORD } : {}),
+      })
+      const signedIn = await auth.handler(request('/sign-in/email'))
+      expect(signedIn.status).toBe(200)
+      const signedOut = await auth.handler(request('/sign-out', cookiesOf(signedIn)))
+      expect(signedOut.status).toBe(200)
+      const name = (await auth.$context).authCookies.sessionToken.name
+      const expiring = signedOut.headers.getSetCookie().filter(line => line.startsWith(`${name}=`))
+      expect(expiring).toEqual([expiredSessionCookie(name)])
+    })
+  }
+})
+
 describe('the origin check', () => {
   it('refuses a sign-out with the session cookie from a foreign origin, and accepts it from the base URL', async () => {
     const core = webAppCore()
