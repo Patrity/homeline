@@ -1,6 +1,9 @@
 import { sql } from 'drizzle-orm'
 import { index, integer, primaryKey, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core'
 
+/** better-auth's tables for the owner's sign-in. Exported here so the migration generator and the auth adapter see them. */
+export * from './auth-schema'
+
 export const callers = sqliteTable('callers', {
   id: text('id').primaryKey(),
   name: text('name').notNull().unique(),

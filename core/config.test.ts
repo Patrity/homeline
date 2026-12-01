@@ -1,12 +1,12 @@
 import { isAbsolute, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig } from './config'
+import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig, webAppEnabled } from './config'
 
 describe('loadConfig', () => {
   it('applies the defaults', () => {
     const c = loadConfig({ BLUEBUBBLES_PASSWORD: 'x' })
     expect(c).toMatchObject({
-      host: '127.0.0.1', port: 4747, baseUrl: null, dataDir: resolve('data'), backend: 'bluebubbles',
+      host: '127.0.0.1', port: 4747, baseUrl: null, authSecret: null, dataDir: resolve('data'), backend: 'bluebubbles',
       blueBubblesUrl: 'http://127.0.0.1:1234', trustedProxies: [],
       defaultExpirySeconds: 3600, maxExpirySeconds: 86400, eventsRetentionDays: 30, auditRetentionDays: 90, testRecipient: null, migrationsDir: null,
     })
@@ -63,6 +63,47 @@ describe('loadConfig', () => {
       .toEqual(['192.0.2.10', '2001:db8::1'])
     for (const bad of ['proxy.example.com', '192.0.2.0/24', '192.0.2.10:8080', '192.0.2.300'])
       expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TRUSTED_PROXIES: `192.0.2.10,${bad}` })).toThrow(ConfigError)
+  })
+})
+
+describe('web app settings', () => {
+  const fake = { HOMELINE_BACKEND: 'fake' }
+  const secret32 = 'a'.repeat(32)
+
+  it('defaults the auth secret to null', () => {
+    expect(loadConfig(fake).authSecret).toBeNull()
+    expect(loadConfig({ ...fake, HOMELINE_AUTH_SECRET: '  ' }).authSecret).toBeNull()
+  })
+  it('refuses an auth secret shorter than 32 characters, naming the variable and not the value', () => {
+    const short = 'b'.repeat(31)
+    expect(() => loadConfig({ ...fake, HOMELINE_AUTH_SECRET: short })).toThrow(ConfigError)
+    expect(() => loadConfig({ ...fake, HOMELINE_AUTH_SECRET: short })).toThrow(/HOMELINE_AUTH_SECRET/)
+    try { loadConfig({ ...fake, HOMELINE_AUTH_SECRET: short }) }
+    catch (e) { expect(String(e)).not.toContain(short) }
+  })
+  it('accepts an auth secret of 32 characters', () => {
+    expect(loadConfig({ ...fake, HOMELINE_AUTH_SECRET: secret32 }).authSecret).toBe(secret32)
+  })
+  it('stores the base URL as its origin', () => {
+    expect(loadConfig({ ...fake, HOMELINE_BASE_URL: 'https://homeline.example.com/' }).baseUrl).toBe('https://homeline.example.com')
+    expect(loadConfig({ ...fake, HOMELINE_BASE_URL: 'http://127.0.0.1:4747' }).baseUrl).toBe('http://127.0.0.1:4747')
+  })
+  it('refuses a base URL that is not an absolute http or https URL with no path, query or fragment', () => {
+    for (const bad of ['ftp://x', 'https://homeline.example.com/app', 'not a url', 'https://homeline.example.com/?a=1', 'https://homeline.example.com/#x', 'https://user:pw@homeline.example.com'])
+      expect(() => loadConfig({ ...fake, HOMELINE_BASE_URL: bad })).toThrow(/HOMELINE_BASE_URL/)
+  })
+  it('enables the web app only when both the base URL and the auth secret are set', () => {
+    expect(webAppEnabled(loadConfig(fake))).toBe(false)
+    expect(webAppEnabled(loadConfig({ ...fake, HOMELINE_BASE_URL: 'https://homeline.example.com' }))).toBe(false)
+    expect(webAppEnabled(loadConfig({ ...fake, HOMELINE_AUTH_SECRET: secret32 }))).toBe(false)
+    expect(webAppEnabled(loadConfig({ ...fake, HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_AUTH_SECRET: secret32 }))).toBe(true)
+  })
+  it('warns when the base URL is plain http to a host that is not loopback', () => {
+    const warnings = (url: string) => configWarnings(loadConfig({ ...fake, HOMELINE_BASE_URL: url }))
+    expect(warnings('http://192.0.2.10:4747')).toEqual([expect.stringMatching(/HOMELINE_BASE_URL/)])
+    expect(warnings('http://127.0.0.1:4747')).toEqual([])
+    expect(warnings('http://localhost:4747')).toEqual([])
+    expect(warnings('https://homeline.example.com')).toEqual([])
   })
 })
 

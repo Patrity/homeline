@@ -20,6 +20,8 @@
     "postinstall": "nuxt prepare"
   },
   "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.29",
+    "better-auth": "1.7.29",
     "better-sqlite3": "^13.2.0",
     "drizzle-orm": "^0.45.4",
     "nuxt": "^4.7.1",

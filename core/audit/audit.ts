@@ -6,12 +6,14 @@ import type { Caller, Recipient } from '../types'
 
 export type Actor =
   | { kind: 'key' | 'oauth'; id: string; name: string }
-  | { kind: 'owner'; id: string; name: string }
+  /** `id` is null for a failed sign-in, where no owner is known; `name` is then the attempted email, cut to 200 characters. */
+  | { kind: 'owner'; id: string | null; name: string }
   | { kind: 'system' }
 
 export interface AuditInput {
   actor: Actor
   action: 'message.send' | 'message.replay' | 'message.failed' | 'message.requeued' | 'message.corrected' | 'message.read' | 'me.read' | 'caller.create' | 'caller.update' | 'caller.revoke' | 'events.read' | 'chats.list' | 'chat.read' | 'reaction.add' | 'reaction.remove' | 'presence.typing' | 'presence.read' | 'request.limited' | 'retention.prune'
+    | 'owner.sign_in' | 'owner.totp' | 'owner.totp_enrol' | 'owner.password_change' | 'owner.sign_out'
   result: 'ok' | 'refused' | 'error'
   reason?: string
   to?: Recipient
@@ -62,7 +64,11 @@ function toEntry(row: AuditRow): AuditEntry {
   const entry: AuditEntry = {
     id: row.id,
     at: new Date(row.at),
-    actor: row.actorKind === 'system' ? { kind: 'system' } : { kind: row.actorKind, id: row.actorId ?? '', name: row.actorName },
+    actor: row.actorKind === 'system'
+      ? { kind: 'system' }
+      : row.actorKind === 'owner'
+        ? { kind: 'owner', id: row.actorId, name: row.actorName }
+        : { kind: row.actorKind, id: row.actorId ?? '', name: row.actorName },
     action: row.action as AuditEntry['action'],
     result: row.result,
   }
