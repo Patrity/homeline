@@ -136,7 +136,11 @@ async function finish() {
       <p>Two-factor sign-in is on.</p>
       <p>
         These backup codes each let you sign in once without your authenticator. Store them somewhere safe now:
-        they are not shown again.
+        they cannot be shown again, and this web app cannot make new ones.
+      </p>
+      <p class="hint">
+        If you lose both your authenticator and these codes, the way back in is on the machine that runs Homeline:
+        <code>owner reset</code>, then <code>owner create</code>.
       </p>
       <ul class="codes mono" aria-label="Backup codes">
         <li v-for="c in backupCodes" :key="c">{{ c }}</li>

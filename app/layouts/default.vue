@@ -1,11 +1,16 @@
 <script setup lang="ts">
 const { me, disabled } = useOwnerState()
 const signingOut = ref(false)
+const signOutError = ref('')
 
 async function onSignOut() {
   signingOut.value = true
+  signOutError.value = ''
   try {
     await signOut()
+  }
+  catch (e) {
+    signOutError.value = (e as Error).message
   }
   finally {
     signingOut.value = false
@@ -27,6 +32,7 @@ async function onSignOut() {
         Sign out
       </button>
     </header>
+    <p v-if="signOutError" class="error" role="alert">{{ signOutError }}</p>
     <main>
       <section v-if="disabled">
         <h1>The web app is not configured</h1>

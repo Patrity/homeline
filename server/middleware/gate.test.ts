@@ -139,6 +139,14 @@ describe('the gate in front of the owner routes, through the server', async () =
     for (let i = 0; i < 9; i++) expect((await fetch('/api/v1/me', { headers: { authorization: 'Bearer hl_not_a_key' } })).status).toBe(401)
     expect((await fetch('/api/v1/me', { headers: { authorization: `Bearer ${key}` } })).status).toBe(200)
   })
+  // The pages run no script but their own; an answer from the API is never a page to run anything in.
+  it('sends the Content-Security-Policy with pages and API answers alike, refusals included', async () => {
+    const csp = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+    for (const path of ['/', '/keys', '/api/health', '/api/owner/me', '/api/v1/me', '/api/owner/x']) {
+      const res = await fetch(path)
+      expect(res.headers.get('content-security-policy'), path).toBe(csp)
+    }
+  })
   it('sends no Set-Cookie when there is no cookie, or the route is not listed', async () => {
     const none = await fetch('/api/owner/me')
     expect(none.status).toBe(401)

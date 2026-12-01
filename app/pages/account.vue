@@ -8,6 +8,22 @@ const repeat = ref('')
 const error = ref('')
 const notice = ref('')
 const busy = ref(false)
+const signingOut = ref(false)
+const signOutError = ref('')
+
+async function onSignOut() {
+  signingOut.value = true
+  signOutError.value = ''
+  try {
+    await signOut()
+  }
+  catch (e) {
+    signOutError.value = (e as Error).message
+  }
+  finally {
+    signingOut.value = false
+  }
+}
 
 onBeforeUnmount(() => {
   current.value = ''
@@ -76,7 +92,8 @@ async function change() {
 
     <h2>Sign out</h2>
     <p>
-      <button type="button" class="secondary" @click="signOut">Sign out of this browser</button>
+      <button type="button" class="secondary" :disabled="signingOut" @click="onSignOut">Sign out of this browser</button>
     </p>
+    <p v-if="signOutError" class="error" role="alert">{{ signOutError }}</p>
   </section>
 </template>

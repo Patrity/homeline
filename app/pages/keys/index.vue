@@ -19,12 +19,6 @@ async function load() {
 }
 
 onMounted(load)
-
-function state(c: CallerView): string {
-  if (c.revoked_at) return 'revoked'
-  if (c.expires_at && new Date(c.expires_at).getTime() <= Date.now()) return 'expired'
-  return 'active'
-}
 </script>
 
 <template>
@@ -52,7 +46,7 @@ function state(c: CallerView): string {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="c in callers" :key="c.id" :class="{ inactive: state(c) !== 'active' }">
+          <tr v-for="c in callers" :key="c.id" :class="{ inactive: keyState(c) !== 'active' }">
             <td><NuxtLink :to="`/keys/${encodeURIComponent(c.id)}`">{{ c.name }}</NuxtLink></td>
             <td>{{ c.permissions.length ? c.permissions.join(', ') : 'nothing' }}</td>
             <td>
@@ -63,7 +57,7 @@ function state(c: CallerView): string {
             <td class="num">{{ c.usage.messages_today }} / {{ c.limits.daily_cap }}<span v-if="c.usage.tapbacks_today"> ({{ c.usage.tapbacks_today }} tapbacks)</span></td>
             <td class="nowrap">{{ when(c.last_used_at) }}</td>
             <td>
-              {{ state(c) }}
+              {{ keyState(c) }}
               <span v-if="c.shares_events_with.length" class="badge warn" :title="`Also receive these events: ${c.shares_events_with.join(', ')}`">
                 ! shares events with {{ c.shares_events_with.join(', ') }}
               </span>

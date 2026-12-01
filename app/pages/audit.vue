@@ -31,11 +31,13 @@ const shown = ref(new Set<string>())
 const error = ref('')
 const loading = ref(false)
 const loaded = ref(false)
+/** The filters that produced the rows on screen. "Older" pages with these, not with what the selects show now. */
+const applied = ref({ caller: '', action: '' })
 
-function query(before?: number): string {
+function query(filters: { caller: string; action: string }, before?: number): string {
   const q = new URLSearchParams({ limit: String(PAGE) })
-  if (caller.value) q.set('caller', caller.value)
-  if (action.value) q.set('action', action.value)
+  if (filters.caller) q.set('caller', filters.caller)
+  if (filters.action) q.set('action', filters.action)
   if (before !== undefined) q.set('before', String(before))
   return q.toString()
 }
@@ -43,8 +45,10 @@ function query(before?: number): string {
 async function load(older = false) {
   error.value = ''
   loading.value = true
+  const filters = older ? applied.value : { caller: caller.value, action: action.value }
   try {
-    const page = await ownerCall<{ entries: Entry[]; next_before: number | null }>('GET', `/audit?${query(older ? nextBefore.value ?? undefined : undefined)}`)
+    const page = await ownerCall<{ entries: Entry[]; next_before: number | null }>('GET', `/audit?${query(filters, older ? nextBefore.value ?? undefined : undefined)}`)
+    applied.value = filters
     entries.value = older ? [...entries.value, ...page.entries] : page.entries
     nextBefore.value = page.next_before
     if (!older) shown.value = new Set()

@@ -15,7 +15,28 @@ export class OwnerError extends Error {
   }
 }
 
-export const TOO_MANY = 'Too many attempts. Wait a minute and try again.'
+/**
+ * The seconds a 429 says to wait: Homeline's gate sends Retry-After, the sign-in library sends X-Retry-After. Null when
+ * neither holds a whole number.
+ */
+function retryAfterOf(response: Response): number | null {
+  const value = response.headers.get('retry-after') ?? response.headers.get('x-retry-after')
+  return value !== null && /^\d+$/.test(value.trim()) ? Number(value.trim()) : null
+}
+
+/** "Too many attempts. Try again later.", or, with a wait from the server, "Try again in N minutes" (rounded up) or "in N seconds". */
+export function tooManyMessage(seconds: number | null): string {
+  if (seconds === null) return 'Too many attempts. Try again later.'
+  if (seconds < 60) {
+    const n = Math.max(seconds, 1)
+    return `Too many attempts. Try again in ${n} second${n === 1 ? '' : 's'}.`
+  }
+  const minutes = Math.ceil(seconds / 60)
+  return `Too many attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`
+}
+
+/** The wait the sign-in routes gave with their last 429, for authErrorMessage (the client's error object carries no headers). */
+let lastAuthRetryAfter: number | null = null
 
 function makeAuthClient() {
   return createAuthClient({
@@ -25,6 +46,11 @@ function makeAuthClient() {
     plugins: [twoFactorClient()],
     // The session hook is never used ("who am I" is GET /api/owner/me); this keeps it from refetching if it ever is.
     sessionOptions: { refetchOnWindowFocus: false },
+    fetchOptions: {
+      onError(context) {
+        lastAuthRetryAfter = context.response.status === 429 ? retryAfterOf(context.response) : null
+      },
+    },
   })
 }
 
@@ -109,7 +135,7 @@ export async function ownerCall<T>(method: 'GET' | 'POST' | 'PATCH', path: strin
     await navigateTo('/setup')
     throw new OwnerError('Set up two-factor sign-in first.', 403, code)
   }
-  if (response.status === 429) throw new OwnerError(TOO_MANY, 429, code)
+  if (response.status === 429) throw new OwnerError(tooManyMessage(retryAfterOf(response)), 429, code)
   if (response.status === 503 && code === 'web_app_disabled') {
     state.disabled.value = true
     throw new OwnerError('The web app is not configured on this server.', 503, code)
@@ -136,14 +162,14 @@ export async function fetchMe(): Promise<Me | null | 'disabled'> {
   }
   state.me.value = null
   if (response.status === 401) return null
-  if (response.status === 429) throw new OwnerError(TOO_MANY, 429, errorOf(data).code)
+  if (response.status === 429) throw new OwnerError(tooManyMessage(retryAfterOf(response)), 429, errorOf(data).code)
   throw new OwnerError(errorOf(data).message ?? `Homeline answered ${response.status}.`, response.status, errorOf(data).code)
 }
 
 /** A better-auth client error, put in plain words. */
 export function authErrorMessage(error: { status?: number; code?: string; message?: string } | null | undefined, fallback: string): string {
   if (!error) return fallback
-  if (error.status === 429) return TOO_MANY
+  if (error.status === 429) return tooManyMessage(lastAuthRetryAfter)
   if (error.status === 503) {
     useOwnerState().disabled.value = true
     return 'The web app is not configured on this server.'
@@ -161,13 +187,22 @@ export function authErrorMessage(error: { status?: number; code?: string; messag
   return error.message || fallback
 }
 
-/** Signs out, forgets the owner, and goes to the sign-in page. */
+/**
+ * Signs out, forgets the owner, and goes to the sign-in page. When the server did not confirm the sign-out, nothing
+ * changes on the page and an OwnerError says so: the session may still be valid, so the page must not look signed out.
+ */
 export async function signOut(): Promise<void> {
+  let result: Awaited<ReturnType<ReturnType<typeof useAuthClient>['signOut']>>
   try {
-    await useAuthClient().signOut()
+    result = await useAuthClient().signOut()
   }
-  finally {
-    useOwnerState().me.value = null
-    await navigateTo('/login')
+  catch {
+    throw new OwnerError('Homeline could not be reached, so you are still signed in. Try again.', 0, null)
   }
+  if (result.error) {
+    const message = authErrorMessage(result.error, 'Signing out failed.')
+    throw new OwnerError(`${message} You are still signed in.`, result.error.status ?? 0, result.error.code ?? null)
+  }
+  useOwnerState().me.value = null
+  await navigateTo('/login')
 }

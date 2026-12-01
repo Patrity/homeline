@@ -11,13 +11,14 @@ const loaded = ref(false)
 const confirmRevoke = ref(false)
 
 const revoked = computed(() => caller.value?.revoked_at != null)
+const state = computed(() => (caller.value ? keyState(caller.value) : 'active'))
 
 function show(c: CallerView) {
   caller.value = c
   form.value = formOf(c)
 }
 
-// There is no route for one key: the list is read once (which is audited) and this key picked from it.
+// There is no route for one key: the list is read once and this key picked from it.
 async function load() {
   error.value = ''
   try {
@@ -104,7 +105,7 @@ async function revoke() {
       <h1>{{ caller.name }}</h1>
       <dl class="facts">
         <dt>State</dt>
-        <dd>{{ revoked ? `revoked ${when(caller.revoked_at)}` : 'active' }}</dd>
+        <dd>{{ state === 'revoked' ? `revoked ${when(caller.revoked_at)}` : state === 'expired' ? `expired ${when(caller.expires_at)}` : 'active' }}</dd>
         <dt>Created</dt>
         <dd>{{ when(caller.created_at) }}</dd>
         <dt>Last used</dt>
@@ -117,6 +118,7 @@ async function revoke() {
         </template>
       </dl>
       <p v-if="revoked" class="hint">A revoked key cannot be changed or used again. Create a new key instead.</p>
+      <p v-else-if="state === 'expired'" class="hint">This key has expired and is refused. Set a later expiry, or remove it, and save to use it again.</p>
 
       <form class="stack" @submit.prevent="save">
         <KeyFields v-model="form" :disabled="revoked" />

@@ -29,6 +29,9 @@ export default defineNuxtConfig({
         'x-frame-options': 'DENY',
         'x-content-type-options': 'nosniff',
         'referrer-policy': 'no-referrer',
+        // The pages load nothing from elsewhere. 'unsafe-inline' is for the inline script and styles the built page
+        // shell carries; there is no eval and no other origin.
+        'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'",
       },
     },
   },

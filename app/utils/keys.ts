@@ -93,6 +93,13 @@ export function bodyOf(form: KeyForm): Record<string, unknown> {
   }
 }
 
+/** A key's state as the pages show it: revoked, expired (its expiry has passed) or active. */
+export function keyState(c: Pick<CallerView, 'revoked_at' | 'expires_at'>): 'revoked' | 'expired' | 'active' {
+  if (c.revoked_at) return 'revoked'
+  if (c.expires_at && new Date(c.expires_at).getTime() <= Date.now()) return 'expired'
+  return 'active'
+}
+
 /** A time for people: the browser's locale and zone, or a dash. */
 export function when(iso: string | null): string {
   if (!iso) return '—'
