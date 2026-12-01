@@ -519,6 +519,33 @@ Added 2026-11-30, after the first build step (core and sending) and its reviews.
 - A successful answer from BlueBubbles is not checked for an error code inside it.
 - Matching a sent message by its text is a stopgap. The inbound step replaces it with the feed's echo of the temporary identifier.
 
+## Amendments from the inbound step
+
+Added 2026-12-01, after step A (inbound and send fixes) and its reviews. They were decided during the build and await the maintainer's confirmation.
+
+**Sending**
+
+- **A sent message that Messages then fails is sent again.** If BlueBubbles reports an error for a message Homeline already answered `sent`, the message goes back to `queued` and is sent again with the usual backoff until it expires. A caller polling `GET /api/v1/messages/{id}` can therefore see `sent` followed by `queued`. Once a message is `delivered`, or once it has expired, a later error fails it for good.
+- **A server error from BlueBubbles is an unknown outcome.** A 5xx answer to a send is looked up before anything is sent again, like a timeout.
+- **A successful answer is checked for an error inside it.** A 2xx answer that carries a non-zero error code counts as not sent, and is retried.
+- **The feed confirms a send by its temporary identifier.** When the feed reports a message carrying the identifier Homeline sent with, the send is recorded as `sent` even if the HTTP answer never arrived. The lookup by text remains as the fallback.
+
+**Inbound**
+
+- **The feed is a doorbell.** A feed event carries only an identifier. Homeline reads the message from BlueBubbles by that identifier and never trusts the event's own content.
+- **The catch-up scan runs every 2 minutes** and re-reads the last 5 minutes before its position, so a message the feed missed is recorded late and once. Its position moves only on messages from other people, unless one run cannot read everything in its window; then it moves on from where the run stopped. It reaches back at most 24 hours, so a message that arrives while Homeline is stopped for longer than that is not recorded.
+- **Delivery and read status are refreshed** for the 50 most recently sent messages of the last 24 hours on each scan, newest first.
+- **A new key with `events` starts at the end of the log.** It can read earlier events in its chats by passing a lower `after`, as far back as the log holds them.
+- **Order events by `at`.** `seq` is the order Homeline recorded events in, which is not always the order they happened in.
+- **One long-poll holds for at most 25 seconds** and returns at most 50 events.
+
+**Known gaps carried to the next step**
+
+- A message whose outcome is unknown, while BlueBubbles cannot be asked, still stays in that state past its expiry until BlueBubbles answers.
+- The scan follows creation dates. A message that lands late, dated more than 5 minutes before a newer message from someone else that was already scanned, is missed by the scan (the live feed still reports it). Following the order of arrival instead would close this.
+- Events are not pruned yet, and reads of the event log are not rate-limited.
+- Nothing limits how many long-polls one key holds open.
+
 ## Revised build order
 
 Decided by the maintainer on 2026-12-01, after the first step was built and running. The seven-step order under "Build order" above is replaced by the first step (done) and these four. The rule for all of them: nothing is added unless something that uses Homeline needs it now.
