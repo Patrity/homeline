@@ -67,7 +67,8 @@ function logAuth(level: string, message: string): void {
 /** A Cookie header without the cookie named `name`, or null when the header has no such cookie. */
 function withoutCookie(cookie: string, name: string): string | null {
   const pairs = cookie.split(';').map(pair => pair.trim()).filter(pair => pair !== '')
-  const kept = pairs.filter(pair => pair.split('=')[0] !== name)
+  // The name is trimmed, as the library trims it when it reads the header.
+  const kept = pairs.filter(pair => pair.split('=')[0]!.trim() !== name)
   return kept.length === pairs.length ? null : kept.join('; ')
 }
 

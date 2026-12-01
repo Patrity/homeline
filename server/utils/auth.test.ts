@@ -507,5 +507,11 @@ describe('trusted devices', () => {
     // A cookie may be expired (Max-Age=0), never set.
     expect(homeline.headers.getSetCookie().filter(line => line.includes('trust') && !/max-age=0\b/i.test(line))).toEqual([])
     expect(await ownerSession(core, new Headers({ cookie: jar(cookies, homeline) }))).toBeNull()
+
+    // The library trims a cookie's name before reading it, so a name written with a space before `=` is the same cookie.
+    const spaced = cookies.replace('better-auth.trust_device=', 'better-auth.trust_device =')
+    expect(spaced).not.toBe(cookies)
+    const spacedTry = await auth.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, { cookie: spaced, address }))
+    expect(await spacedTry.json()).toMatchObject({ twoFactorRedirect: true })
   })
 })
