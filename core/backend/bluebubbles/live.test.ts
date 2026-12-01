@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
 import { parseRecipient } from '../../addresses'
 import { MIN_BACKEND_VERSION, versionAtLeast } from '../health'
 import { createBlueBubblesBackend } from './client'
@@ -15,13 +15,19 @@ describe.skipIf(!recipientText)('live BlueBubbles', () => {
     password: process.env.BLUEBUBBLES_PASSWORD ?? '',
   })
 
-  it('reports a supported server', async () => {
+  // Read once: a server that is too old or has no helper must not be sent a real text.
+  let ready = false
+  beforeAll(async () => {
     const info = await backend.info()
-    expect(versionAtLeast(info.version, MIN_BACKEND_VERSION)).toBe(true)
-    expect(info.helperConnected).toBe(true)
+    ready = versionAtLeast(info.version, MIN_BACKEND_VERSION) && info.helperConnected
   })
 
-  it('sends one text to the test recipient and can find it again', async () => {
+  it('reports a supported server', () => {
+    expect(ready).toBe(true)
+  })
+
+  it('sends one text to the test recipient and can find it again', async ctx => {
+    if (!ready) ctx.skip()
     const text = `[homeline test] ${new Date().toISOString()}`
     const since = new Date(Date.now() - 5000)
     const out = await backend.sendText({ to, text, tempId: crypto.randomUUID() })

@@ -1,11 +1,11 @@
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseRecipient } from '../core/addresses'
 import { MIN_BACKEND_VERSION, versionAtLeast } from '../core/backend/health'
 import { chatGuidFor } from '../core/backend/bluebubbles/client'
-import { pickFixtureFields, type FixtureKind } from './pick-fixture-fields'
+import { pickFixtureFieldsChecked, type FixtureKind } from './pick-fixture-fields'
 import { FIXTURE_TEXT, scrubFixtureWithReport } from './scrub-fixture'
 
 export interface RecordDeps {
@@ -13,6 +13,8 @@ export interface RecordDeps {
   fetchImpl: typeof fetch
   /** Receives a bare file name such as 'server-info.json' and its contents. */
   writeFile(name: string, contents: string): void | Promise<void>
+  /** Undoes a write. Called for every file when any write fails, so a failure never leaves a partial set. */
+  removeFile(name: string): void | Promise<void>
   /** Progress lines. Never receives a response value, the password, the recipient or the server address. */
   out(line: string): void
 }
@@ -73,6 +75,7 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
   }
 
   const files: Array<[string, FixtureKind, unknown]> = []
+  let sending = false
   try {
     const info = await call('server info', 'GET', '/server/info', {})
     const d = info.json.data as Record<string, unknown> | undefined
@@ -88,8 +91,10 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
     files.push(['server-info.json', 'server-info', info.json])
 
     const chatGuid = chatGuidFor(recipient)
+    sending = true
     const sent = await call('send', 'POST', '/message/text', {}, { chatGuid, tempGuid: randomUUID(), message: FIXTURE_TEXT, method: 'private-api' })
     if (sent.status < 200 || sent.status >= 300) throw new Refused(`send: the server answered HTTP ${sent.status}.`)
+    sending = false
     files.push(['send-text-ok.json', 'send-ok', sent.json])
 
     const messages = await call('read chat', 'GET', `/chat/${encodeURIComponent(chatGuid)}/message`, { limit: '5', sort: 'DESC' })
@@ -101,18 +106,35 @@ export async function recordFixtures(deps: RecordDeps): Promise<number> {
     files.push(['send-text-400.json', 'send-400', invalid.json])
   } catch (e) {
     if (e instanceof Refused) {
-      out(`${e.message} No fixture was written.`)
+      out(`${e.message} No fixture was written.${sending ? ' A text may have been sent; check before running again.' : ''}`)
       return 1
     }
     throw e
   }
 
-  // Only allowlisted fields are kept, then scrubbed, before anything is written. Only field names and a count reach the output.
+  // Only allowlisted fields of the expected type are kept, then scrubbed. All four are built before any is written.
+  const built: Array<{ name: string; contents: string; line: string }> = []
   for (const [name, kind, raw] of files) {
-    const report = scrubFixtureWithReport(pickFixtureFields(kind, raw))
-    await deps.writeFile(name, `${JSON.stringify(report.value, null, 2)}\n`)
-    out(`${name}: ${report.scrubbed} strings scrubbed. Fields kept: ${report.keptFields.join(', ') || '(none)'}`)
+    const picked = pickFixtureFieldsChecked(kind, raw)
+    if (picked.unexpected.length > 0) {
+      out(`${name}: unexpected type in field(s): ${picked.unexpected.join(', ')}. No fixture was written.`)
+      return 1
+    }
+    const report = scrubFixtureWithReport(picked.value)
+    built.push({
+      name,
+      contents: `${JSON.stringify(report.value, null, 2)}\n`,
+      line: `${name}: ${report.scrubbed} strings scrubbed. Fields kept: ${report.keptFields.join(', ') || '(none)'}`,
+    })
   }
+  try {
+    for (const b of built) await deps.writeFile(b.name, b.contents)
+  } catch {
+    for (const b of built) await deps.removeFile(b.name)
+    out('A fixture file could not be written. All four were removed.')
+    return 1
+  }
+  for (const b of built) out(b.line)
   out('Read the diff of the fixtures by eye before committing them.')
   return 0
 }
@@ -136,6 +158,7 @@ if (isEntryPoint()) {
       mkdirSync(dir, { recursive: true })
       writeFileSync(join(dir, name), contents)
     },
+    removeFile: name => rmSync(join(dir, name), { force: true }),
     out: line => console.log(line),
   })
 }

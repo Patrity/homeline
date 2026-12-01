@@ -10,7 +10,7 @@ const scrub = (v: unknown) => scrubFixture(v) as any
 
 describe('scrubFixture', () => {
   it('replaces phone numbers in any string, including nested objects and arrays', () => {
-    const out = scrub({ a: { b: ['call +14155552671 now', { c: 'x 4155552671 y' }] } })
+    const out = scrub({ a: { b: ['call +15555550123 now', { c: 'x 5555550123 y' }] } })
     expect(out).toEqual({ a: { b: ['call +15555550100 now', { c: 'x +15555550100 y' }] } })
   })
 
@@ -27,7 +27,7 @@ describe('scrubFixture', () => {
   })
 
   it('keeps a chat identifier prefix and scrubs the phone after it', () => {
-    expect(scrub({ chatIdentifier: 'iMessage;-;+14155552671', x: 'SMS;-;4155552671' })).toEqual({
+    expect(scrub({ chatIdentifier: 'iMessage;-;+15555550123', x: 'SMS;-;5555550123' })).toEqual({
       chatIdentifier: 'iMessage;-;+15555550100',
       x: 'SMS;-;+15555550100',
     })
@@ -74,8 +74,24 @@ describe('scrubFixture', () => {
     })
 
     it('keeps an error object message (the server\'s own words) while still scrubbing identifiers in it', () => {
-      const out = scrub({ status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'no chat +14155552671' } })
+      const out = scrub({ status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'no chat +15555550123' } })
       expect(out.error).toEqual({ type: 'Validation Error', message: 'no chat +15555550100' })
+    })
+
+    it('strips file-system paths from the envelope message and error message and cuts them to 200 characters', () => {
+      const trace = 'Error: boom at run (/Users/someone/project/file.js:10:5) and C:\\Users\\someone\\app\\x.js ' + 'x'.repeat(300)
+      const out = scrub({ status: 500, message: trace, error: { type: 'Server Error', message: trace } })
+      for (const m of [out.message, out.error.message]) {
+        expect(m).toContain('[path]')
+        expect(m).not.toContain('someone')
+        expect(m).not.toContain('file.js')
+        expect(m.length).toBeLessThanOrEqual(200)
+      }
+      expect(out.error.type).toBe('Server Error')
+    })
+
+    it('leaves a plain server message alone', () => {
+      expect(scrub({ status: 200, message: 'Message sent!' }).message).toBe('Message sent!')
     })
 
     it('replaces string originalROWID content and keeps a numeric one', () => {
@@ -96,7 +112,7 @@ describe('scrubFixture', () => {
           helper_connected: true,
           detected_imessage: 'real.person@realdomain.test',
           detected_icloud: 'real.person@realdomain.test',
-          local_ipv4s: ['192.168.1.5', '10.0.0.2'],
+          local_ipv4s: ['198.51.100.5', '203.0.113.2'],
           local_ipv6s: ['fe80::1'],
           server_address: 'https://host.realdomain.test',
           computer_name: 'Real Person Name',
@@ -114,7 +130,7 @@ describe('scrubFixture', () => {
       expect(out.data.local_ipv6s).toEqual(['redacted'])
       expect(out.data.server_address).toBe('redacted')
       expect(out.data.ip).toBe(0)
-      expect(JSON.stringify(out)).not.toMatch(/realdomain|192\.168|Real Person/)
+      expect(JSON.stringify(out)).not.toMatch(/realdomain|198\.51|Real Person/)
     })
 
     it('matches field names case-insensitively and by substring', () => {
@@ -131,10 +147,10 @@ describe('scrubFixture', () => {
       const out = scrub({
         data: [
           {
-            chats: [{ guid: 'iMessage;-;+14155552671', address: '+14155552671', displayName: 'Real Person Name' }],
-            handle: { address: 'real.person@realdomain.test', country: 'us', uncanonicalizedId: '(415) 555-2671', service: 'iMessage' },
-            handles: [{ address: '+14155552671' }],
-            address: '+14155552671',
+            chats: [{ guid: 'iMessage;-;+15555550123', address: '+15555550123', displayName: 'Real Person Name' }],
+            handle: { address: 'real.person@realdomain.test', country: 'us', uncanonicalizedId: '(555) 555-0123', service: 'iMessage' },
+            handles: [{ address: '+15555550123' }],
+            address: '+15555550123',
           },
         ],
       })
@@ -166,7 +182,7 @@ describe('scrubFixture', () => {
   })
 
   it('does not mutate its input and returns a new value', () => {
-    const input = { data: { text: 'real', dateCreated: 5, list: ['+14155552671'] } }
+    const input = { data: { text: 'real', dateCreated: 5, list: ['+15555550123'] } }
     const copy = JSON.parse(JSON.stringify(input))
     const out = scrub(input)
     expect(input).toEqual(copy)

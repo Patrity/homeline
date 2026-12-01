@@ -1,9 +1,10 @@
+/* eslint-disable @typescript-eslint/no-explicit-any -- tests mutate arbitrary synthetic response bodies */
 import { describe, expect, it } from 'vitest'
 import { recordFixtures } from './record-fixtures'
 
 const PASSWORD = 'SECRETVALUE'
-const RECIPIENT = '+15551234567'
-const MARKERS = ['15551234567', 'realdomain', 'SECRETVALUE', 'Real Person', 'real.person']
+const RECIPIENT = '+15555550123'
+const MARKERS = ['15551234567', '15555550123', 'realdomain', 'SECRETVALUE', 'Real Person', 'real.person']
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status })
 
@@ -16,7 +17,7 @@ function infoBody(version = '1.9.12', helper = true) {
       private_api: true,
       helper_connected: helper,
       detected_imessage: 'real.person@realdomain.test',
-      local_ipv4s: ['192.168.1.5'],
+      local_ipv4s: ['198.51.100.5'],
       server_address: 'https://host.realdomain.test',
     },
   }
@@ -27,38 +28,44 @@ const message = {
   text: 'Real Person Name wrote REALNUMBER15551234567',
   isFromMe: true,
   dateCreated: 1780315500000,
-  handle: { address: '+15551234567', country: 'us' },
-  chats: [{ guid: 'iMessage;-;+15551234567', displayName: 'Real Person Name' }],
+  handle: { address: '+15555550123', country: 'us' },
+  chats: [{ guid: 'iMessage;-;+15555550123', displayName: 'Real Person Name' }],
 }
 
 /** Answers each BlueBubbles request with synthetic data full of marker strings. */
-function server(opts: { version?: string; helper?: boolean; failAt?: string } = {}) {
+function server(opts: { version?: string; helper?: boolean; failAt?: string; mutate?: (path: string, body: any) => any } = {}) {
   const requests: string[] = []
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input))
     requests.push(`${init?.method ?? 'GET'} ${url.pathname}`)
     if (opts.failAt === url.pathname) throw Object.assign(new TypeError(`fetch failed for ${url}`), { cause: { code: 'ECONNREFUSED' } })
-    if (url.pathname.endsWith('/server/info')) return json(200, infoBody(opts.version, opts.helper))
+    const reply = (status: number, body: unknown) => json(status, opts.mutate ? opts.mutate(url.pathname, body) : body)
+    if (url.pathname.endsWith('/server/info')) return reply(200, infoBody(opts.version, opts.helper))
     if (url.pathname.endsWith('/message/text')) {
       const body = JSON.parse(String(init?.body))
       if (body.chatGuid === '') {
-        return json(400, { status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'chatGuid is required' } })
+        return reply(400, { status: 400, message: 'Bad request', error: { type: 'Validation Error', message: 'chatGuid is required' } })
       }
-      return json(200, { status: 200, message: 'Message sent!', data: message })
+      return reply(200, { status: 200, message: 'Message sent!', data: message })
     }
-    if (url.pathname.endsWith('/message')) return json(200, { status: 200, message: 'Success', data: [message, { ...message, guid: 'BBBBBBBB-1111-2222-3333-444444444444' }] })
+    if (url.pathname.endsWith('/message')) return reply(200, { status: 200, message: 'Success', data: [message, { ...message, guid: 'BBBBBBBB-1111-2222-3333-444444444444' }] })
     return json(404, {})
   }) as typeof fetch
   return { fetchImpl, requests }
 }
 
-function run(env: Record<string, string | undefined>, s = server()) {
+function run(env: Record<string, string | undefined>, s = server(), failWriteNumber = 0) {
   const files = new Map<string, string>()
   const lines: string[] = []
+  let writes = 0
   const done = recordFixtures({
     env,
     fetchImpl: s.fetchImpl,
-    writeFile: (name, contents) => void files.set(name, contents),
+    writeFile: (name, contents) => {
+      if (++writes === failWriteNumber) throw new Error('disk full')
+      files.set(name, contents)
+    },
+    removeFile: name => void files.delete(name),
     out: line => lines.push(line),
   })
   return { done, files, lines, requests: s.requests }
@@ -96,7 +103,7 @@ describe('recordFixtures', () => {
   })
 
   it('writes nothing when a later request fails, and does not echo the error text or address', async () => {
-    const r = run({ ...goodEnv, BLUEBUBBLES_URL: 'http://bb.realdomain.test:1234' }, server({ failAt: '/api/v1/chat/iMessage%3B-%3B%2B15551234567/message' }))
+    const r = run({ ...goodEnv, BLUEBUBBLES_URL: 'http://bb.realdomain.test:1234' }, server({ failAt: '/api/v1/chat/iMessage%3B-%3B%2B15555550123/message' }))
     expect(await r.done).toBe(1)
     expect(r.files.size).toBe(0)
     const output = r.lines.join('\n')
@@ -115,7 +122,7 @@ describe('recordFixtures', () => {
     const r = run(goodEnv, { ...s, fetchImpl })
     expect(await r.done).toBe(0)
     expect(s.requests).toHaveLength(4)
-    expect(JSON.parse(sentBodies[0]!)).toMatchObject({ chatGuid: 'iMessage;-;+15551234567', message: '[homeline test] fixture', method: 'private-api' })
+    expect(JSON.parse(sentBodies[0]!)).toMatchObject({ chatGuid: 'iMessage;-;+15555550123', message: '[homeline test] fixture', method: 'private-api' })
     expect(JSON.parse(sentBodies[1]!)).toMatchObject({ chatGuid: '' })
   })
 
@@ -163,5 +170,44 @@ describe('recordFixtures', () => {
     const line = r.lines.find(l => l.startsWith('server-info.json'))!
     expect(line).toMatch(/\d+ strings scrubbed/)
     expect(line).toContain('data.server_version')
+  })
+
+  describe('unexpected shapes and failed writes', () => {
+    const cases: Array<[string, string, (path: string, body: any) => any, string]> = [
+      ['string data in the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: 'Real Person Name' } : b), 'data'],
+      ['string error in the 400 response', 'send-text-400.json', (p, b) => (b.status === 400 ? { ...b, error: 'at /Users/someone/app.js:1:2' } : b), 'error'],
+      ['object-valued guid in the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: { ...b.data, guid: { a: 'Real Person Name' } } } : b), 'data.guid'],
+      ['string item in the chat messages', 'chat-messages.json', (p, b) => (p.endsWith('/message') ? { ...b, data: [...b.data, 'Real Person Name'] } : b), 'data[]'],
+    ]
+    for (const [label, file, mutate, field] of cases) {
+      it(`writes nothing at all for ${label}, and names the file and field`, async () => {
+        const r = run(goodEnv, server({ mutate }))
+        expect(await r.done).toBe(1)
+        expect(r.files.size).toBe(0)
+        const output = r.lines.join('\n')
+        expect(output).toContain(file)
+        expect(output).toContain(field)
+        for (const bad of [...MARKERS, 'someone']) expect(output).not.toContain(bad)
+      })
+    }
+
+    it('leaves no file behind when the third write throws', async () => {
+      const r = run(goodEnv, server(), 3)
+      expect(await r.done).toBe(1)
+      expect(r.files.size).toBe(0)
+      expect(r.lines.join('\n')).not.toContain('disk full')
+    })
+
+    it('tells the operator a text may have been sent when the real send fails', async () => {
+      const r = run(goodEnv, server({ failAt: '/api/v1/message/text' }))
+      expect(await r.done).toBe(1)
+      expect(r.lines.join('\n')).toContain('A text may have been sent; check before running again.')
+    })
+
+    it('does not say that when the failure was before the send', async () => {
+      const r = run(goodEnv, server({ version: '1.9.9' }))
+      await r.done
+      expect(r.lines.join('\n')).not.toContain('may have been sent')
+    })
   })
 })

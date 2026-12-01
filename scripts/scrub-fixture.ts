@@ -16,6 +16,9 @@ const REDACTED = 'redacted'
 const IDENTIFIER =
   /(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\+?\d{10,}|\+\d{8,15}/gi
 const GUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** Two or more path segments after a `/` or a backslash: a file-system path in a server's stack trace or error text. */
+const FILE_PATH = /[/\\][^\s/\\'"()<>|]+(?:[/\\][^\s/\\'"()<>|]+)+/g
+const MAX_SERVER_TEXT = 200
 const CHAT_IDENTIFIER = /^([A-Za-z]+;[-+];)([\s\S]*)$/
 
 /** Names (lower case) whose value is message content. */
@@ -30,7 +33,7 @@ const REDACT_SUBSTRINGS = [
 /** The client reads these, and a version string identifies nobody. */
 const KEEP_NAMES = new Set(['server_version', 'os_version'])
 /** Arrays whose object entries are chats or handles, where `address` is scrubbed rather than redacted. */
-const HANDLE_LISTS = new Set(['chats', 'handles', 'participants'])
+const HANDLE_LISTS = new Set(['chats', 'handles'])
 
 export interface ScrubReport {
   value: unknown
@@ -114,6 +117,11 @@ export function scrubFixtureWithReport(input: unknown): ScrubReport {
 
   function walkField(lk: string, value: unknown, ctx: Ctx, child: Ctx): unknown {
     if (KEEP_NAMES.has(lk)) return walk(value, child)
+
+    // The server's own words (envelope message, error message): free text, so paths go and the length is capped.
+    if (lk === 'message' && typeof value === 'string' && (ctx.depth === 0 || ctx.inError)) {
+      return leaf(scrubString(value).replace(FILE_PATH, '[path]').slice(0, MAX_SERVER_TEXT), value, child.path)
+    }
 
     if (TEXT_NAMES.has(lk) || lk.includes('text') || (lk === 'message' && ctx.depth > 0 && !ctx.inError)) {
       return text(value, child.path)
