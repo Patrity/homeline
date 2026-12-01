@@ -518,3 +518,24 @@ Added 2026-11-30, after the first build step (core and sending) and its reviews.
 - A server error (5xx) from BlueBubbles is retried after 5 seconds and one lookup. If BlueBubbles can answer 5xx while a send is still under way, a duplicate is possible. This has not been checked against BlueBubbles' source.
 - A successful answer from BlueBubbles is not checked for an error code inside it.
 - Matching a sent message by its text is a stopgap. The inbound step replaces it with the feed's echo of the temporary identifier.
+
+## Revised build order
+
+Decided by the maintainer on 2026-12-01, after the first step was built and running. The seven-step order under "Build order" above is replaced by the first step (done) and these four. The rule for all of them: nothing is added unless something that uses Homeline needs it now.
+
+| Step | Builds | Makes possible |
+|---|---|---|
+| Done | Core and sending | One request sends a text, under a key's limits, audited |
+| A. Inbound and send fixes | The live feed from BlueBubbles, the catch-up scan, the event log, `GET /events`, delivered and read status, and the known gaps in the send path | Simple senders can rely on it; services can receive |
+| B. Reads and limits | Reading a chat, tapbacks, typing and mark-as-read, a rate limit on reads, and pruning of old events and audit entries | A conversational service can be built on it; safe to expose |
+| C. Web app | Sign-in with TOTP, keys and connections, the audit log, a status page | Keys are managed in a browser |
+| D. MCP and exposure | MCP with a service key, then OAuth for browser-based connectors | Agents can use it |
+
+Cut from the first version, to be added when something needs them:
+
+- **Attachments**, sending and downloading.
+- **The Messages screen** in the web app.
+- **A console for the raw pass-through.** The owner-only pass-through route itself stays; it gets no screen.
+- **The scheduled database backup.** Backing up the machine is left to the deployment. Pruning by retention stays, in step B.
+
+OAuth for browser-based connectors is time-boxed: a short proof comes first, and if it does not work the first version ships with MCP by service key only.
