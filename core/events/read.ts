@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, lt } from 'drizzle-orm'
+import { and, asc, eq, gt, lt, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recipientAllowed } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
@@ -57,24 +57,41 @@ function chatLabel(chat: Recipient | null): string | null {
 
 /**
  * Whether `caller` may see this event. Someone else's message or tapback: when its chat is on the caller's list
- * (or the caller is set to anyone); an event without a chat is visible to nobody. Delivered and read: only the caller that sent the message.
+ * (or the caller is set to anyone). Delivered and read: only the caller that sent the message. A row that lacks
+ * what its kind needs, or of any other kind, is visible to nobody.
  */
 function visible(caller: Caller, row: EventRow): boolean {
-  if (row.kind === 'delivered' || row.kind === 'read') return row.callerId === caller.id
-  const chat = chatOf(row)
-  return chat !== null && row.backendGuid !== null && recipientAllowed(chat, caller.recipients, caller.anyone)
+  switch (row.kind as string) {
+    case 'delivered':
+    case 'read':
+      return row.messageId !== null && row.callerId === caller.id
+    case 'message':
+    case 'tapback': {
+      if (row.backendGuid === null) return false
+      if (row.kind === 'tapback' && row.messageId === null && row.targetGuid === null) return false
+      const chat = chatOf(row)
+      return chat !== null && recipientAllowed(chat, caller.recipients, caller.anyone)
+    }
+    default:
+      return false
+  }
+}
+
+/** The highest `seq` in the log, 0 when it is empty. */
+function endOfLog(core: Core): number {
+  return core.db.select({ seq: sql<number | null>`max(${events.seq})` }).from(events).get()?.seq ?? 0
 }
 
 function storedCursor(core: Core, callerId: string): number {
   return core.db.select({ c: callers.eventsCursor }).from(callers).where(eq(callers.id, callerId)).get()?.c ?? 0
 }
 
-/** True when the caller still exists, is neither revoked nor expired, and still holds `events`. */
-function stillAllowed(core: Core, callerId: string): boolean {
+/** The caller as it is stored now, or null when it no longer exists, is revoked or expired, or no longer holds `events`. */
+function reload(core: Core, callerId: string): Caller | null {
   const fresh = getCaller(core, callerId)
-  if (!fresh || fresh.id !== callerId || fresh.revokedAt !== null) return false
-  if (fresh.expiresAt !== null && fresh.expiresAt.getTime() <= core.clock().getTime()) return false
-  return fresh.permissions.has('events')
+  if (!fresh || fresh.id !== callerId || fresh.revokedAt !== null) return null
+  if (fresh.expiresAt !== null && fresh.expiresAt.getTime() <= core.clock().getTime()) return null
+  return fresh.permissions.has('events') ? fresh : null
 }
 
 interface Scan {
@@ -184,19 +201,23 @@ export async function readEvents(
     return { ok: false, status: 400, code: 'invalid', message: `limit must be a whole number from 1 to ${EVENTS_PAGE_MAX}` }
   }
 
-  // Acknowledge: a higher `after` is stored and kept whatever happens next. The cursor is never lowered.
-  if (after !== undefined) {
-    core.db.update(callers).set({ eventsCursor: after }).where(and(eq(callers.id, caller.id), lt(callers.eventsCursor, after))).run()
+  // Acknowledge: a higher `after` is stored and kept whatever happens next. The cursor is never lowered. An `after`
+  // beyond the end of the log is taken as the end, so it cannot hide events recorded later.
+  const acknowledged = after === undefined ? undefined : Math.min(after, endOfLog(core))
+  if (acknowledged !== undefined) {
+    core.db.update(callers).set({ eventsCursor: acknowledged }).where(and(eq(callers.id, caller.id), lt(callers.eventsCursor, acknowledged))).run()
   }
-  const position = after ?? storedCursor(core, caller.id)
+  const position = acknowledged ?? storedCursor(core, caller.id)
 
   // Elapsed real time for the long-poll; "now" for records still comes from core.clock().
   const deadline = performance.now() + waitSeconds * 1000
   let from = position
   let budget = MAX_ROWS_EXAMINED
   let found: Scan
+  // After each wake the caller is reloaded, and what it may see is judged on the reloaded caller.
+  let current: Caller = caller
   for (;;) {
-    const s = scan(core, caller, from, limit, budget)
+    const s = scan(core, current, from, limit, budget)
     budget -= s.examined
     from = s.lastExamined
     found = s
@@ -205,15 +226,23 @@ export async function readEvents(
     if (remaining <= 0) break
     // No await between the scan and registering the waiter, so an event recorded in between still wakes it.
     await waitForEvent(core, Math.ceil(remaining))
-    if (!stillAllowed(core, caller.id)) return denied()
+    const fresh = reload(core, caller.id)
+    if (!fresh) return denied()
+    current = fresh
   }
 
-  const { rows } = found
   const nextAfter = Math.max(position, found.lastExamined)
+  if (found.rows.length === 0) return { ok: true, events: [], nextAfter }
+
+  // The caller passed in may be a moment old: judge again on the caller as stored before any text is fetched.
+  // A row dropped here is not returned; nextAfter stays where the scan left it.
+  const beforeFetch = reload(core, caller.id)
+  if (!beforeFetch) return denied()
+  const rows = found.rows.filter(r => visible(beforeFetch, r))
   if (rows.length === 0) return { ok: true, events: [], nextAfter }
 
   const names = callerNames(core, rows.filter(r => r.kind === 'tapback' && r.callerId !== null).map(r => r.callerId!))
-  const out = rows.map(r => toOut(r, names))
+  let out = rows.map(r => toOut(r, names))
   try {
     await fillText(core, out, rows)
   } catch (err) {
@@ -222,6 +251,13 @@ export async function readEvents(
     }
     throw err
   }
+
+  // Once more after the backend calls, so a change made while the texts were fetched also counts.
+  const afterFetch = reload(core, caller.id)
+  if (!afterFetch) return denied()
+  const keep = rows.map(r => visible(afterFetch, r))
+  out = out.filter((_, i) => keep[i])
+  if (out.length === 0) return { ok: true, events: [], nextAfter }
 
   recordAudit(core, {
     actor,

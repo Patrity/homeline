@@ -161,8 +161,21 @@ describe('readEvents: cursor', () => {
     const caller = make('listener', ['events'])
     inbound(person.address)
     expect(okEvents(await readEvents(core, caller, { after: 1 })).nextAfter).toBe(1)
-    // An `after` beyond the end of the log is never moved backwards.
-    expect(okEvents(await readEvents(core, caller, { after: 40 })).nextAfter).toBe(40)
+  })
+
+  // An `after` beyond the end of the log would otherwise hide every event recorded until the log caught up with it.
+  it('stores an after beyond the end of the log as the end of the log', async () => {
+    const { core, make, inbound, storedCursor } = setup()
+    const caller = make('listener', ['events'])
+    inbound(person.address, 'one')
+    inbound(person.address, 'two')
+    inbound(person.address, 'three')
+    const r = okEvents(await readEvents(core, caller, { after: 1_000_000 }))
+    expect(r.events).toEqual([])
+    expect(r.nextAfter).toBe(3)
+    expect(storedCursor(caller.id)).toBe(3)
+    inbound(person.address, 'four')
+    expect(okEvents(await readEvents(core, caller, {})).events.map(e => e.text)).toEqual(['four'])
   })
 
   it('reads past a long run of events the caller may not see, a bounded number of rows at a time', async () => {
@@ -327,5 +340,168 @@ describe('readEvents: waiting', () => {
     }, 50)
     expect(await pendingStripped).toMatchObject({ ok: false, status: 403, code: 'permission_denied' })
     expect(getCaller(core, stripped.id)!.permissions.has('events')).toBe(false)
+  })
+})
+
+/** Replaces the fake's getMessage with one that records each guid it is asked for. */
+function spyOnTextReads(fake: FakeBackend): string[] {
+  const asked: string[] = []
+  const original = fake.getMessage.bind(fake)
+  fake.getMessage = async (guid: string) => {
+    asked.push(guid)
+    return original(guid)
+  }
+  return asked
+}
+
+// A caller's list can change while its read waits or fetches text. What it may see is decided on the caller as it
+// is when the events are returned, not as it was when the read began.
+describe('readEvents: changes to the caller during the call', () => {
+  it('does not return a message from someone removed from the list during the wait', async () => {
+    const { core, fake, make, inbound } = setup()
+    const caller = make('listener', ['events'], [person, stranger])
+    const asked = spyOnTextReads(fake)
+    const pending = readEvents(core, caller, { waitSeconds: 1 })
+    let m: ReturnType<typeof inbound> | undefined
+    setTimeout(() => {
+      updateCaller(core, caller.id, { recipients: [stranger] })
+      m = inbound(person.address, 'no longer yours')
+    }, 50)
+    const r = okEvents(await pending)
+    expect(r.events).toEqual([])
+    expect(JSON.stringify(r)).not.toContain('no longer yours')
+    expect(asked).not.toContain(m!.guid)
+  })
+
+  it('answers 403 and fetches nothing when the caller is revoked during the wait', async () => {
+    const { core, fake, make, inbound } = setup()
+    const caller = make('listener', ['events'])
+    const asked = spyOnTextReads(fake)
+    const pending = readEvents(core, caller, { waitSeconds: 2 })
+    setTimeout(() => {
+      revokeCaller(core, caller.id)
+      inbound(person.address, 'after revoke')
+    }, 50)
+    expect(await pending).toMatchObject({ ok: false, status: 403 })
+    expect(asked).toEqual([])
+  })
+
+  it('does not return a message from a stranger once anyone is turned off during the wait', async () => {
+    const { core, fake, make, inbound } = setup()
+    const caller = make('everything', ['read', 'events'], [], true)
+    const asked = spyOnTextReads(fake)
+    const pending = readEvents(core, caller, { waitSeconds: 1 })
+    let m: ReturnType<typeof inbound> | undefined
+    setTimeout(() => {
+      updateCaller(core, caller.id, { anyone: false, recipients: [person] })
+      m = inbound(stranger.address, 'not on the list')
+    }, 50)
+    const r = okEvents(await pending)
+    expect(r.events).toEqual([])
+    expect(asked).not.toContain(m!.guid)
+  })
+
+  it('returns a message from someone added to the list during the wait', async () => {
+    const { core, make, inbound } = setup()
+    const caller = make('listener', ['events'], [person])
+    const pending = readEvents(core, caller, { waitSeconds: 2 })
+    setTimeout(() => {
+      updateCaller(core, caller.id, { recipients: [person, stranger] })
+      inbound(stranger.address, 'newly allowed')
+    }, 50)
+    const r = okEvents(await pending)
+    expect(r.events.map(e => [e.from, e.text])).toEqual([[stranger.address, 'newly allowed']])
+  })
+
+  it('judges a read without a wait on the caller as stored, not as passed in', async () => {
+    const { core, fake, make, inbound } = setup()
+    const stale = make('listener', ['events'], [person, stranger])
+    updateCaller(core, stale.id, { recipients: [person] })
+    const asked = spyOnTextReads(fake)
+    const m = inbound(stranger.address, 'removed already')
+    inbound(person.address, 'still yours')
+    const r = okEvents(await readEvents(core, stale, {}))
+    expect(r.events.map(e => e.text)).toEqual(['still yours'])
+    expect(r.nextAfter).toBe(2)
+    expect(asked).not.toContain(m.guid)
+  })
+
+  it('answers 403 with no events when the caller is revoked while the texts are fetched', async () => {
+    const { core, fake, make, inbound, reads } = setup()
+    const caller = make('listener', ['events'])
+    inbound(person.address, 'held')
+    const original = fake.getMessage.bind(fake)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let started!: () => void
+    const fetching = new Promise<void>((resolve) => { started = resolve })
+    fake.getMessage = async (guid: string) => {
+      started()
+      await gate
+      return original(guid)
+    }
+    const pending = readEvents(core, caller, {})
+    await fetching
+    revokeCaller(core, caller.id)
+    release()
+    const r = await pending
+    expect(r).toMatchObject({ ok: false, status: 403, code: 'permission_denied' })
+    expect(r).not.toHaveProperty('events')
+    expect(reads(caller).map(e => e.result)).toEqual(['refused'])
+  })
+
+  it('drops a row the caller can no longer see when the list changes while the texts are fetched', async () => {
+    const { core, fake, make, inbound } = setup()
+    const caller = make('listener', ['events'], [person, stranger])
+    inbound(person.address, 'kept')
+    inbound(stranger.address, 'dropped')
+    const original = fake.getMessage.bind(fake)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let started!: () => void
+    const fetching = new Promise<void>((resolve) => { started = resolve })
+    fake.getMessage = async (guid: string) => {
+      started()
+      await gate
+      return original(guid)
+    }
+    const pending = readEvents(core, caller, {})
+    await fetching
+    updateCaller(core, caller.id, { recipients: [person] })
+    release()
+    const r = okEvents(await pending)
+    expect(r.events.map(e => e.text)).toEqual(['kept'])
+    expect(r.nextAfter).toBe(2)
+  })
+})
+
+// An event row that does not have what its kind needs is shown to nobody, rather than guessed at.
+describe('readEvents: malformed rows are visible to nobody', () => {
+  function insertRow(core: ReturnType<typeof createTestCore>, row: Record<string, unknown>) {
+    const values = { kind: 'message', at: 0, occurred_at: 0, chat_kind: 'address', chat_value: person.address, sender: person.address, backend_guid: null, target_guid: null, tapback: null, message_id: null, caller_id: null, ...row }
+    core.db.$client.prepare(`insert into events (kind, at, occurred_at, chat_kind, chat_value, sender, backend_guid, target_guid, tapback, message_id, caller_id)
+      values (@kind, @at, @occurred_at, @chat_kind, @chat_value, @sender, @backend_guid, @target_guid, @tapback, @message_id, @caller_id)`).run(values)
+  }
+
+  it('an unknown kind', async () => {
+    const { core, make } = setup()
+    const caller = make('everything', ['events'], [], true)
+    insertRow(core, { kind: 'typing', backend_guid: 'g1', caller_id: caller.id, message_id: 'msg_x' })
+    expect(okEvents(await readEvents(core, caller, {}))).toMatchObject({ events: [], nextAfter: 1 })
+  })
+
+  it('a tapback with neither a target message id nor a target guid', async () => {
+    const { core, make } = setup()
+    const caller = make('everything', ['events'], [], true)
+    insertRow(core, { kind: 'tapback', backend_guid: 'g1', tapback: 'like' })
+    expect(okEvents(await readEvents(core, caller, {}))).toMatchObject({ events: [], nextAfter: 1 })
+  })
+
+  it('a delivered or read event with no message id', async () => {
+    const { core, make } = setup()
+    const caller = make('sender', ['send', 'events'])
+    insertRow(core, { kind: 'delivered', caller_id: caller.id })
+    insertRow(core, { kind: 'read', caller_id: caller.id })
+    expect(okEvents(await readEvents(core, caller, {}))).toMatchObject({ events: [], nextAfter: 2 })
   })
 })
