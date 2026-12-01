@@ -3,7 +3,9 @@ import { createTestCore, person } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { createCaller } from '../callers/callers'
 import { listAudit } from '../audit/audit'
-import { getMessage, sendMessage, whoami, type SendResult } from './send'
+import { getMessage, sendMessage, whoami, type SendInput, type SendResult } from './send'
+import { messages } from '../db/schema'
+import type { Caller } from '../types'
 import { tick } from './queue'
 
 /** The accepted message, failing the test if the send was refused. */
@@ -126,4 +128,75 @@ it('whoami reports limits and usage', async () => {
   const { core, caller } = setup()
   await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, {})
   expect(whoami(core, caller)).toMatchObject({ permissions: ['send'], anyone: false, recipients: ['+15555550100'], limits: { ratePerMinute: 5, dailyCap: 30, maxLength: 1500 }, usage: { messagesToday: 1, lastMinute: 1 } })
+})
+
+describe('every refused send is audited once', () => {
+  type Case = { code: string; result: 'refused' | 'error'; prepare: (core: ReturnType<typeof createTestCore>, fake: FakeBackend) => Promise<{ caller: Caller; input: SendInput; ctx?: { idempotencyKey?: string } }> }
+  const send = (extra: Partial<Parameters<typeof createCaller>[1]> = {}) => (core: ReturnType<typeof createTestCore>) =>
+    createCaller(core, { kind: 'key', name: 'refused-test', permissions: ['send'], recipients: [person], ...extra, } as Parameters<typeof createCaller>[1]).caller
+  const cases: Case[] = [
+    { code: 'invalid_recipient', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '555-555-0100', text: 'refused text' } }) },
+    { code: 'invalid_expiry', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550100', text: 'refused text', expiresInSeconds: 1 } }) },
+    { code: 'empty_message', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550100', text: '   ' } }) },
+    { code: 'message_too_long', result: 'refused', prepare: async core => ({ caller: send({ maxLength: 5 })(core), input: { to: '+15555550100', text: 'refused text' } }) },
+    { code: 'permission_denied', result: 'refused', prepare: async core => ({ caller: send({ permissions: [] })(core), input: { to: '+15555550100', text: 'refused text' } }) },
+    { code: 'recipient_not_allowed', result: 'refused', prepare: async core => ({ caller: send()(core), input: { to: '+15555550199', text: 'refused text' } }) },
+    {
+      code: 'idempotency_conflict',
+      result: 'refused',
+      prepare: async (core) => {
+        const caller = send()(core)
+        await sendMessage(core, caller, { to: '+15555550100', text: 'first' }, { idempotencyKey: 'k' })
+        return { caller, input: { to: '+15555550100', text: 'refused text' }, ctx: { idempotencyKey: 'k' } }
+      },
+    },
+    {
+      code: 'rate_limited',
+      result: 'refused',
+      prepare: async (core) => {
+        const caller = send({ ratePerMinute: 1 })(core)
+        await sendMessage(core, caller, { to: '+15555550100', text: 'first' }, {})
+        return { caller, input: { to: '+15555550100', text: 'refused text' } }
+      },
+    },
+    {
+      code: 'daily_cap_reached',
+      result: 'refused',
+      prepare: async (core) => {
+        const caller = send({ dailyCap: 1, ratePerMinute: 10 })(core)
+        await sendMessage(core, caller, { to: '+15555550100', text: 'first' }, {})
+        core.advance(61_000)
+        return { caller, input: { to: '+15555550100', text: 'refused text' } }
+      },
+    },
+    {
+      code: 'backend_unsupported',
+      result: 'error',
+      prepare: async (core, fake) => {
+        fake.setInfo({ version: '1.9.9' }); await core.health.check(true)
+        return { caller: send()(core), input: { to: '+15555550100', text: 'refused text' } }
+      },
+    },
+  ]
+  it.each(cases)('$code', async ({ code, result, prepare }) => {
+    const core = createTestCore()
+    const fake = core.backend as FakeBackend
+    const { caller, input, ctx } = await prepare(core, fake)
+    const auditBefore = listAudit(core, { limit: 1000 }).length
+    const messagesBefore = core.db.select().from(messages).all().length
+    const r = await sendMessage(core, caller, input, { ...ctx, clientAddress: '192.0.2.10' })
+    expect(r).toMatchObject({ ok: false, code })
+    const added = listAudit(core, { limit: 1000 }).slice(0, listAudit(core, { limit: 1000 }).length - auditBefore)
+    expect(added).toHaveLength(1)
+    expect(added[0]).toMatchObject({ action: 'message.send', result, reason: code, text: input.text, clientAddress: '192.0.2.10' })
+    expect(core.db.select().from(messages).all()).toHaveLength(messagesBefore)
+  })
+  it('puts an unparseable recipient in detail, truncated, and omits to', async () => {
+    const core = createTestCore()
+    const caller = send()(core)
+    await sendMessage(core, caller, { to: 'x'.repeat(300), text: 'hi' }, {})
+    const entry = listAudit(core, { action: 'message.send' })[0]!
+    expect(entry.to).toBeUndefined()
+    expect((entry.detail as { to: string }).to).toHaveLength(200)
+  })
 })

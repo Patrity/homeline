@@ -2,7 +2,7 @@ import type { Core } from '../index'
 import { parseRecipient } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
 import { checkSend, usageToday } from '../callers/limits'
-import type { Caller, Message, Permission } from '../types'
+import type { Caller, Message, Permission, Recipient } from '../types'
 import { bodyHash, lookupIdempotent, rememberIdempotent } from './idempotency'
 import { IMMEDIATE_WAIT_MS, attempt, enqueue, loadMessage } from './queue'
 
@@ -38,6 +38,24 @@ async function attemptWithin(core: Core, id: string): Promise<void> {
   }
 }
 
+type Refused = Extract<SendResult, { ok: false }>
+
+/** Records the one audit entry for a call that did not send: the text as the caller sent it, and the recipient when it parsed. */
+function refuse(core: Core, caller: Caller, input: SendInput, ctx: Ctx, outcome: Refused, to?: Recipient): Refused {
+  const detail = to === undefined && typeof input.to === 'string' ? { to: input.to.slice(0, 200) } : undefined
+  recordAudit(core, {
+    actor: actorOf(caller),
+    action: 'message.send',
+    result: outcome.status === 503 ? 'error' : 'refused',
+    reason: outcome.code,
+    ...(to !== undefined ? { to } : {}),
+    ...(typeof input.text === 'string' ? { text: input.text } : {}),
+    clientAddress: ctx.clientAddress,
+    ...(detail ? { detail } : {}),
+  })
+  return outcome
+}
+
 export async function sendMessage(core: Core, caller: Caller, input: SendInput, ctx: Ctx): Promise<SendResult> {
   const key = ctx.idempotencyKey !== undefined && ctx.idempotencyKey.length >= 1 && ctx.idempotencyKey.length <= MAX_KEY_LENGTH
     ? ctx.idempotencyKey
@@ -50,7 +68,8 @@ export async function sendMessage(core: Core, caller: Caller, input: SendInput, 
       const found = lookupIdempotent(core, caller.id, key)
       if (found) {
         if (found.bodyHash !== hash) {
-          return { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key was already used with a different request' }
+          const parsedTo = parseRecipient(input.to)
+          return refuse(core, caller, input, ctx, { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key was already used with a different request' }, parsedTo.ok ? parsedTo.recipient : undefined)
         }
         const original = loadMessage(core, found.messageId)
         if (original) {
@@ -63,27 +82,26 @@ export async function sendMessage(core: Core, caller: Caller, input: SendInput, 
     // 2. Recipient.
     const parsed = parseRecipient(input.to)
     if (!parsed.ok) {
-      return { ok: false, status: 400, code: 'invalid_recipient', message: 'the recipient is not valid; phone numbers must be in E.164 form, for example +15555550100' }
+      return refuse(core, caller, input, ctx, { ok: false, status: 400, code: 'invalid_recipient', message: 'the recipient is not valid; phone numbers must be in E.164 form, for example +15555550100' })
     }
     const to = parsed.recipient
 
     // 3. Expiry.
     const expiresInSeconds = input.expiresInSeconds ?? core.config.defaultExpirySeconds
     if (!Number.isInteger(expiresInSeconds) || expiresInSeconds < MIN_EXPIRY_SECONDS || expiresInSeconds > core.config.maxExpirySeconds) {
-      return { ok: false, status: 400, code: 'invalid_expiry', message: `expiresInSeconds must be a whole number from ${MIN_EXPIRY_SECONDS} to ${core.config.maxExpirySeconds}` }
+      return refuse(core, caller, input, ctx, { ok: false, status: 400, code: 'invalid_expiry', message: `expiresInSeconds must be a whole number from ${MIN_EXPIRY_SECONDS} to ${core.config.maxExpirySeconds}` }, to)
     }
 
     // 4. Unsupported server.
     if (core.health.last()?.state === 'unsupported') {
-      return { ok: false, status: 503, code: 'backend_unsupported', message: 'the BlueBubbles server is older than the supported version' }
+      return refuse(core, caller, input, ctx, { ok: false, status: 503, code: 'backend_unsupported', message: 'the BlueBubbles server is older than the supported version' }, to)
     }
 
     // 5. Limits.
     const text = `${caller.prefix ?? ''}${input.text}`
     const checked = checkSend(core, caller, to, input.text)
     if (!checked.ok) {
-      recordAudit(core, { actor: actorOf(caller), action: 'message.send', result: 'refused', reason: checked.refusal.code, to, text, clientAddress: ctx.clientAddress })
-      return { ok: false, ...checked.refusal }
+      return refuse(core, caller, input, ctx, { ok: false, ...checked.refusal }, to)
     }
 
     // 6. Accept: row, idempotency key and audit entry together (no await in here).
