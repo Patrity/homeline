@@ -67,6 +67,8 @@ function integerIn(name: string, value: number, min: number, max: number): void 
 /** Validates the resulting state and returns it with recipients normalised. */
 function validate(state: Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt'>): Recipient[] {
   if (!NAME.test(state.name)) throw new CallerError('invalid', 'name must be 1 to 64 characters of letters, digits, space, dot, underscore or hyphen')
+  // Caller ids start with 'clr_'; a name that looks like one could be mistaken for another caller's id.
+  if (state.name.startsWith('clr_')) throw new CallerError('invalid', 'name must not start with clr_')
   integerIn('ratePerMinute', state.ratePerMinute, 1, 600)
   integerIn('dailyCap', state.dailyCap, 1, 100000)
   integerIn('maxLength', state.maxLength, 1, 20000)
@@ -199,6 +201,11 @@ export function revokeCaller(core: Core, id: string): Caller {
 
 export function getCaller(core: Core, idOrName: string): Caller | null {
   return load(core, or(eq(callers.id, idOrName), eq(callers.name, idOrName))!)
+}
+
+/** Looks a caller up by name only; unlike getCaller, an id never matches. */
+export function getCallerByName(core: Core, name: string): Caller | null {
+  return load(core, eq(callers.name, name))
 }
 
 export function listCallers(core: Core): Caller[] {

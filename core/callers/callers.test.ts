@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { listAudit } from '../audit/audit'
 import { createTestCore, person, stranger } from '../testing'
-import { authenticateKey, createCaller, getCaller, listCallers, revokeCaller, updateCaller } from './callers'
+import { authenticateKey, createCaller, getCaller, getCallerByName, listCallers, revokeCaller, updateCaller } from './callers'
 import { hashKey, KEY_PREFIX } from './keys'
 
 describe('callers', () => {
@@ -59,6 +59,15 @@ describe('callers', () => {
     expect(() => createCaller(core, { kind: 'key', name: 'a' })).toThrow()
     expect(() => createCaller(core, { kind: 'key', name: 'b', dailyCap: 0 })).toThrow()
     expect(() => createCaller(core, { kind: 'key', name: 'bad/name' })).toThrow()
+  })
+  it('refuses a name that looks like a caller id, and finds callers by name only', () => {
+    // A name equal to another caller's id would make getCaller(idOrName) ambiguous.
+    const core = createTestCore()
+    const { caller } = createCaller(core, { kind: 'key', name: 'alerts' })
+    expect(() => createCaller(core, { kind: 'key', name: caller.id })).toThrow(/invalid/)
+    expect(() => createCaller(core, { kind: 'key', name: 'clr_anything' })).toThrow(/invalid/)
+    expect(getCallerByName(core, 'alerts')?.id).toBe(caller.id)
+    expect(getCallerByName(core, caller.id)).toBeNull()
   })
   it('records caller changes in the audit log without the key', () => {
     const core = createTestCore()
