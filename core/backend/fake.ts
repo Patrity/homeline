@@ -29,6 +29,10 @@ export interface FakeBackend extends Backend {
   reads: Recipient[]
   /** Make sendTapback, setTyping and markRead throw BackendUnavailable until cleared. */
   setActionsDown(value: boolean): void
+  /** Every `raw` call, in order. */
+  rawCalls: { method: string; path: string; query?: Record<string, string>; body?: unknown }[]
+  /** What `raw` answers from now on (`{ status: 200, body: {} }` at first), or 'down' to make it throw BackendUnavailable. */
+  setRaw(answer: { status: number; body: unknown } | 'down'): void
   /** Make sendTapback answer `{ ok: false, error }` until cleared with null. */
   refuseTapbacks(error: string | null): void
 }
@@ -59,6 +63,8 @@ export function createFakeBackend(clock: Clock): FakeBackend {
   const tapbacks: FakeBackend['tapbacks'] = []
   const typing: FakeBackend['typing'] = []
   const reads: FakeBackend['reads'] = []
+  const rawCalls: FakeBackend['rawCalls'] = []
+  let rawAnswer: { status: number; body: unknown } | 'down' = { status: 200, body: {} }
   const subscribers = new Set<(e: FeedEvent) => void>()
   const inbox: BackendMessage[] = []
   let counter = 0
@@ -85,6 +91,15 @@ export function createFakeBackend(clock: Clock): FakeBackend {
     tapbacks,
     typing,
     reads,
+    rawCalls,
+    setRaw(answer) {
+      rawAnswer = answer
+    },
+    async raw(input) {
+      if (rawAnswer === 'down') throw new BackendUnavailable('fake backend is down')
+      rawCalls.push({ ...input })
+      return structuredClone(rawAnswer)
+    },
     setActionsDown(value) {
       actionsDown = value
     },

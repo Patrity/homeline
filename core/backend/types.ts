@@ -49,6 +49,13 @@ export interface Backend {
   setTyping(chat: Recipient, on: boolean): Promise<void>
   /** Marks a chat read. Throws BackendUnavailable on any failure. Resolves or throws within 30 seconds. */
   markRead(chat: Recipient): Promise<void>
+  /**
+   * The owner's pass-through: one request to the backend's own API, `path` starting with `/api/v1/`. Returns the
+   * status and the parsed JSON body, or the text when the body is not JSON (cut at 262 144 characters). Any status the
+   * backend answers is returned, not thrown. The password is added here and never appears in the result or in an error.
+   * Redirects are not followed. Throws BackendUnavailable when the backend cannot be reached. Resolves or throws within 30 seconds.
+   */
+  raw(input: { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; path: string; query?: Record<string, string>; body?: unknown }): Promise<{ status: number; body: unknown }>
   /** Starts the live feed and returns a function that stops it. Never throws; connection loss is reported as events. */
   subscribe(onEvent: (e: FeedEvent) => void): () => void
 }

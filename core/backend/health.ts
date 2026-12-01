@@ -13,6 +13,8 @@ export interface Health {
   /** Cached for 30 s; `force` bypasses the cache. Never throws. */
   check(force?: boolean): Promise<HealthState>
   last(): HealthState | null
+  /** When `last()` was checked, or null before the first check. */
+  checkedAt(): Date | null
 }
 
 const CACHE_MS = 30_000
@@ -55,6 +57,9 @@ export function createHealth(backend: Backend, clock: Clock): Health {
     },
     last() {
       return latest
+    },
+    checkedAt() {
+      return latest === null ? null : new Date(checkedAt)
     },
   }
 }

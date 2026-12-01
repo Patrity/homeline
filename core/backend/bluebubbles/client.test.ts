@@ -365,4 +365,65 @@ describe('BlueBubbles backend', () => {
       }
     })
   })
+  describe('raw', () => {
+    it('sends the request to the configured address with the password added, and returns the status and parsed body', async () => {
+      const { backend, requests } = stub([json(200, { status: 200, data: { ok: true } })], 'pw-secret')
+      const out = await backend.raw({ method: 'POST', path: '/api/v1/chat/query', query: { limit: '5' }, body: { with: ['a'] } })
+      expect(out).toEqual({ status: 200, body: { status: 200, data: { ok: true } } })
+      const url = new URL(requests[0].url)
+      expect(url.origin).toBe('http://127.0.0.1:1234')
+      expect(url.pathname).toBe('/api/v1/chat/query')
+      expect(url.searchParams.get('limit')).toBe('5')
+      expect(url.searchParams.get('password')).toBe('pw-secret')
+      expect(requests[0].method).toBe('POST')
+      expect(JSON.parse(requests[0].body)).toEqual({ with: ['a'] })
+    })
+    it('never follows a redirect', async () => {
+      const seen: (RequestRedirect | undefined)[] = []
+      const fetchImpl = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        seen.push(init?.redirect)
+        return new Response('', { status: 302, headers: { location: 'http://192.0.2.10/steal' } })
+      }) as typeof fetch
+      const backend = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234', password: 'pw-secret', fetchImpl })
+      expect(await backend.raw({ method: 'GET', path: '/api/v1/x' })).toEqual({ status: 302, body: '' })
+      expect(seen).toEqual(['manual'])
+    })
+    it('removes the password from a returned body, in values, keys and nested values', async () => {
+      const { backend } = stub([json(200, { data: { url: 'http://h/?password=pw-secret&a=1', list: ['x pw-secret y', 3, null], 'pw-secret': true } })], 'pw-secret')
+      const out = await backend.raw({ method: 'GET', path: '/api/v1/server/info' })
+      expect(JSON.stringify(out)).not.toContain('pw-secret')
+      expect(out.body).toEqual({ data: { url: 'http://h/?password=[redacted]&a=1', list: ['x [redacted] y', 3, null], '[redacted]': true } })
+    })
+    it('returns a non-JSON answer as text, scrubbed and cut at 262144 characters', async () => {
+      const { backend } = stub([new Response('plain pw-secret text', { status: 200 })], 'pw-secret')
+      expect(await backend.raw({ method: 'GET', path: '/api/v1/x' })).toEqual({ status: 200, body: 'plain [redacted] text' })
+      const long = stub([new Response('a'.repeat(300_000), { status: 200 })])
+      const out = await long.backend.raw({ method: 'GET', path: '/api/v1/x' })
+      expect((out.body as string).length).toBe(262_144)
+    })
+    it('returns an error status with its body instead of throwing', async () => {
+      const { backend } = stub([json(500, { message: 'broken' })])
+      expect(await backend.raw({ method: 'GET', path: '/api/v1/x' })).toEqual({ status: 500, body: { message: 'broken' } })
+    })
+    it('throws BackendUnavailable without the password when the server cannot be reached', async () => {
+      const { backend } = stub([netError('ECONNREFUSED')], 'pw-secret')
+      const error = await backend.raw({ method: 'GET', path: '/api/v1/x' }).catch(e => e)
+      expect(error).toBeInstanceOf(BackendUnavailable)
+      expect(String(error.message)).not.toContain('pw-secret')
+    })
+    it('throws without the password when the transport error quotes the URL', async () => {
+      const fetchImpl = (async () => { throw new Error('connect failed for http://127.0.0.1:1234/api/v1/x?password=pw-secret') }) as typeof fetch
+      const backend = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234', password: 'pw-secret', fetchImpl })
+      const error = await backend.raw({ method: 'GET', path: '/api/v1/x' }).catch(e => e)
+      expect(error).toBeInstanceOf(BackendUnavailable)
+      expect(JSON.stringify([error.message, error.cause])).not.toContain('pw-secret')
+    })
+    it('refuses a path that would leave /api/v1/ or the configured host, without sending anything', async () => {
+      const { backend, requests } = stub([])
+      for (const path of ['/api/v1/../x', '/api/v1/%2e%2e/x', '//example.com/api/v1/x', 'http://example.com/api/v1/x', '/api/v2/x', '/api/v1/x?y=1']) {
+        await expect(backend.raw({ method: 'GET', path })).rejects.toThrow()
+      }
+      expect(requests).toEqual([])
+    })
+  })
 })

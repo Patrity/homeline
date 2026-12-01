@@ -71,6 +71,32 @@ async function readEnvelope(res: Response): Promise<Envelope | null> {
   }
 }
 
+/** The most text a pass-through answer returns when it is not JSON, and the most JSON it parses. */
+const MAX_RAW_BODY = 262_144
+
+/** `value` with `scrub` applied to every string in it, including object keys. */
+function scrubValue(value: unknown, scrub: (s: string) => string): unknown {
+  if (typeof value === 'string') return scrub(value)
+  if (Array.isArray(value)) return value.map(v => scrubValue(v, scrub))
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [scrub(k), scrubValue(v, scrub)]))
+  }
+  return value
+}
+
+/** A pass-through answer: parsed JSON when it is JSON and not too long, otherwise text cut at MAX_RAW_BODY; scrubbed either way. */
+function rawBody(text: string, scrub: (s: string) => string): unknown {
+  if (text.length <= MAX_RAW_BODY) {
+    try {
+      return scrubValue(JSON.parse(text), scrub)
+    } catch {
+      // Not JSON: returned as text below.
+    }
+  }
+  // Scrubbed before it is cut, so a cut cannot leave the start of the password at the end of the text.
+  return scrub(text).slice(0, MAX_RAW_BODY)
+}
+
 export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   const fetchImpl = opts.fetchImpl ?? fetch
   const timeoutMs = opts.timeoutMs ?? 15_000
@@ -207,6 +233,33 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
 
     markRead(chat) {
       return chatAction('POST', chat, 'read')
+    },
+
+    async raw({ method, path, query, body }) {
+      // The owner's route has validated the path; this is the second check, at the one place a request leaves.
+      const target = new URL(`${base}${path}`)
+      if (!path.startsWith('/api/v1/') || target.origin !== new URL(base).origin || !target.pathname.startsWith('/api/v1/') || target.search !== '' || target.hash !== '') {
+        throw new TypeError('raw: path is not a path under /api/v1/')
+      }
+      const params = new URLSearchParams()
+      for (const [name, value] of Object.entries(query ?? {})) params.append(name, value)
+      params.set('password', opts.password)
+      let res: Response
+      let text: string
+      try {
+        res = await fetchImpl(`${target.origin}${target.pathname}?${params}`, {
+          method,
+          headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+          body: body === undefined || method === 'GET' ? undefined : JSON.stringify(body),
+          // A redirect could carry the password to another host.
+          redirect: 'manual',
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        text = await res.text()
+      } catch (e) {
+        throw new BackendUnavailable(safe(`BlueBubbles unreachable (${describeNetworkError(e)})`))
+      }
+      return { status: res.status, body: rawBody(text, scrub) }
     },
 
     subscribe(onEvent): () => void {
