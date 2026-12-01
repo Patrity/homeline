@@ -1,10 +1,9 @@
 import { openDb, migrate, type Db } from './db/client'
 import type { Config } from './config'
 import type { Clock } from './clock'
-
-// Placeholders until the backend arrives in Task 7, which replaces both.
-export type Backend = object
-export type Health = object
+import type { Backend } from './backend/types'
+import { createFakeBackend } from './backend/fake'
+import { createHealth, type Health } from './backend/health'
 
 export interface Core {
   config: Config
@@ -16,32 +15,24 @@ export interface Core {
   state: { ticking: boolean }
 }
 
-function notYet(name: string): never {
-  throw new Error(`core.${name} is not available yet: the backend arrives in Task 7`)
-}
-
-function stub(name: string): object {
-  return new Proxy({}, {
-    get: () => notYet(name),
-    set: () => notYet(name),
-    has: () => notYet(name),
-    ownKeys: () => notYet(name),
-    getOwnPropertyDescriptor: () => notYet(name),
-  })
-}
-
 export function createCore(opts: { config: Config; db?: Db; clock?: Clock; backend?: Backend }): Core {
   let db = opts.db
   if (!db) {
     db = openDb(`${opts.config.dataDir}/homeline.db`)
     migrate(db)
   }
+  const clock = opts.clock ?? (() => new Date())
+  let backend = opts.backend
+  if (!backend) {
+    if (opts.config.backend === 'fake') backend = createFakeBackend(clock)
+    else throw new Error('the BlueBubbles backend arrives in Task 10')
+  }
   return {
     config: opts.config,
     db,
-    clock: opts.clock ?? (() => new Date()),
-    backend: opts.backend ?? stub('backend'),
-    health: stub('health'),
+    clock,
+    backend,
+    health: createHealth(backend, clock),
     state: { ticking: false },
   }
 }
