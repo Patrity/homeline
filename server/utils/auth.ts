@@ -1,7 +1,7 @@
 import { and, eq, ne } from 'drizzle-orm'
 import { drizzleAdapter } from '@better-auth/drizzle-adapter'
 import { betterAuth } from 'better-auth'
-import { APIError, createAuthMiddleware, getSessionFromCtx, isAPIError } from 'better-auth/api'
+import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api'
 import { twoFactor } from 'better-auth/plugins/two-factor'
 import { recordAudit, type Actor, type AuditInput } from '../../core/audit/audit'
 import { webAppEnabled } from '../../core/config'
@@ -14,26 +14,44 @@ const RATE_WINDOW_SECONDS = 60
 /** The longest attempted email kept in the audit log for a failed sign-in. */
 const MAX_AUDIT_EMAIL = 200
 
-/** The owner's paths that are recorded in the audit log, and the action each records. */
+/**
+ * The owner's paths that are recorded in the audit log, and the action each records. Only a sign-in is recorded for
+ * anyone; the others only when the request carried a session that resolved or, for a code, the challenge the password
+ * step set (see `attributionOf`). An enrolling verify records `owner.totp_enrol` instead of `owner.totp`.
+ */
 const AUDITED: Record<string, AuditInput['action']> = {
   '/sign-in/email': 'owner.sign_in',
   '/two-factor/verify-totp': 'owner.totp',
   '/two-factor/verify-backup-code': 'owner.totp',
-  '/two-factor/enable': 'owner.totp_enrol',
+  '/two-factor/enable': 'owner.totp_start',
   '/change-password': 'owner.password_change',
   '/sign-out': 'owner.sign_out',
 }
 
-/** The routes that verify a second factor, where the two-factor plugin accepts `trustDevice`. */
-const VERIFY_PATHS = new Set(['/two-factor/verify-totp', '/two-factor/verify-backup-code', '/two-factor/verify-otp'])
+/** The second factor each verify route takes, as the audit log names it. */
+const VERIFY_METHOD: Record<string, string> = {
+  '/two-factor/verify-totp': 'totp',
+  '/two-factor/verify-backup-code': 'backup_code',
+  '/two-factor/verify-otp': 'otp',
+}
+
 /** The sign-in routes where the two-factor plugin reads a trust-device cookie. */
 const SIGN_IN_PATHS = new Set(['/sign-in/email', '/sign-in/username', '/sign-in/phone-number'])
 /** The two-factor plugin's cookie name for a trusted device, before better-auth adds its prefixes. */
 const TRUST_DEVICE_COOKIE = 'trust_device'
+/** The two-factor plugin's cookie for the challenge the password step sets, before better-auth adds its prefixes. */
+const TWO_FACTOR_COOKIE = 'two_factor'
 /** The longest part of a better-auth log message that is printed. */
 const MAX_LOG_MESSAGE = 200
 
 type SessionUser = { id: string; email: string }
+
+/**
+ * Whom a request to an audited route other than sign-in can be attributed to: the owner of the session it carried, or,
+ * for a code, the challenge it carried (whose owner is not named). `enrolling` is set for a verify-totp request whose
+ * session's owner has not enrolled yet, the one that may complete enrolment.
+ */
+type Attribution = { user: SessionUser; enrolling: boolean } | { user: null; enrolling: false }
 
 /** Whoever made a request that has no session: the one owner, unnamed. */
 const UNKNOWN_OWNER: Actor = { kind: 'owner', id: null, name: 'owner' }
@@ -88,6 +106,29 @@ async function resolvedSession(ctx: HookContext) {
 }
 
 /**
+ * True when the request carries a two-factor challenge that is still open: the signed cookie the password step sets,
+ * naming a verification row that has not expired. Read-only, like the plugin's own check before it consumes the row
+ * (better-auth plugins/two-factor/verify-two-factor.mjs:18-24).
+ */
+async function hasOpenChallenge(ctx: HookContext): Promise<boolean> {
+  const signed = await ctx.getSignedCookie(ctx.context.createAuthCookie(TWO_FACTOR_COOKIE).name, ctx.context.secret)
+  if (!signed) return false
+  const row = await ctx.context.internalAdapter.findVerificationValue(signed)
+  return row !== null && row !== undefined && new Date(row.expiresAt).getTime() > Date.now()
+}
+
+/** Whom an audited request other than sign-in is attributed to, or null when it carried neither a session nor, for a code, a challenge. */
+async function attributionOf(ctx: HookContext): Promise<Attribution | null> {
+  const session = await resolvedSession(ctx)
+  if (session) {
+    const user = { id: session.user.id, email: session.user.email }
+    return { user, enrolling: ctx.path === '/two-factor/verify-totp' && session.user.twoFactorEnabled !== true }
+  }
+  if (ctx.path in VERIFY_METHOD && await hasOpenChallenge(ctx)) return { user: null, enrolling: false }
+  return null
+}
+
+/**
  * The better-auth instance for the owner's web app, over Homeline's database. Sign-up is closed unless
  * `allowSignUp` is set, which only the owner-creation command does; that instance is never served over HTTP.
  */
@@ -95,10 +136,9 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
   const { baseUrl, authSecret } = core.config
   if (baseUrl === null || authSecret === null) throw new Error('The web app is not configured: HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET are both required')
 
-  // Who is signing out has to be read before the session is deleted; keyed by the request, which both hooks see.
-  const signingOut = new WeakMap<object, SessionUser>()
-  // A verify-totp request made with a session whose owner has not enrolled yet: the one that may complete enrolment.
-  const enrolling = new WeakMap<object, SessionUser>()
+  // Whom each audited request is attributed to, read before the endpoint runs (sign-out deletes the session, a verify
+  // consumes the challenge); keyed by the request, which both hooks see.
+  const attributed = new WeakMap<object, Attribution>()
 
   const attemptLimit = { window: RATE_WINDOW_SECONDS, max: ATTEMPTS_PER_WINDOW }
 
@@ -142,15 +182,23 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
     telemetry: { enabled: false },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        if (ctx.request && ctx.path in AUDITED && ctx.path !== '/sign-in/email') {
+          const attribution = await attributionOf(ctx)
+          if (attribution) attributed.set(ctx.request, attribution)
+        }
         // Homeline asks for the second factor at every sign-in, so no device is ever trusted to skip it.
-        if (VERIFY_PATHS.has(ctx.path) && (ctx.body as { trustDevice?: unknown } | undefined)?.trustDevice) {
-          recordAudit(core, {
-            actor: UNKNOWN_OWNER,
-            action: 'owner.totp',
-            result: 'refused',
-            reason: 'trust_device_not_allowed',
-            clientAddress: ctx.headers?.get('x-forwarded-for') ?? null,
-          })
+        if (ctx.path in VERIFY_METHOD && (ctx.body as { trustDevice?: unknown } | undefined)?.trustDevice) {
+          const attribution = ctx.request ? attributed.get(ctx.request) : undefined
+          if (attribution) {
+            recordAudit(core, {
+              actor: attribution.user ? ownerActor(attribution.user) : UNKNOWN_OWNER,
+              action: 'owner.totp',
+              result: 'refused',
+              reason: 'trust_device_not_allowed',
+              clientAddress: ctx.headers?.get('x-forwarded-for') ?? null,
+              detail: { method: VERIFY_METHOD[ctx.path] },
+            })
+          }
           throw new APIError('BAD_REQUEST', { code: 'TRUST_DEVICE_NOT_ALLOWED', message: 'Homeline does not trust devices: the code is asked for at every sign-in.' })
         }
         // A trust-device cookie, from anywhere, must not let the password alone sign in: drop it before the plugin reads it.
@@ -161,51 +209,50 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
           headers.set('cookie', kept)
           return { context: { headers } }
         }
-        if (ctx.path === '/two-factor/verify-totp' && ctx.request) {
-          const session = await resolvedSession(ctx)
-          if (session && session.user.twoFactorEnabled !== true) enrolling.set(ctx.request, { id: session.user.id, email: session.user.email })
-          return
-        }
-        if (ctx.path !== '/sign-out' || !ctx.request) return
-        const session = await getSessionFromCtx(ctx).catch(() => null)
-        if (session) signingOut.set(ctx.request, { id: session.user.id, email: session.user.email })
       }),
       after: createAuthMiddleware(async (ctx) => {
+        let action = AUDITED[ctx.path]
+        if (!action) return
         const returned = ctx.context.returned
         const refused = isAPIError(returned)
-        // Enrolment is complete: the flag went from off to on. A session made earlier with the password alone, in this
-        // browser or another, would now pass for a full owner session, so every session but the one this request ends
-        // with is deleted.
-        const enroller = ctx.request ? enrolling.get(ctx.request) : undefined
-        const kept = ctx.context.newSession
-        if (enroller && !refused && kept && kept.user.id === enroller.id && (kept.user as { twoFactorEnabled?: boolean }).twoFactorEnabled === true) {
-          core.db.delete(schema.session).where(and(eq(schema.session.userId, enroller.id), ne(schema.session.token, kept.session.token))).run()
-        }
-        const action = AUDITED[ctx.path]
-        if (!action) return
-        let actor: Actor = UNKNOWN_OWNER
-        const user = ctx.context.newSession?.user ?? ctx.context.session?.user
-        if (action === 'owner.sign_out') {
-          const out = ctx.request ? signingOut.get(ctx.request) : undefined
-          if (out) actor = ownerActor(out)
-        }
-        else if (user) {
-          actor = ownerActor(user)
-        }
-        else if (action === 'owner.sign_in') {
+        const newUser = ctx.context.newSession?.user as (SessionUser & { twoFactorEnabled?: boolean | null }) | undefined
+        const clientAddress = ctx.headers?.get('x-forwarded-for') ?? null
+
+        if (action === 'owner.sign_in') {
           const attempted = (ctx.body as { email?: unknown } | undefined)?.email
-          actor = { kind: 'owner', id: null, name: typeof attempted === 'string' ? attempted.slice(0, MAX_AUDIT_EMAIL) : '' }
+          const input: AuditInput = {
+            actor: newUser ? ownerActor(newUser) : { kind: 'owner', id: null, name: typeof attempted === 'string' ? attempted.slice(0, MAX_AUDIT_EMAIL) : '' },
+            action,
+            result: refused ? 'refused' : 'ok',
+            clientAddress,
+          }
+          if (refused) input.reason = refusalReason(returned)
+          if (!refused && newUser?.twoFactorEnabled) input.detail = { totpRequired: true }
+          recordAudit(core, input)
+          return
         }
+
+        const attribution = ctx.request ? attributed.get(ctx.request) : undefined
+        if (!attribution) return
+        if (attribution.enrolling) {
+          action = 'owner.totp_enrol'
+          // Enrolment is complete: the flag went from off to on. A session made earlier with the password alone, in
+          // this browser or another, would now pass for a full owner session, so every session of the owner but the
+          // one this request ends with is deleted.
+          const kept = ctx.context.newSession
+          if (!refused && kept && kept.user.id === attribution.user.id && newUser?.twoFactorEnabled === true) {
+            core.db.delete(schema.session).where(and(eq(schema.session.userId, attribution.user.id), ne(schema.session.token, kept.session.token))).run()
+          }
+        }
+        const user = newUser ?? attribution.user
         const input: AuditInput = {
-          actor,
+          actor: user ? ownerActor(user) : UNKNOWN_OWNER,
           action,
           result: refused ? 'refused' : 'ok',
-          clientAddress: ctx.headers?.get('x-forwarded-for') ?? null,
+          clientAddress,
         }
         if (refused) input.reason = refusalReason(returned)
-        if (action === 'owner.sign_in' && !refused && (ctx.context.newSession?.user as { twoFactorEnabled?: boolean } | undefined)?.twoFactorEnabled) {
-          input.detail = { totpRequired: true }
-        }
+        if (ctx.path in VERIFY_METHOD) input.detail = { method: VERIFY_METHOD[ctx.path] }
         recordAudit(core, input)
       }),
     },

@@ -17,7 +17,7 @@ const ACTIONS = [
   'message.send', 'message.replay', 'message.failed', 'message.requeued', 'message.corrected', 'message.read',
   'me.read', 'caller.create', 'caller.update', 'caller.revoke', 'events.read', 'chats.list', 'chat.read',
   'reaction.add', 'reaction.remove', 'presence.typing', 'presence.read', 'request.limited', 'retention.prune',
-  'owner.sign_in', 'owner.totp', 'owner.totp_enrol', 'owner.password_change', 'owner.sign_out', 'owner.create',
+  'owner.sign_in', 'owner.totp', 'owner.totp_start', 'owner.totp_enrol', 'owner.password_change', 'owner.sign_out', 'owner.create',
   'owner.reset', 'owner.callers_read', 'owner.audit_read', 'owner.status_read', 'passthrough',
 ]
 const PAGE = 50

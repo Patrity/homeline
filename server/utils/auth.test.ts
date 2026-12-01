@@ -173,8 +173,10 @@ describe('the auth instance', () => {
     const { cookie } = await enrol(core, auth, '192.0.2.13')
     expect(await ownerSession(core, new Headers({ cookie }))).toMatchObject({ email: EMAIL, totpEnabled: true })
     const owner = expect.objectContaining({ kind: 'owner', name: EMAIL, id: expect.any(String) })
+    // Issuing the secret is the start; the verify that turns TOTP on is the enrolment.
+    expect(listAudit(core, { action: 'owner.totp_start' })).toEqual([expect.objectContaining({ result: 'ok', actor: owner, clientAddress: '192.0.2.13' })])
     expect(listAudit(core, { action: 'owner.totp_enrol' })).toEqual([expect.objectContaining({ result: 'ok', actor: owner, clientAddress: '192.0.2.13' })])
-    expect(listAudit(core, { action: 'owner.totp' })).toEqual([expect.objectContaining({ result: 'ok', actor: owner })])
+    expect(listAudit(core, { action: 'owner.totp' })).toEqual([])
   })
 
   it('after enrolment, a password alone gives no session until the TOTP code is verified', async () => {
@@ -199,7 +201,6 @@ describe('the auth instance', () => {
     expect(listAudit(core, { action: 'owner.totp' }).map(e => [e.result, e.reason, e.actor])).toEqual([
       ['ok', undefined, expect.objectContaining({ name: EMAIL })],
       ['refused', 'invalid_code', { kind: 'owner', id: null, name: 'owner' }],
-      ['ok', undefined, expect.objectContaining({ name: EMAIL })],
     ])
   })
 
@@ -405,6 +406,79 @@ describe('enrolment', () => {
     expect(later.status).toBe(200)
     expect(await ownerSession(core, new Headers({ cookie: jar(pending, later) }))).toMatchObject({ totpEnabled: true })
     expect(await ownerSession(core, new Headers({ cookie: enrolled }))).toMatchObject({ totpEnabled: true })
+  })
+})
+
+function auditCount(core: ReturnType<typeof webAppCore>): number {
+  return (core.db.$client.prepare('select count(*) as n from audit').get() as { n: number }).n
+}
+
+// Anyone can reach the sign-in routes. An entry is written only when there is someone to attribute it to (a session,
+// or the challenge the password step set), so a stranger cannot fill the audit log; sign-in itself is the exception,
+// limited to 5 a minute per address.
+describe('what the auth routes audit', () => {
+  it('writes nothing for sign-out, enable, change-password or a code without a session or a challenge', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.50'
+    const before = auditCount(core)
+    const forged = 'better-auth.session_token=made-up.value; better-auth.two_factor=made-up.value'
+    for (const cookie of [undefined, forged]) {
+      const opts = { address, ...(cookie ? { cookie } : {}) }
+      expect((await auth.handler(post('/sign-out', {}, opts))).status).toBeLessThan(500)
+      expect((await auth.handler(post('/two-factor/enable', { password: PASSWORD }, opts))).status).toBe(401)
+      expect((await auth.handler(post('/change-password', { currentPassword: PASSWORD, newPassword: NEW_PASSWORD }, opts))).status).toBe(401)
+      expect((await auth.handler(post('/two-factor/verify-totp', { code: '123456' }, opts))).status).toBe(401)
+      expect((await auth.handler(post('/two-factor/verify-backup-code', { code: 'abcde-fghij' }, opts))).status).toBe(401)
+      expect((await auth.handler(post('/two-factor/verify-totp', { code: '123456', trustDevice: true }, opts))).status).toBe(400)
+    }
+    expect(auditCount(core)).toBe(before)
+  })
+
+  it('writes the entries it can attribute, with the second factor used, and never a code, a password or a cookie', async () => {
+    const core = webAppCore()
+    await createOwner(core)
+    const auth = getAuth(core)!
+    const address = '192.0.2.51'
+    const first = cookiesOf(await signIn(auth, address))
+    const wrongEnable = await auth.handler(post('/two-factor/enable', { password: WRONG_PASSWORD }, { cookie: first, address }))
+    expect(wrongEnable.status).toBe(400)
+    const enabled = await auth.handler(post('/two-factor/enable', { password: PASSWORD }, { cookie: first, address }))
+    const { totpURI: uri, backupCodes } = await enabled.json() as { totpURI: string; backupCodes: string[] }
+    expect(listAudit(core, { action: 'owner.totp_start' }).map(e => e.result)).toEqual(['ok', 'refused'])
+    expect(listAudit(core, { action: 'owner.totp_enrol' })).toEqual([])
+
+    const enrolCode = totp(uri)
+    const enrolled = await auth.handler(post('/two-factor/verify-totp', { code: enrolCode }, { cookie: first, address }))
+    expect(enrolled.status).toBe(200)
+    const session = jar(first, enrolled)
+    expect(listAudit(core, { action: 'owner.totp_enrol' })).toEqual([expect.objectContaining({ result: 'ok', actor: expect.objectContaining({ name: EMAIL }), clientAddress: address })])
+
+    const wrongChange = await auth.handler(post('/change-password', { currentPassword: WRONG_PASSWORD, newPassword: NEW_PASSWORD }, { cookie: session, address }))
+    expect(wrongChange.status).toBe(400)
+    expect(listAudit(core, { action: 'owner.password_change' })).toEqual([expect.objectContaining({ result: 'refused', actor: expect.objectContaining({ name: EMAIL }) })])
+
+    const byCode = cookiesOf(await signIn(auth, address))
+    expect((await auth.handler(post('/two-factor/verify-totp', { code: totp(uri, Date.now() - 10 * 60_000) }, { cookie: byCode, address }))).status).toBe(401)
+    const signedInByCode = await auth.handler(post('/two-factor/verify-totp', { code: totp(uri) }, { cookie: byCode, address }))
+    expect(signedInByCode.status).toBe(200)
+    const byBackup = cookiesOf(await signIn(auth, '192.0.2.52'))
+    const signedInByBackup = await auth.handler(post('/two-factor/verify-backup-code', { code: backupCodes[0] }, { cookie: byBackup, address: '192.0.2.52' }))
+    expect(signedInByBackup.status).toBe(200)
+    expect(listAudit(core, { action: 'owner.totp' }).map(e => [e.result, e.detail])).toEqual([
+      ['ok', { method: 'backup_code' }],
+      ['ok', { method: 'totp' }],
+      ['refused', { method: 'totp' }],
+    ])
+
+    const out = await auth.handler(post('/sign-out', {}, { cookie: jar(byBackup, signedInByBackup), address }))
+    expect(out.status).toBe(200)
+    expect(listAudit(core, { action: 'owner.sign_out' })).toEqual([expect.objectContaining({ result: 'ok', actor: expect.objectContaining({ name: EMAIL }) })])
+
+    const rows = JSON.stringify(core.db.$client.prepare('select * from audit').all())
+    const cookieValues = [first, session, byCode, byBackup, jar(byCode, signedInByCode)].flatMap(c => c.split('; ').map(pair => pair.slice(pair.indexOf('=') + 1)))
+    for (const secret of [PASSWORD, WRONG_PASSWORD, NEW_PASSWORD, enrolCode, ...backupCodes, ...cookieValues]) expect(rows).not.toContain(secret)
   })
 })
 
