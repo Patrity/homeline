@@ -1,7 +1,7 @@
-import { eq, or } from 'drizzle-orm'
+import { eq, or, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recordAudit } from '../audit/audit'
-import { callerRecipients, callers } from '../db/schema'
+import { callerRecipients, callers, events } from '../db/schema'
 import { newId } from '../ids'
 import { normaliseAddress, recipientKey } from '../addresses'
 import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission, type Recipient } from '../types'
@@ -50,7 +50,13 @@ function toCaller(row: CallerRow, recipientRows: { kind: 'address' | 'group'; va
     revokedAt: row.revokedAt === null ? null : new Date(row.revokedAt),
     createdAt: new Date(row.createdAt),
     lastUsedAt: row.lastUsedAt === null ? null : new Date(row.lastUsedAt),
+    eventsCursor: row.eventsCursor,
   }
+}
+
+/** The highest `seq` in the event log, 0 when it is empty: where a caller newly granted `events` starts. */
+function endOfLog(core: Core): number {
+  return core.db.select({ seq: sql<number | null>`max(${events.seq})` }).from(events).get()?.seq ?? 0
 }
 
 function load(core: Core, where: ReturnType<typeof eq> | ReturnType<typeof or>): Caller | null {
@@ -102,7 +108,7 @@ function validate(state: CallerState): Recipient[] {
   return [...seen.values()]
 }
 
-type CallerState = Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt'>
+type CallerState = Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt' | 'eventsCursor'>
 
 /**
  * What a caller can do, for the audit entry of the change that made it so. It never holds the key, its hash,
@@ -166,6 +172,7 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
         prefix: state.prefix,
         expiresAt: state.expiresAt?.getTime() ?? null,
         createdAt: core.clock().getTime(),
+        eventsCursor: state.permissions.has('events') ? endOfLog(core) : 0,
       }).run()
       writeRecipients(core, id, recipients)
       recordAudit(core, { actor: { kind: 'system' }, action: 'caller.create', result: 'ok', detail: { callerId: id, name: state.name, kind: state.kind, ...grantDetail(state, recipients) } })
@@ -203,6 +210,8 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
       maxLength: state.maxLength,
       prefix: state.prefix,
       expiresAt: state.expiresAt?.getTime() ?? null,
+      // Granting `events` starts the caller at the end of the log; a caller that already held it keeps its cursor.
+      ...(state.permissions.has('events') && !current.permissions.has('events') ? { eventsCursor: endOfLog(core) } : {}),
     }).where(eq(callers.id, id)).run()
     writeRecipients(core, id, recipients)
     recordAudit(core, { actor: { kind: 'system' }, action: 'caller.update', result: 'ok', detail: { callerId: id, name: current.name, ...grantDetail(state, recipients), changed } })

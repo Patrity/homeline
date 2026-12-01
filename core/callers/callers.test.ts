@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { listAudit } from '../audit/audit'
+import type { FakeBackend } from '../backend/fake'
+import { readEvents } from '../events/read'
+import { ingest } from '../inbound/ingest'
 import { createTestCore, person, stranger } from '../testing'
 import { authenticateKey, createCaller, getCaller, getCallerByName, listCallers, revokeCaller, updateCaller } from './callers'
 import { hashKey, KEY_PREFIX } from './keys'
@@ -141,5 +144,43 @@ describe('callers', () => {
     core.clock = realClock
     expect(getCaller(core, caller.id)).toMatchObject({ dailyCap: 30, recipients: [person] })
     expect(listAudit(core).map(e => e.action)).toEqual(['caller.create'])
+  })
+})
+
+describe('callers: events cursor at grant', () => {
+  function withThreeEvents() {
+    const core = createTestCore()
+    const fake = core.backend as FakeBackend
+    for (const text of ['one', 'two', 'three']) ingest(core, fake.receive({ from: person.address, text }))
+    return { core, fake }
+  }
+  it('a caller created with events starts at the current end of the log', async () => {
+    const { core } = withThreeEvents()
+    const { caller } = createCaller(core, { kind: 'key', name: 'listener', permissions: ['events'], recipients: [person] })
+    expect(caller.eventsCursor).toBe(3)
+    const r = await readEvents(core, caller, {})
+    expect(r).toMatchObject({ ok: true, events: [], nextAfter: 3 })
+  })
+  it('a caller created without events, then granted it, starts at the end of the log at the grant', async () => {
+    const { core, fake } = withThreeEvents()
+    const { caller } = createCaller(core, { kind: 'key', name: 'listener', permissions: ['read'], recipients: [person] })
+    expect(caller.eventsCursor).toBe(0)
+    ingest(core, fake.receive({ from: person.address, text: 'four' }))
+    const granted = updateCaller(core, caller.id, { permissions: ['read', 'events'] })
+    expect(granted.eventsCursor).toBe(4)
+    expect(await readEvents(core, granted, {})).toMatchObject({ ok: true, events: [], nextAfter: 4 })
+  })
+  it('a caller created with events on an empty log starts at 0', () => {
+    const core = createTestCore()
+    expect(createCaller(core, { kind: 'key', name: 'listener', permissions: ['events'], recipients: [person] }).caller.eventsCursor).toBe(0)
+  })
+  it('changing another field of a caller that already holds events does not move its cursor', async () => {
+    const { core, fake } = withThreeEvents()
+    const { caller } = createCaller(core, { kind: 'key', name: 'listener', permissions: ['events'], recipients: [person] })
+    ingest(core, fake.receive({ from: person.address, text: 'four' }))
+    const updated = updateCaller(core, caller.id, { dailyCap: 10, permissions: ['events', 'read'] })
+    expect(updated.eventsCursor).toBe(3)
+    const r = await readEvents(core, updated, {})
+    expect(r).toMatchObject({ ok: true, events: [expect.objectContaining({ text: 'four' })], nextAfter: 4 })
   })
 })

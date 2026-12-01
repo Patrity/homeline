@@ -20,6 +20,8 @@ export interface Caller {
   revokedAt: Date | null
   createdAt: Date
   lastUsedAt: Date | null
+  /** The highest event `seq` this caller has acknowledged. */
+  eventsCursor: number
 }
 
 export type MessageStatus = 'queued' | 'sent' | 'delivered' | 'failed'

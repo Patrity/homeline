@@ -11,7 +11,7 @@ export type Actor =
 
 export interface AuditInput {
   actor: Actor
-  action: 'message.send' | 'message.replay' | 'message.failed' | 'message.corrected' | 'message.read' | 'me.read' | 'caller.create' | 'caller.update' | 'caller.revoke'
+  action: 'message.send' | 'message.replay' | 'message.failed' | 'message.corrected' | 'message.read' | 'me.read' | 'caller.create' | 'caller.update' | 'caller.revoke' | 'events.read'
   result: 'ok' | 'refused' | 'error'
   reason?: string
   to?: Recipient
