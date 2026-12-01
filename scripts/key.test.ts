@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { listAudit } from '../core/audit/audit'
 import { authenticateKey, getCallerByName } from '../core/callers/callers'
 import { loadConfig } from '../core/config'
 import { createCore } from '../core/index'
@@ -43,6 +44,20 @@ describe('key command', () => {
     const core = createCore({ config: loadConfig({ HOMELINE_DATA_DIR: dir, HOMELINE_BACKEND: 'fake' }) })
     try {
       expect(authenticateKey(core, key)?.name).toBe('alerts')
+    } finally {
+      core.db.$client.close()
+    }
+  })
+  // The terminal command is not the owner's web session: its changes are recorded as the system's, one entry each.
+  it('records its changes with the system as the actor', () => {
+    run(['create', 'alerts', '--may', 'send', '--to', '+15555550100'])
+    run(['set', 'alerts', '--per-day', '10'])
+    run(['revoke', 'alerts'])
+    const core = createCore({ config: loadConfig({ HOMELINE_DATA_DIR: dir, HOMELINE_BACKEND: 'fake' }) })
+    try {
+      expect(listAudit(core).map(e => [e.action, e.actor])).toEqual([
+        ['caller.revoke', { kind: 'system' }], ['caller.update', { kind: 'system' }], ['caller.create', { kind: 'system' }],
+      ])
     } finally {
       core.db.$client.close()
     }

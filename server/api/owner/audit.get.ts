@@ -57,9 +57,12 @@ export default defineOwnerHandler((event, owner, core) => {
   }
   const nextBefore = found.length > limit ? page[page.length - 1]!.at.getTime() : null
 
-  recordAudit(core, {
-    actor: ownerActor(owner), action: 'owner.audit_read', result: 'ok', clientAddress: event.context.clientAddress ?? null,
-    detail: { count: page.length },
-  })
+  // The first page records that the owner read the log; paging further does not, so reading cannot grow the log.
+  if (before === undefined) {
+    recordAudit(core, {
+      actor: ownerActor(owner), action: 'owner.audit_read', result: 'ok', clientAddress: event.context.clientAddress ?? null,
+      detail: { count: page.length },
+    })
+  }
   return { entries: page.map(serialiseEntry), next_before: nextBefore }
 })

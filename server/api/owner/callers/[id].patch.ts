@@ -1,4 +1,3 @@
-import { recordAudit } from '../../../../core/audit/audit'
 import { listCallers, updateCaller } from '../../../../core/callers/callers'
 import { callerFailure, defineOwnerHandler, ownerActor, parseCallerFields, serialiseCaller } from '../../../utils/owner'
 import { errorBody, readJsonObject } from '../../../utils/respond'
@@ -16,11 +15,8 @@ export default defineOwnerHandler(async (event, owner, core) => {
     return errorBody('invalid', parsed.message)
   }
   try {
-    const caller = updateCaller(core, id, parsed.fields)
-    recordAudit(core, {
-      actor: ownerActor(owner), action: 'caller.update', result: 'ok', clientAddress: event.context.clientAddress ?? null,
-      detail: { callerId: caller.id, name: caller.name, changed: Object.keys(body.value) },
-    })
+    // The core writes the one audit entry for the change, with the owner as its actor; it refuses a revoked key.
+    const caller = updateCaller(core, id, parsed.fields, { actor: ownerActor(owner), clientAddress: event.context.clientAddress ?? null })
     return { caller: serialiseCaller(core, caller, listCallers(core)) }
   }
   catch (error) {

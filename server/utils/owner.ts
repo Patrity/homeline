@@ -167,7 +167,7 @@ export function callerFailure(event: H3Event, core: Core, owner: OwnerSession, a
     clientAddress: event.context.clientAddress ?? null,
     ...(callerId !== undefined ? { detail: { callerId } } : {}),
   })
-  setResponseStatus(event, error.code === 'name_taken' ? 409 : error.code === 'not_found' ? 404 : 400)
+  setResponseStatus(event, error.code === 'name_taken' || error.code === 'revoked' ? 409 : error.code === 'not_found' ? 404 : 400)
   // CallerError's message is "<code>: <text>"; the code travels on its own.
   return errorBody(error.code, error.message.slice(error.code.length + 2))
 }

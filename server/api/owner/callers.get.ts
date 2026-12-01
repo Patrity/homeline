@@ -1,8 +1,4 @@
-import { recordAudit } from '../../../core/audit/audit'
-import { defineOwnerHandler, ownerActor, serialiseAllCallers } from '../../utils/owner'
+import { defineOwnerHandler, serialiseAllCallers } from '../../utils/owner'
 
-export default defineOwnerHandler((event, owner, core) => {
-  const callers = serialiseAllCallers(core)
-  recordAudit(core, { actor: ownerActor(owner), action: 'owner.callers_read', result: 'ok', clientAddress: event.context.clientAddress ?? null, detail: { count: callers.length } })
-  return { callers }
-})
+// Reading the list is not recorded: the audit log holds what was done, and the page reads the list on every visit.
+export default defineOwnerHandler((_event, _owner, core) => ({ callers: serialiseAllCallers(core) }))

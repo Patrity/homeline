@@ -1,6 +1,6 @@
 import { eq, or } from 'drizzle-orm'
 import type { Core } from '../index'
-import { recordAudit } from '../audit/audit'
+import { recordAudit, type Actor } from '../audit/audit'
 import { callerRecipients, callers } from '../db/schema'
 import { endOfLog } from '../events/log'
 import { newId } from '../ids'
@@ -20,7 +20,17 @@ export interface CallerInput {
   expiresAt?: Date | null
 }
 
-type ErrorCode = 'name_taken' | 'invalid' | 'anyone_read_and_send' | 'anyone_oauth' | 'not_found'
+type ErrorCode = 'name_taken' | 'invalid' | 'anyone_read_and_send' | 'anyone_oauth' | 'not_found' | 'revoked'
+
+/** Who made a change, for its audit entry: the owner from the web app. Without it the entry names the system (the key command). */
+export interface ChangedBy {
+  actor?: Actor
+  clientAddress?: string | null
+}
+
+function changedBy(by: ChangedBy | undefined): { actor: Actor; clientAddress?: string | null } {
+  return { actor: by?.actor ?? { kind: 'system' }, ...(by?.clientAddress != null ? { clientAddress: by.clientAddress } : {}) }
+}
 
 export class CallerError extends Error {
   constructor(public code: ErrorCode, message: string) {
@@ -135,9 +145,9 @@ function isUnique(error: unknown): boolean {
   return /UNIQUE/i.test(e.cause?.message ?? e.message ?? '')
 }
 
-export function createCaller(core: Core, input: CallerInput & { kind: 'key' }): { caller: Caller; key: string }
-export function createCaller(core: Core, input: CallerInput & { kind: 'oauth' }): { caller: Caller; key: null }
-export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'oauth' }): { caller: Caller; key: string | null } {
+export function createCaller(core: Core, input: CallerInput & { kind: 'key' }, by?: ChangedBy): { caller: Caller; key: string }
+export function createCaller(core: Core, input: CallerInput & { kind: 'oauth' }, by?: ChangedBy): { caller: Caller; key: null }
+export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'oauth' }, by?: ChangedBy): { caller: Caller; key: string | null } {
   const state = {
     name: input.name,
     kind: input.kind,
@@ -171,7 +181,7 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
         eventsCursor: state.permissions.has('events') ? endOfLog(core) : 0,
       }).run()
       writeRecipients(core, id, recipients)
-      recordAudit(core, { actor: { kind: 'system' }, action: 'caller.create', result: 'ok', detail: { callerId: id, name: state.name, kind: state.kind, ...grantDetail(state, recipients) } })
+      recordAudit(core, { ...changedBy(by), action: 'caller.create', result: 'ok', detail: { callerId: id, name: state.name, kind: state.kind, ...grantDetail(state, recipients) } })
     })
   } catch (error) {
     if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
@@ -180,9 +190,11 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
   return { caller: load(core, eq(callers.id, id))!, key }
 }
 
-export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerInput, 'name'>>): Caller {
+export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerInput, 'name'>>, by?: ChangedBy): Caller {
   const current = load(core, eq(callers.id, id))
   if (!current) throw new CallerError('not_found', 'no such caller')
+  // A revoked caller is ended; a change would only suggest it can be used again.
+  if (current.revokedAt !== null) throw new CallerError('revoked', 'this caller is revoked and cannot be changed')
   const state = {
     name: current.name,
     kind: current.kind,
@@ -210,18 +222,18 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
       ...(state.permissions.has('events') && !current.permissions.has('events') ? { eventsCursor: endOfLog(core) } : {}),
     }).where(eq(callers.id, id)).run()
     writeRecipients(core, id, recipients)
-    recordAudit(core, { actor: { kind: 'system' }, action: 'caller.update', result: 'ok', detail: { callerId: id, name: current.name, ...grantDetail(state, recipients), changed } })
+    recordAudit(core, { ...changedBy(by), action: 'caller.update', result: 'ok', detail: { callerId: id, name: current.name, ...grantDetail(state, recipients), changed } })
   })
   return load(core, eq(callers.id, id))!
 }
 
-export function revokeCaller(core: Core, id: string): Caller {
+export function revokeCaller(core: Core, id: string, by?: ChangedBy): Caller {
   const current = load(core, eq(callers.id, id))
   if (!current) throw new CallerError('not_found', 'no such caller')
   if (current.revokedAt === null) {
     core.db.transaction(() => {
         core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
-        recordAudit(core, { actor: { kind: 'system' }, action: 'caller.revoke', result: 'ok', detail: { callerId: id, name: current.name } })
+        recordAudit(core, { ...changedBy(by), action: 'caller.revoke', result: 'ok', detail: { callerId: id, name: current.name } })
     })
   }
   return load(core, eq(callers.id, id))!

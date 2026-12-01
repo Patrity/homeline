@@ -122,6 +122,39 @@ describe('callers', () => {
     expect(log).not.toContain('[alerts]')
     expect(log).not.toContain(person.address)
   })
+  // A change has one audit entry, naming who made it: the owner when the change came from the web app, the system
+  // (the key command) when no actor is given.
+  it('records the actor and client address it is given, and the system when it is given none', () => {
+    const core = createTestCore()
+    const owner = { kind: 'owner' as const, id: 'usr_1', name: 'owner@example.com' }
+    const by = { actor: owner, clientAddress: '192.0.2.10' }
+    const { caller } = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }, by)
+    updateCaller(core, caller.id, { dailyCap: 10 }, by)
+    revokeCaller(core, caller.id, by)
+    const entries = listAudit(core)
+    expect(entries.map(e => [e.action, e.actor, e.clientAddress])).toEqual([
+      ['caller.revoke', owner, '192.0.2.10'],
+      ['caller.update', owner, '192.0.2.10'],
+      ['caller.create', owner, '192.0.2.10'],
+    ])
+    expect(entries[1]!.detail).toMatchObject({ callerId: caller.id, permissions: ['send'], recipientCount: 1, dailyCap: 10, changed: ['dailyCap'] })
+    expect(entries[2]!.detail).toMatchObject({ callerId: caller.id, name: 'alerts', permissions: ['send'], recipientCount: 1 })
+
+    const { caller: other } = createCaller(core, { kind: 'key', name: 'other' })
+    updateCaller(core, other.id, { dailyCap: 5 })
+    revokeCaller(core, other.id)
+    expect(listAudit(core).slice(0, 3).map(e => [e.actor, e.clientAddress])).toEqual([[{ kind: 'system' }, undefined], [{ kind: 'system' }, undefined], [{ kind: 'system' }, undefined]])
+  })
+  // A revoked key is ended; changing its limits would only suggest it can be used again.
+  it('refuses to change a revoked caller, and writes no entry', () => {
+    const core = createTestCore()
+    const { caller } = createCaller(core, { kind: 'key', name: 'alerts', dailyCap: 30 })
+    revokeCaller(core, caller.id)
+    const before = listAudit(core).length
+    expect(() => updateCaller(core, caller.id, { dailyCap: 5 })).toThrow(expect.objectContaining({ code: 'revoked' }))
+    expect(getCaller(core, caller.id)).toMatchObject({ dailyCap: 30 })
+    expect(listAudit(core)).toHaveLength(before)
+  })
   // A caller change and its audit entry are one unit: if the audit write fails, nothing stays behind.
   it('leaves no caller, recipients or audit entry when the audit write fails on create', () => {
     const core = createTestCore()

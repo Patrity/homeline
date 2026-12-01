@@ -200,12 +200,26 @@ describe('the owner routes', async () => {
     expect(shares['alerts']).toEqual([])
   })
 
+  it('lists the keys and answers status without writing to the audit log', async () => {
+    const before = auditRows()
+    expect((await owner('GET', '/api/owner/callers')).status).toBe(200)
+    expect((await owner('GET', '/api/owner/status')).status).toBe(200)
+    expect(auditRows()).toBe(before)
+  })
+
   it('revoke makes the key answer 401', async () => {
     const res = await owner('POST', `/api/owner/callers/${createdId}/revoke`)
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({ caller: { id: createdId, revoked_at: expect.any(String) } })
     const me = await fetch('/api/v1/me', { headers: { authorization: `Bearer ${createdKey}` } })
     expect(me.status).toBe(401)
+  })
+
+  // The page prevents it; the API must refuse it too.
+  it('refuses a change to a revoked key with 409 revoked', async () => {
+    const res = await owner('PATCH', `/api/owner/callers/${createdId}`, { daily_cap: 5 })
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual({ error: { code: 'revoked', message: expect.any(String) } })
   })
 
   it('shows the owner\'s changes in the audit log with the owner as the actor, newest first', async () => {
@@ -216,14 +230,23 @@ describe('the owner routes', async () => {
     expect(byOwner.map(e => [e.action, e.result])).toEqual(expect.arrayContaining([
       ['caller.revoke', 'ok'], ['caller.update', 'ok'], ['caller.create', 'ok'], ['caller.create', 'refused'],
     ]))
-    const created = byOwner.find(e => e.action === 'caller.create' && e.result === 'ok')!
+    // One entry per change, written by the core with the owner as its actor: none by the system for the same change.
+    const forAlerts = entries.filter(e => e.action.startsWith('caller.') && e.result === 'ok' && e.detail?.callerId === createdId)
+    expect(forAlerts.map(e => [e.action, e.actor.kind])).toEqual([
+      ['caller.revoke', 'owner'], ['caller.update', 'owner'], ['caller.update', 'owner'], ['caller.create', 'owner'],
+    ])
+    const created = byOwner.find(e => e.action === 'caller.create' && e.result === 'ok' && e.detail?.callerId === createdId)!
     expect(created.actor).toMatchObject({ kind: 'owner', name: EMAIL })
     expect(created.actor.id).toEqual(expect.any(String))
-    expect(created.detail).toEqual({ callerId: createdId, name: 'alerts' })
+    expect(created.detail).toMatchObject({ callerId: createdId, name: 'alerts', kind: 'key', permissions: ['send'], recipientCount: 2, ratePerMinute: 7, hasPrefix: true })
     expect(created.client_address).toEqual(expect.any(String))
+    const updated = forAlerts.find(e => e.action === 'caller.update')!
+    expect(updated.detail).toMatchObject({ callerId: createdId, changed: ['expiresAt'], dailyCap: 99 })
+    expect(updated.client_address).toEqual(expect.any(String))
     const times = entries.map(e => e.at)
     expect([...times].sort().reverse()).toEqual(times)
-    expect(entries.map(e => e.action)).toContain('owner.callers_read')
+    expect(entries.map(e => e.action)).not.toContain('owner.callers_read')
+    expect(entries.map(e => e.action)).not.toContain('owner.status_read')
   })
 
   it('filters the audit log by caller and by action, and shows what a caller asked to send', async () => {
@@ -238,8 +261,8 @@ describe('the owner routes', async () => {
     const byAction = await owner('GET', '/api/owner/audit?action=caller.revoke')
     const revokes = (await byAction.json() as { entries: { action: string; result: string; actor: { kind: string } }[] }).entries
     expect(revokes.every(e => e.action === 'caller.revoke')).toBe(true)
-    // The core records the change (as the system); the route records who asked (the owner), and the refused revoke of an id that is not there.
-    expect(revokes.map(e => [e.actor.kind, e.result]).sort()).toEqual([['owner', 'ok'], ['owner', 'refused'], ['system', 'ok']])
+    // The revoke, recorded once with the owner as its actor, and the refused revoke of an id that is not there.
+    expect(revokes.map(e => [e.actor.kind, e.result]).sort()).toEqual([['owner', 'ok'], ['owner', 'refused']])
   })
 
   it('pages the audit log newest first, with next_before until the end', async () => {
@@ -258,6 +281,16 @@ describe('the owner routes', async () => {
     // The pages of this walk start after the reads that the walk itself records, so each id appears once and in order.
     expect(new Set(seen).size).toBe(seen.length)
     expect(seen.length).toBeGreaterThanOrEqual(all.length - 1)
+  })
+
+  it('records reading the audit log for the first page only, not for paging', async () => {
+    const first = auditRows()
+    const page = await (await owner('GET', '/api/owner/audit?limit=2')).json() as { next_before: number | null }
+    expect(auditRows()).toBe(first + 1)
+    expect(page.next_before).toEqual(expect.any(Number))
+    expect((await owner('GET', `/api/owner/audit?limit=2&before=${page.next_before}`)).status).toBe(200)
+    expect((await owner('GET', `/api/owner/audit?limit=2&before=${page.next_before}&action=caller.create`)).status).toBe(200)
+    expect(auditRows()).toBe(first + 1)
   })
 
   it.each([
@@ -311,6 +344,10 @@ describe('the owner routes', async () => {
     expect(res.headers.get('content-type') ?? '').toContain('application/json')
     expect(res.status).toBeLessThan(500)
   })
+
+  function auditRows(): number {
+    return (db.$client.prepare('select count(*) as n from audit').get() as { n: number }).n
+  }
 
   async function makeSender() {
     const res = await owner('POST', '/api/owner/callers', { name: 'filtered', permissions: ['send'], recipients: ['+15555550100'] })

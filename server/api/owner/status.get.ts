@@ -1,14 +1,13 @@
-import { recordAudit } from '../../../core/audit/audit'
 import { serviceStatus } from '../../../core/owner/status'
-import { defineOwnerHandler, ownerActor } from '../../utils/owner'
+import { defineOwnerHandler } from '../../utils/owner'
 
 const iso = (d: Date | null) => d ? d.toISOString() : null
 
-export default defineOwnerHandler(async (event, owner, core) => {
+// Reading the status is not recorded: the page reads it on every visit.
+export default defineOwnerHandler(async (_event, _owner, core) => {
   // A check no older than 30 seconds is reused; the health check never throws.
   await core.health.check()
   const s = serviceStatus(core)
-  recordAudit(core, { actor: ownerActor(owner), action: 'owner.status_read', result: 'ok', clientAddress: event.context.clientAddress ?? null })
   return {
     backend: {
       state: s.backend.state,
