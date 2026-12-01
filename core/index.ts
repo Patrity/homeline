@@ -3,6 +3,7 @@ import type { Config } from './config'
 import type { Clock } from './clock'
 import type { Backend } from './backend/types'
 import { createFakeBackend } from './backend/fake'
+import { createBlueBubblesBackend } from './backend/bluebubbles/client'
 import { createHealth, type Health } from './backend/health'
 
 export interface Core {
@@ -25,7 +26,7 @@ export function createCore(opts: { config: Config; db?: Db; clock?: Clock; backe
   let backend = opts.backend
   if (!backend) {
     if (opts.config.backend === 'fake') backend = createFakeBackend(clock)
-    else throw new Error('the BlueBubbles backend arrives in Task 10')
+    else backend = createBlueBubblesBackend({ url: opts.config.blueBubblesUrl, password: opts.config.blueBubblesPassword })
   }
   return {
     config: opts.config,

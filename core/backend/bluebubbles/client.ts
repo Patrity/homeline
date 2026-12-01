@@ -1,0 +1,149 @@
+import type { Recipient } from '../../types'
+import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from '../types'
+
+export interface BlueBubblesOptions {
+  url: string
+  password: string
+  fetchImpl?: typeof fetch
+  /** Per-request timeout. Must stay well inside the 30 s the Backend interface allows. */
+  timeoutMs?: number
+}
+
+/** The BlueBubbles chat identifier for a recipient: 'iMessage;-;<address>' for an address, 'iMessage;+;<chatId>' for a group. */
+export function chatGuidFor(r: Recipient): string {
+  return r.kind === 'address' ? `iMessage;-;${r.address}` : `iMessage;+;${r.chatId}`
+}
+
+/** Error codes that mean the request never reached the server. Anything else is treated as possibly delivered. */
+const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNABORTED', 'ERR_INVALID_URL'])
+
+const MAX_ERROR = 300
+
+type Envelope = { status?: unknown; message?: unknown; data?: unknown; error?: { message?: unknown } }
+
+function clip(s: string): string {
+  return s.length > MAX_ERROR ? s.slice(0, MAX_ERROR) : s
+}
+
+/** The server's own words for a failure, never anything we sent. */
+function serverMessage(env: Envelope | null): string | null {
+  const m = typeof env?.error?.message === 'string' ? env.error.message : typeof env?.message === 'string' ? env.message : null
+  return m ? clip(m) : null
+}
+
+function errorCode(e: unknown): string | null {
+  const cause = (e as { cause?: { code?: unknown } } | null)?.cause
+  if (typeof cause?.code === 'string') return cause.code
+  const own = (e as { code?: unknown } | null)?.code
+  return typeof own === 'string' ? own : null
+}
+
+function isTimeout(e: unknown): boolean {
+  const name = (e as { name?: unknown } | null)?.name
+  return name === 'TimeoutError' || name === 'AbortError'
+}
+
+/** Describes a network failure by its code only: the raw message can quote the URL, which carries the password. */
+function describeNetworkError(e: unknown): string {
+  if (isTimeout(e)) return 'network: timeout'
+  return `network: ${errorCode(e) ?? 'unknown'}`
+}
+
+async function readEnvelope(res: Response): Promise<Envelope | null> {
+  try {
+    const body: unknown = JSON.parse(await res.text())
+    return body && typeof body === 'object' && !Array.isArray(body) ? (body as Envelope) : null
+  } catch {
+    return null
+  }
+}
+
+export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
+  const fetchImpl = opts.fetchImpl ?? fetch
+  const timeoutMs = opts.timeoutMs ?? 15_000
+  const base = opts.url.replace(/\/+$/, '')
+
+  function request(method: 'GET' | 'POST', path: string, query: Record<string, string> = {}, body?: unknown): Promise<Response> {
+    const params = new URLSearchParams({ ...query, password: opts.password })
+    return fetchImpl(`${base}/api/v1${path}?${params}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  }
+
+  /** For calls that throw BackendUnavailable on any failure. */
+  async function call(method: 'GET', path: string, query?: Record<string, string>): Promise<{ res: Response; env: Envelope | null }> {
+    let res: Response
+    try {
+      res = await request(method, path, query)
+    } catch (e) {
+      throw new BackendUnavailable(`BlueBubbles unreachable (${describeNetworkError(e)})`)
+    }
+    return { res, env: await readEnvelope(res) }
+  }
+
+  return {
+    async info(): Promise<BackendInfo> {
+      const { res, env } = await call('GET', '/server/info')
+      if (!res.ok) throw new BackendUnavailable(clip(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      const d = env?.data as Record<string, unknown> | undefined
+      if (!d || typeof d.server_version !== 'string' || typeof d.private_api !== 'boolean' || typeof d.helper_connected !== 'boolean') {
+        throw new BackendUnavailable('BlueBubbles answered something that is not server info')
+      }
+      return {
+        version: d.server_version,
+        privateApi: d.private_api,
+        helperConnected: d.helper_connected,
+        identity: typeof d.detected_imessage === 'string' ? d.detected_imessage : null,
+      }
+    },
+
+    async sendText({ to, text, tempId }): Promise<SendOutcome> {
+      let res: Response
+      try {
+        res = await request('POST', '/message/text', {}, { chatGuid: chatGuidFor(to), tempGuid: tempId, message: text, method: 'private-api' })
+      } catch (e) {
+        const error = describeNetworkError(e)
+        if (isTimeout(e)) return { kind: 'ambiguous', error }
+        const code = errorCode(e)
+        return code && NEVER_SENT.has(code) ? { kind: 'retryable', error } : { kind: 'ambiguous', error }
+      }
+      const env = await readEnvelope(res)
+      const status = res.status
+      if (status >= 200 && status < 300) {
+        const guid = (env?.data as { guid?: unknown } | undefined)?.guid
+        if (typeof guid === 'string' && guid) return { kind: 'accepted', guid }
+        return { kind: 'ambiguous', error: `HTTP ${status} without a message guid` }
+      }
+      const reason = serverMessage(env)
+      const error = clip(`HTTP ${status}${reason ? `: ${reason}` : ''}`)
+      if (status === 401 || status === 403) return { kind: 'retryable', error: 'backend_auth' }
+      if (status >= 500 || status === 408 || status === 429) return { kind: 'retryable', error }
+      return { kind: 'final', error }
+    },
+
+    async findOwnMessage({ to, text, since, exclude }): Promise<string | null> {
+      const chat = encodeURIComponent(chatGuidFor(to))
+      const { res, env } = await call('GET', `/chat/${chat}/message`, { after: String(since.getTime()), sort: 'DESC', limit: '50' })
+      if (res.status === 404) return null
+      if (!res.ok) throw new BackendUnavailable(clip(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      if (!env || !Array.isArray(env.data)) throw new BackendUnavailable('BlueBubbles answered something that is not a message list')
+      const skip = new Set(exclude ?? [])
+      for (const m of env.data as Array<Record<string, unknown>>) {
+        if (
+          m?.isFromMe === true &&
+          m.text === text &&
+          typeof m.guid === 'string' &&
+          typeof m.dateCreated === 'number' &&
+          m.dateCreated >= since.getTime() &&
+          !skip.has(m.guid)
+        ) {
+          return m.guid
+        }
+      }
+      return null
+    },
+  }
+}

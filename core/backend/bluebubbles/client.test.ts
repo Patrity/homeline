@@ -1,0 +1,144 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it } from 'vitest'
+import { BackendUnavailable } from '../types'
+import { person } from '../../testing'
+import { chatGuidFor, createBlueBubblesBackend } from './client'
+
+const fixture = (name: string) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), 'utf8'))
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+type Scripted = Response | (() => Response)
+interface Recorded { url: string; method: string; headers: Headers; body: string }
+
+function stub(script: Scripted[]) {
+  const requests: Recorded[] = []
+  let i = 0
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    requests.push({
+      url: String(input),
+      method: init?.method ?? 'GET',
+      headers: new Headers(init?.headers),
+      body: typeof init?.body === 'string' ? init.body : '',
+    })
+    const next = script[i++]
+    if (!next) throw new Error('unexpected request')
+    return typeof next === 'function' ? next() : next
+  }) as typeof fetch
+  const backend = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234', password: 'secret', fetchImpl })
+  return { backend, requests }
+}
+
+const netError = (code?: string) => () => {
+  throw Object.assign(new TypeError('fetch failed'), code ? { cause: { code } } : {})
+}
+
+describe('BlueBubbles backend', () => {
+  it('puts the password in the query and nowhere else', async () => {
+    const { backend, requests } = stub([json(200, fixture('server-info'))])
+    await backend.info()
+    expect(new URL(requests[0].url).searchParams.get('password')).toBe('secret')
+    expect(JSON.stringify([...requests[0].headers])).not.toContain('secret')
+  })
+  it('reads server info', async () => {
+    const { backend } = stub([json(200, fixture('server-info'))])
+    expect(await backend.info()).toEqual({ version: '1.9.12', privateApi: true, helperConnected: true, identity: 'agent@example.com' })
+  })
+  it('sends through the private API to the direct chat', async () => {
+    const { backend, requests } = stub([json(200, fixture('send-text-ok'))])
+    const out = await backend.sendText({ to: person, text: 'hello', tempId: 't-1' })
+    expect(out).toEqual({ kind: 'accepted', guid: '00000000-0000-4000-8000-000000000001' })
+    expect(requests[0].method).toBe('POST')
+    expect(JSON.parse(requests[0].body)).toEqual({ chatGuid: 'iMessage;-;+15555550100', tempGuid: 't-1', message: 'hello', method: 'private-api' })
+  })
+  it('builds chat identifiers for an address and for a group exactly as given', () => {
+    expect(chatGuidFor(person)).toBe('iMessage;-;+15555550100')
+    expect(chatGuidFor({ kind: 'group', chatId: 'chat123456' })).toBe('iMessage;+;chat123456')
+  })
+  it('encodes the chat identifier in a path', async () => {
+    const { backend, requests } = stub([json(200, fixture('chat-messages'))])
+    await backend.findOwnMessage({ to: person, text: 'hello', since: new Date(0) })
+    expect(requests[0].url).toContain('/api/v1/chat/iMessage%3B-%3B%2B15555550100/message')
+  })
+
+  describe('findOwnMessage', () => {
+    const since = new Date(1780315250000)
+    it('finds only its own message with the same text since the given time', async () => {
+      // The fixture holds the same text from someone else and from me but older; only my new ones qualify.
+      const { backend } = stub([json(200, fixture('chat-messages'))])
+      expect(await backend.findOwnMessage({ to: person, text: 'hello', since })).toBe('00000000-0000-4000-8000-000000000014')
+    })
+    it('skips excluded GUIDs and keeps looking', async () => {
+      const newer = '00000000-0000-4000-8000-000000000014'
+      const older = '00000000-0000-4000-8000-000000000013'
+      const one = stub([json(200, fixture('chat-messages'))])
+      expect(await one.backend.findOwnMessage({ to: person, text: 'hello', since, exclude: [newer] })).toBe(older)
+      const both = stub([json(200, fixture('chat-messages'))])
+      expect(await both.backend.findOwnMessage({ to: person, text: 'hello', since, exclude: [newer, older] })).toBeNull()
+    })
+    it('treats a missing chat as "not found"', async () => {
+      const { backend } = stub([json(404, { status: 404, message: 'Chat does not exist' })])
+      expect(await backend.findOwnMessage({ to: person, text: 'hi', since: new Date(0) })).toBeNull()
+    })
+    it('throws BackendUnavailable on a server error', async () => {
+      const { backend } = stub([json(500, { status: 500, message: 'boom' })])
+      await expect(backend.findOwnMessage({ to: person, text: 'hi', since: new Date(0) })).rejects.toBeInstanceOf(BackendUnavailable)
+    })
+  })
+
+  it.each([
+    ['500', () => json(500, { status: 500, message: 'boom' }), 'retryable'],
+    ['408', () => json(408, {}), 'retryable'],
+    ['429', () => json(429, {}), 'retryable'],
+    ['401', () => json(401, { status: 401, message: 'Unauthorized' }), 'retryable'],
+    ['403', () => json(403, { status: 403, message: 'Forbidden' }), 'retryable'],
+    ['400', () => json(400, fixture('send-text-400')), 'final'],
+    ['404', () => json(404, { status: 404, message: 'nope' }), 'final'],
+    // A proxy error page with a 200 may or may not have reached BlueBubbles, so the queue must look first.
+    ['an HTML page', () => new Response('<html>Bad gateway</html>', { status: 200, headers: { 'content-type': 'text/html' } }), 'ambiguous'],
+    ['an empty 200', () => new Response('', { status: 200 }), 'ambiguous'],
+    ['200 without a guid', () => json(200, { status: 200, data: {} }), 'ambiguous'],
+    ['a timeout', () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }) }, 'ambiguous'],
+    ['an abort', () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }) }, 'ambiguous'],
+    ['connection refused', netError('ECONNREFUSED'), 'retryable'],
+    ['a DNS failure', netError('ENOTFOUND'), 'retryable'],
+    ['no route to host', netError('EHOSTUNREACH'), 'retryable'],
+    // The write may have completed before the connection dropped, so these must be looked up before any retry.
+    ['a reset mid-flight', netError('ECONNRESET'), 'ambiguous'],
+    ['a broken pipe', netError('EPIPE'), 'ambiguous'],
+    ['a closed socket', netError('UND_ERR_SOCKET'), 'ambiguous'],
+    ['an unknown code', netError('EWHATEVER'), 'ambiguous'],
+    ['no code at all', netError(), 'ambiguous'],
+  ] as const)('classifies %s', async (_name, respond, kind) => {
+    const { backend } = stub([respond])
+    expect((await backend.sendText({ to: person, text: 'hi', tempId: 't' })).kind).toBe(kind)
+  })
+
+  it('reports a wrong password as backend_auth and a bad request with the server message', async () => {
+    const auth = stub([json(401, { status: 401, message: 'Unauthorized' })])
+    expect(await auth.backend.sendText({ to: person, text: 'hi', tempId: 't' })).toEqual({ kind: 'retryable', error: 'backend_auth' })
+    const bad = stub([json(400, fixture('send-text-400'))])
+    expect(await bad.backend.sendText({ to: person, text: 'hi', tempId: 't' })).toEqual({ kind: 'final', error: 'HTTP 400: message is required' })
+  })
+
+  it('stores no message text, password or URL in a failed send error', async () => {
+    // The queue persists this string, so it must come from the status and the server's own fields only.
+    const echo = stub([json(400, { status: 400, message: 'bad: http://127.0.0.1:1234/?password=secret', error: { message: 'x'.repeat(500) } })])
+    const out = await echo.backend.sendText({ to: person, text: 'private words', tempId: 't' })
+    if (out.kind !== 'final') throw new Error('expected final')
+    expect(out.error.length).toBeLessThanOrEqual(320)
+    const net = stub([() => { throw new TypeError('fetch failed: http://127.0.0.1:1234/api/v1/message/text?password=secret private words') }])
+    const out2 = await net.backend.sendText({ to: person, text: 'private words', tempId: 't' })
+    if (out2.kind === 'accepted') throw new Error('unexpected')
+    expect(out2.error).not.toContain('secret')
+    expect(out2.error).not.toContain('private words')
+    expect(out2.error).not.toContain('http')
+  })
+
+  it('info throws BackendUnavailable on nonsense, and never leaks the password', async () => {
+    const { backend } = stub([() => new Response('<html>', { status: 200 })])
+    await expect(backend.info()).rejects.toBeInstanceOf(BackendUnavailable)
+    const { backend: b2 } = stub([() => { throw new TypeError('fetch failed: http://127.0.0.1:1234/api/v1/server/info?password=secret') }])
+    await expect(b2.info()).rejects.toSatisfy((e: Error) => e instanceof BackendUnavailable && !String(e).includes('secret') && !String((e as { cause?: unknown }).cause ?? '').includes('secret'))
+  })
+})

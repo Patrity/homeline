@@ -1,0 +1,1 @@
+{ "status": 200, "message": "Success", "data": { "server_version": "1.9.12", "private_api": true, "helper_connected": true, "detected_imessage": "agent@example.com" } }

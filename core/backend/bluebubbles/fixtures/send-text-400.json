@@ -1,0 +1,1 @@
+{ "status": 400, "message": "Bad request", "error": { "type": "Validation Error", "message": "message is required" } }

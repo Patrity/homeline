@@ -1,0 +1,10 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": [
+    { "guid": "00000000-0000-4000-8000-000000000014", "text": "hello", "isFromMe": true, "dateCreated": 1780315500000 },
+    { "guid": "00000000-0000-4000-8000-000000000013", "text": "hello", "isFromMe": true, "dateCreated": 1780315400000 },
+    { "guid": "00000000-0000-4000-8000-000000000011", "text": "hello", "isFromMe": false, "dateCreated": 1780315300000 },
+    { "guid": "00000000-0000-4000-8000-000000000012", "text": "hello", "isFromMe": true, "dateCreated": 1780315200000 }
+  ]
+}
