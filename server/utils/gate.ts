@@ -152,6 +152,8 @@ function isNonJsonBody(headers: Headers): boolean {
 }
 
 function isKnownRoute(method: string, path: string): boolean {
+  // The MCP endpoint. GET and DELETE are known so that an authenticated client gets the transport's 405, not a 404.
+  if (path === '/api/mcp') return method === 'POST' || method === 'GET' || method === 'DELETE'
   if (method === 'POST' && path === '/api/v1/messages') return true
   if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events' || path === '/api/v1/chats')) return true
   if (method === 'GET') return MESSAGE_PATH.test(path) || CHAT_GET_PATH.test(path)

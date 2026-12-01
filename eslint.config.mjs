@@ -8,6 +8,7 @@ export default withNuxt({
         'nuxt', 'nuxt/*', 'nitropack', 'nitropack/*', 'nitro', 'nitro/*',
         'h3', '#imports', '#app', '~/server/*', '~~/server/*',
         'better-auth', 'better-auth/*', '@better-auth/*',
+        '@modelcontextprotocol/*',
       ],
     }],
   },

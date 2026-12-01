@@ -121,6 +121,31 @@ describe('runGate', () => {
     ] as const) rejected(gate(method, path, auth), 404, 'not_found')
     rejected(gate('GET', '/api/v1/chats/%2B15555550100/messages', auth), 400, 'invalid')
   })
+  describe('the MCP endpoint', () => {
+    const auth = () => ({ authorization: `Bearer ${goodKey}` })
+    it('knows POST, GET and DELETE on /api/mcp, each authenticated by a key like a /api/v1 route', () => {
+      for (const method of ['POST', 'GET', 'DELETE']) {
+        const o = gate(method, '/api/mcp', auth())
+        expect(o).toMatchObject({ action: 'pass', caller: { name: 'alerts' } })
+        rejected(gate(method, '/api/mcp'), 401, 'unauthenticated')
+      }
+    })
+    it('knows no other method or shape', () => {
+      for (const [method, path] of [['PUT', '/api/mcp'], ['PATCH', '/api/mcp'], ['POST', '/api/mcp/x'], ['GET', '/api/mcp/x'], ['POST', '/api/mcps']] as const) {
+        rejected(gate(method, path, auth()), 404, 'not_found')
+      }
+      expect(failures.failed).toEqual([])
+    })
+    it('counts a wrong key as a failed credential, as on /api/v1', () => {
+      rejected(gate('POST', '/api/mcp', { authorization: 'Bearer hl_wrong' }, '192.0.2.10'), 401, 'unauthenticated')
+      expect(failures.failed).toEqual(['192.0.2.10'])
+    })
+    it('refuses a key in the URL, a body over the cap and a body that is not JSON, as on /api/v1', () => {
+      rejected(gate('POST', `/api/mcp?key=${goodKey}`, auth()), 400, 'credential_in_url')
+      rejected(gate('POST', '/api/mcp', { ...auth(), 'content-length': String(MAX_BODY_BYTES + 1) }), 413, 'too_large')
+      rejected(gate('POST', '/api/mcp', { ...auth(), 'content-length': '5', 'content-type': 'text/plain' }), 415, 'invalid')
+    })
+  })
   it('lets health through without a credential', () => pass(gate('GET', '/api/health')))
   it('404s an unknown API path before looking at any credential', () => {
     const o = gate('GET', '/api/v1/nope', { authorization: 'Bearer hl_wrong' })

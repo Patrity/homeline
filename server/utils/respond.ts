@@ -4,6 +4,7 @@ import { getCaller } from '../../core/callers/callers'
 import type { ThreadItem } from '../../core/chats/read'
 import type { OutEvent } from '../../core/events/read'
 import type { Core } from '../../core/index'
+import type { whoami } from '../../core/messages/send'
 import type { Caller, Message, MessageStatus, Recipient } from '../../core/types'
 import { useCore } from './core'
 
@@ -54,6 +55,21 @@ export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, co
       return internalError(event, err)
     }
   })
+}
+
+/** The answer to "who am I", as GET /api/v1/me and the MCP whoami tool give it. */
+export function serialiseMe(me: ReturnType<typeof whoami>): Record<string, unknown> {
+  return {
+    name: me.name,
+    kind: me.kind,
+    permissions: me.permissions,
+    anyone: me.anyone,
+    recipients: me.recipients,
+    limits: { rate_per_minute: me.limits.ratePerMinute, daily_cap: me.limits.dailyCap, max_length: me.limits.maxLength },
+    prefix: me.prefix,
+    expires_at: me.expiresAt ? me.expiresAt.toISOString() : null,
+    usage: { messages_today: me.usage.messagesToday, tapbacks_today: me.usage.tapbacksToday, last_minute: me.usage.lastMinute },
+  }
 }
 
 /** How a recipient is shown to callers: the address, or `chat:<id>` for a group. */
