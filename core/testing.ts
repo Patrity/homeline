@@ -1,0 +1,19 @@
+import { loadConfig } from './config'
+import { migrate, openDb } from './db/client'
+import { createCore, type Core } from './index'
+
+/** In-memory migrated DB and a clock the test can move. The fake backend arrives in Task 7. */
+export function createTestCore(opts: { now?: Date } = {}): Core & { setNow(d: Date): void; advance(ms: number): void } {
+  let now = opts.now ?? new Date('2026-06-01T12:00:00Z')
+  const db = openDb(':memory:')
+  migrate(db)
+  const core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake' }), db, clock: () => new Date(now) })
+  return Object.assign(core, {
+    setNow(d: Date) { now = new Date(d) },
+    advance(ms: number) { now = new Date(now.getTime() + ms) },
+  })
+}
+
+/** Recipients every test file shares. */
+export const person = { kind: 'address', address: '+15555550100' } as const
+export const stranger = { kind: 'address', address: '+15555550199' } as const

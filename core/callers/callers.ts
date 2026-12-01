@@ -1,0 +1,207 @@
+import { eq, or } from 'drizzle-orm'
+import type { Core } from '../index'
+import { callerRecipients, callers } from '../db/schema'
+import { newId } from '../ids'
+import { normaliseAddress, recipientKey } from '../addresses'
+import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission, type Recipient } from '../types'
+import { generateKey, hashKey, KEY_PREFIX } from './keys'
+
+export interface CallerInput {
+  name: string
+  permissions?: Permission[]
+  anyone?: boolean
+  recipients?: Recipient[]
+  ratePerMinute?: number
+  dailyCap?: number
+  maxLength?: number
+  prefix?: string | null
+  expiresAt?: Date | null
+}
+
+type ErrorCode = 'name_taken' | 'invalid' | 'anyone_read_and_send' | 'anyone_oauth' | 'not_found'
+
+export class CallerError extends Error {
+  constructor(public code: ErrorCode, message: string) {
+    super(`${code}: ${message}`)
+    this.name = 'CallerError'
+  }
+}
+
+const NAME = /^[A-Za-z0-9 ._-]{1,64}$/
+const PERMISSIONS: readonly Permission[] = [...SENDING_PERMISSIONS, ...READING_PERMISSIONS]
+const MAX_KEY_LENGTH = 128
+
+type CallerRow = typeof callers.$inferSelect
+
+function toCaller(row: CallerRow, recipientRows: { kind: 'address' | 'group'; value: string }[]): Caller {
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    permissions: new Set(JSON.parse(row.permissions) as Permission[]),
+    anyone: row.anyone === 1,
+    recipients: recipientRows.map((r): Recipient => r.kind === 'address' ? { kind: 'address', address: r.value } : { kind: 'group', chatId: r.value }),
+    ratePerMinute: row.ratePerMinute,
+    dailyCap: row.dailyCap,
+    maxLength: row.maxLength,
+    prefix: row.prefix,
+    expiresAt: row.expiresAt === null ? null : new Date(row.expiresAt),
+    revokedAt: row.revokedAt === null ? null : new Date(row.revokedAt),
+    createdAt: new Date(row.createdAt),
+    lastUsedAt: row.lastUsedAt === null ? null : new Date(row.lastUsedAt),
+  }
+}
+
+function load(core: Core, where: ReturnType<typeof eq> | ReturnType<typeof or>): Caller | null {
+  const row = core.db.select().from(callers).where(where).get()
+  if (!row) return null
+  const recipients = core.db.select().from(callerRecipients).where(eq(callerRecipients.callerId, row.id)).all()
+  return toCaller(row, recipients)
+}
+
+function integerIn(name: string, value: number, min: number, max: number): void {
+  if (!Number.isInteger(value) || value < min || value > max) throw new CallerError('invalid', `${name} must be a whole number from ${min} to ${max}`)
+}
+
+/** Validates the resulting state and returns it with recipients normalised. */
+function validate(state: Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt'>): Recipient[] {
+  if (!NAME.test(state.name)) throw new CallerError('invalid', 'name must be 1 to 64 characters of letters, digits, space, dot, underscore or hyphen')
+  integerIn('ratePerMinute', state.ratePerMinute, 1, 600)
+  integerIn('dailyCap', state.dailyCap, 1, 100000)
+  integerIn('maxLength', state.maxLength, 1, 20000)
+  if (state.prefix !== null && state.prefix.length > 64) throw new CallerError('invalid', 'prefix must be at most 64 characters')
+  for (const p of state.permissions) {
+    if (!PERMISSIONS.includes(p)) throw new CallerError('invalid', `unknown permission ${String(p)}`)
+  }
+  if (state.anyone) {
+    if (state.kind === 'oauth') throw new CallerError('anyone_oauth', 'an OAuth connection can never be set to anyone')
+    const sends = SENDING_PERMISSIONS.some(p => state.permissions.has(p))
+    const reads = READING_PERMISSIONS.some(p => state.permissions.has(p))
+    if (sends && reads) throw new CallerError('anyone_read_and_send', 'a caller set to anyone may hold sending permissions or reading permissions, not both')
+    return []
+  }
+  const seen = new Map<string, Recipient>()
+  for (const r of state.recipients) {
+    let normalised: Recipient = r
+    if (r.kind === 'address') {
+      const n = normaliseAddress(r.address)
+      if (!n.ok) throw new CallerError('invalid', 'recipient is not a valid address')
+      normalised = { kind: 'address', address: n.address }
+    } else if (!r.chatId) {
+      throw new CallerError('invalid', 'group recipient needs a chat id')
+    }
+    seen.set(recipientKey(normalised), normalised)
+  }
+  return [...seen.values()]
+}
+
+function writeRecipients(core: Core, id: string, recipients: Recipient[]): void {
+  core.db.delete(callerRecipients).where(eq(callerRecipients.callerId, id)).run()
+  for (const r of recipients) {
+    core.db.insert(callerRecipients).values({ callerId: id, kind: r.kind, value: r.kind === 'address' ? r.address : r.chatId }).run()
+  }
+}
+
+function isUnique(error: unknown): boolean {
+  const e = error as { message?: string; cause?: { message?: string } }
+  return /UNIQUE/i.test(e.cause?.message ?? e.message ?? '')
+}
+
+export function createCaller(core: Core, input: CallerInput & { kind: 'key' }): { caller: Caller; key: string }
+export function createCaller(core: Core, input: CallerInput & { kind: 'oauth' }): { caller: Caller; key: null }
+export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'oauth' }): { caller: Caller; key: string | null } {
+  const state = {
+    name: input.name,
+    kind: input.kind,
+    permissions: new Set(input.permissions ?? []) as ReadonlySet<Permission>,
+    anyone: input.anyone ?? false,
+    recipients: input.recipients ?? [],
+    ratePerMinute: input.ratePerMinute ?? 5,
+    dailyCap: input.dailyCap ?? 30,
+    maxLength: input.maxLength ?? 1500,
+    prefix: input.prefix ?? null,
+    expiresAt: input.expiresAt ?? null,
+  }
+  const recipients = validate(state)
+  const id = newId('clr')
+  const key = input.kind === 'key' ? generateKey() : null
+  try {
+    core.db.insert(callers).values({
+      id,
+      name: state.name,
+      kind: state.kind,
+      keyHash: key === null ? null : hashKey(key),
+      permissions: JSON.stringify([...state.permissions]),
+      anyone: state.anyone ? 1 : 0,
+      ratePerMinute: state.ratePerMinute,
+      dailyCap: state.dailyCap,
+      maxLength: state.maxLength,
+      prefix: state.prefix,
+      expiresAt: state.expiresAt?.getTime() ?? null,
+      createdAt: core.clock().getTime(),
+    }).run()
+  } catch (error) {
+    if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
+    throw error
+  }
+  writeRecipients(core, id, recipients)
+  return { caller: load(core, eq(callers.id, id))!, key }
+}
+
+export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerInput, 'name'>>): Caller {
+  const current = load(core, eq(callers.id, id))
+  if (!current) throw new CallerError('not_found', 'no such caller')
+  const state = {
+    name: current.name,
+    kind: current.kind,
+    permissions: patch.permissions ? new Set(patch.permissions) as ReadonlySet<Permission> : current.permissions,
+    anyone: patch.anyone ?? current.anyone,
+    recipients: patch.recipients ?? current.recipients,
+    ratePerMinute: patch.ratePerMinute ?? current.ratePerMinute,
+    dailyCap: patch.dailyCap ?? current.dailyCap,
+    maxLength: patch.maxLength ?? current.maxLength,
+    prefix: patch.prefix === undefined ? current.prefix : patch.prefix,
+    expiresAt: patch.expiresAt === undefined ? current.expiresAt : patch.expiresAt,
+  }
+  const recipients = validate(state)
+  core.db.update(callers).set({
+    permissions: JSON.stringify([...state.permissions]),
+    anyone: state.anyone ? 1 : 0,
+    ratePerMinute: state.ratePerMinute,
+    dailyCap: state.dailyCap,
+    maxLength: state.maxLength,
+    prefix: state.prefix,
+    expiresAt: state.expiresAt?.getTime() ?? null,
+  }).where(eq(callers.id, id)).run()
+  writeRecipients(core, id, recipients)
+  return load(core, eq(callers.id, id))!
+}
+
+export function revokeCaller(core: Core, id: string): Caller {
+  const current = load(core, eq(callers.id, id))
+  if (!current) throw new CallerError('not_found', 'no such caller')
+  if (current.revokedAt === null) {
+    core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
+  }
+  return load(core, eq(callers.id, id))!
+}
+
+export function getCaller(core: Core, idOrName: string): Caller | null {
+  return load(core, or(eq(callers.id, idOrName), eq(callers.name, idOrName))!)
+}
+
+export function listCallers(core: Core): Caller[] {
+  return core.db.select({ id: callers.id }).from(callers).orderBy(callers.createdAt, callers.id).all()
+    .map(r => load(core, eq(callers.id, r.id))!)
+}
+
+/** The caller for a presented key, or null (unknown, revoked or expired). Updates lastUsedAt. */
+export function authenticateKey(core: Core, key: string): Caller | null {
+  if (!key.startsWith(KEY_PREFIX) || key.length > MAX_KEY_LENGTH) return null
+  const caller = load(core, eq(callers.keyHash, hashKey(key)))
+  if (!caller || caller.revokedAt) return null
+  const now = core.clock()
+  if (caller.expiresAt && caller.expiresAt.getTime() <= now.getTime()) return null
+  core.db.update(callers).set({ lastUsedAt: now.getTime() }).where(eq(callers.id, caller.id)).run()
+  return { ...caller, lastUsedAt: now }
+}
