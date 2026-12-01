@@ -11,7 +11,7 @@ const json = (status: number, body: unknown) =>
 type Scripted = Response | (() => Response)
 interface Recorded { url: string; method: string; headers: Headers; body: string }
 
-function stub(script: Scripted[]) {
+function stub(script: Scripted[], password = 'secret') {
   const requests: Recorded[] = []
   let i = 0
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -25,7 +25,7 @@ function stub(script: Scripted[]) {
     if (!next) throw new Error('unexpected request')
     return typeof next === 'function' ? next() : next
   }) as typeof fetch
-  const backend = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234', password: 'secret', fetchImpl })
+  const backend = createBlueBubblesBackend({ url: 'http://127.0.0.1:1234', password, fetchImpl })
   return { backend, requests }
 }
 
@@ -105,6 +105,7 @@ describe('BlueBubbles backend', () => {
     ['no route to host', netError('EHOSTUNREACH'), 'retryable'],
     // The write may have completed before the connection dropped, so these must be looked up before any retry.
     ['a reset mid-flight', netError('ECONNRESET'), 'ambiguous'],
+    ['an aborted connection', netError('ECONNABORTED'), 'ambiguous'],
     ['a broken pipe', netError('EPIPE'), 'ambiguous'],
     ['a closed socket', netError('UND_ERR_SOCKET'), 'ambiguous'],
     ['an unknown code', netError('EWHATEVER'), 'ambiguous'],
@@ -121,18 +122,40 @@ describe('BlueBubbles backend', () => {
     expect(await bad.backend.sendText({ to: person, text: 'hi', tempId: 't' })).toEqual({ kind: 'final', error: 'HTTP 400: message is required' })
   })
 
-  it('stores no message text, password or URL in a failed send error', async () => {
-    // The queue persists this string, so it must come from the status and the server's own fields only.
-    const echo = stub([json(400, { status: 400, message: 'bad: http://127.0.0.1:1234/?password=secret', error: { message: 'x'.repeat(500) } })])
-    const out = await echo.backend.sendText({ to: person, text: 'private words', tempId: 't' })
-    if (out.kind !== 'final') throw new Error('expected final')
-    expect(out.error.length).toBeLessThanOrEqual(320)
-    const net = stub([() => { throw new TypeError('fetch failed: http://127.0.0.1:1234/api/v1/message/text?password=secret private words') }])
-    const out2 = await net.backend.sendText({ to: person, text: 'private words', tempId: 't' })
-    if (out2.kind === 'accepted') throw new Error('unexpected')
-    expect(out2.error).not.toContain('secret')
-    expect(out2.error).not.toContain('private words')
-    expect(out2.error).not.toContain('http')
+  describe('scrubbing the password from errors', () => {
+    // The queue persists these strings, and the password must never reach the database.
+    const pw = 'p@ss word/1'
+    const leaky = (status: number) =>
+      json(status, {
+        status,
+        message: `bad ${pw} / ${encodeURIComponent(pw)} / http://127.0.0.1:1234/api/v1/x?password=${pw}&a=1`,
+      })
+    const clean = (s: string) => {
+      expect(s).not.toContain(pw)
+      expect(s).not.toContain(encodeURIComponent(pw))
+      expect(s).not.toMatch(/password=(?!\[redacted\])/)
+      expect(s).toContain('[redacted]')
+    }
+    it.each([400, 500])('scrubs a %i from a send', async (status) => {
+      const { backend } = stub([leaky(status)], pw)
+      const out = await backend.sendText({ to: person, text: 'hi', tempId: 't' })
+      if (out.kind === 'accepted') throw new Error('unexpected')
+      clean(out.error)
+    })
+    it('scrubs info and findOwnMessage failures', async () => {
+      const a = stub([leaky(500)], pw)
+      await expect(a.backend.info()).rejects.toSatisfy((e: Error) => (clean(e.message), true))
+      const b = stub([leaky(500)], pw)
+      await expect(b.backend.findOwnMessage({ to: person, text: 'hi', since: new Date(0) })).rejects.toSatisfy((e: Error) => (clean(e.message), true))
+    })
+    it('keeps message text and URLs out of a network failure error', async () => {
+      const net = stub([() => { throw new TypeError(`fetch failed: http://127.0.0.1:1234/x?password=${pw} private words`) }], pw)
+      const out = await net.backend.sendText({ to: person, text: 'private words', tempId: 't' })
+      if (out.kind === 'accepted') throw new Error('unexpected')
+      expect(out.error).not.toContain('private words')
+      expect(out.error).not.toContain('http')
+      expect(out.error).not.toContain(pw)
+    })
   })
 
   it('info throws BackendUnavailable on nonsense, and never leaks the password', async () => {

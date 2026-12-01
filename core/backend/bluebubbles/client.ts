@@ -15,7 +15,7 @@ export function chatGuidFor(r: Recipient): string {
 }
 
 /** Error codes that mean the request never reached the server. Anything else is treated as possibly delivered. */
-const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNABORTED', 'ERR_INVALID_URL'])
+const NEVER_SENT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'ERR_INVALID_URL'])
 
 const MAX_ERROR = 300
 
@@ -28,7 +28,18 @@ function clip(s: string): string {
 /** The server's own words for a failure, never anything we sent. */
 function serverMessage(env: Envelope | null): string | null {
   const m = typeof env?.error?.message === 'string' ? env.error.message : typeof env?.message === 'string' ? env.message : null
-  return m ? clip(m) : null
+  return m || null
+}
+
+/** Replaces the password (raw and URL-encoded) and any `password=` query value with a marker. An empty password scrubs nothing. */
+function scrubber(password: string): (s: string) => string {
+  const encoded = encodeURIComponent(password)
+  return (s) => {
+    let out = s
+    if (password) out = out.split(password).join('[redacted]')
+    if (encoded && encoded !== password) out = out.split(encoded).join('[redacted]')
+    return out.replace(/password=[^&\s"']*/gi, 'password=[redacted]')
+  }
 }
 
 function errorCode(e: unknown): string | null {
@@ -61,6 +72,9 @@ async function readEnvelope(res: Response): Promise<Envelope | null> {
 export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   const fetchImpl = opts.fetchImpl ?? fetch
   const timeoutMs = opts.timeoutMs ?? 15_000
+  // Every error string leaves through `safe`: the queue stores them, and the password must never reach the database.
+  const scrub = scrubber(opts.password)
+  const safe = (s: string) => clip(scrub(s))
   const base = opts.url.replace(/\/+$/, '')
 
   function request(method: 'GET' | 'POST', path: string, query: Record<string, string> = {}, body?: unknown): Promise<Response> {
@@ -79,7 +93,7 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
     try {
       res = await request(method, path, query)
     } catch (e) {
-      throw new BackendUnavailable(`BlueBubbles unreachable (${describeNetworkError(e)})`)
+      throw new BackendUnavailable(safe(`BlueBubbles unreachable (${describeNetworkError(e)})`))
     }
     return { res, env: await readEnvelope(res) }
   }
@@ -87,10 +101,10 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   return {
     async info(): Promise<BackendInfo> {
       const { res, env } = await call('GET', '/server/info')
-      if (!res.ok) throw new BackendUnavailable(clip(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      if (!res.ok) throw new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
       const d = env?.data as Record<string, unknown> | undefined
       if (!d || typeof d.server_version !== 'string' || typeof d.private_api !== 'boolean' || typeof d.helper_connected !== 'boolean') {
-        throw new BackendUnavailable('BlueBubbles answered something that is not server info')
+        throw new BackendUnavailable(safe('BlueBubbles answered something that is not server info'))
       }
       return {
         version: d.server_version,
@@ -105,7 +119,7 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       try {
         res = await request('POST', '/message/text', {}, { chatGuid: chatGuidFor(to), tempGuid: tempId, message: text, method: 'private-api' })
       } catch (e) {
-        const error = describeNetworkError(e)
+        const error = safe(describeNetworkError(e))
         if (isTimeout(e)) return { kind: 'ambiguous', error }
         const code = errorCode(e)
         return code && NEVER_SENT.has(code) ? { kind: 'retryable', error } : { kind: 'ambiguous', error }
@@ -115,10 +129,10 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       if (status >= 200 && status < 300) {
         const guid = (env?.data as { guid?: unknown } | undefined)?.guid
         if (typeof guid === 'string' && guid) return { kind: 'accepted', guid }
-        return { kind: 'ambiguous', error: `HTTP ${status} without a message guid` }
+        return { kind: 'ambiguous', error: safe(`HTTP ${status} without a message guid`) }
       }
       const reason = serverMessage(env)
-      const error = clip(`HTTP ${status}${reason ? `: ${reason}` : ''}`)
+      const error = safe(`HTTP ${status}${reason ? `: ${reason}` : ''}`)
       if (status === 401 || status === 403) return { kind: 'retryable', error: 'backend_auth' }
       if (status >= 500 || status === 408 || status === 429) return { kind: 'retryable', error }
       return { kind: 'final', error }
@@ -128,8 +142,8 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       const chat = encodeURIComponent(chatGuidFor(to))
       const { res, env } = await call('GET', `/chat/${chat}/message`, { after: String(since.getTime()), sort: 'DESC', limit: '50' })
       if (res.status === 404) return null
-      if (!res.ok) throw new BackendUnavailable(clip(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
-      if (!env || !Array.isArray(env.data)) throw new BackendUnavailable('BlueBubbles answered something that is not a message list')
+      if (!res.ok) throw new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+      if (!env || !Array.isArray(env.data)) throw new BackendUnavailable(safe('BlueBubbles answered something that is not a message list'))
       const skip = new Set(exclude ?? [])
       for (const m of env.data as Array<Record<string, unknown>>) {
         if (
