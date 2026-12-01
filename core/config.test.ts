@@ -7,7 +7,7 @@ describe('loadConfig', () => {
     expect(c).toMatchObject({
       host: '127.0.0.1', port: 4747, baseUrl: null, dataDir: './data', backend: 'bluebubbles',
       blueBubblesUrl: 'http://127.0.0.1:1234', trustedProxies: [],
-      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, testRecipient: null,
+      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, testRecipient: null, migrationsDir: null,
     })
   })
   it('requires the BlueBubbles password for the real backend', () => {
@@ -25,6 +25,17 @@ describe('loadConfig', () => {
   it('splits trusted proxies', () => {
     expect(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TRUSTED_PROXIES: '192.0.2.10, 192.0.2.11' }).trustedProxies)
       .toEqual(['192.0.2.10', '192.0.2.11'])
+  })
+  it('reads the migrations folder, treating blank as unset', () => {
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_MIGRATIONS_DIR: '/srv/homeline/migrations' }).migrationsDir).toBe('/srv/homeline/migrations')
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_MIGRATIONS_DIR: '  ' }).migrationsDir).toBeNull()
+  })
+  // The client address is trusted from X-Forwarded-For only behind a listed proxy, compared as an address; a name or range would never match.
+  it('accepts only literal IP addresses as trusted proxies', () => {
+    expect(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TRUSTED_PROXIES: '192.0.2.10, 2001:db8::1' }).trustedProxies)
+      .toEqual(['192.0.2.10', '2001:db8::1'])
+    for (const bad of ['proxy.example.com', '192.0.2.0/24', '192.0.2.10:8080', '192.0.2.300'])
+      expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TRUSTED_PROXIES: `192.0.2.10,${bad}` })).toThrow(ConfigError)
   })
 })
 

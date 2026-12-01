@@ -1,0 +1,99 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { fetch, setup, url } from '@nuxt/test-utils/e2e'
+import { createCaller } from '../../../core/callers/callers'
+import { loadConfig } from '../../../core/config'
+import { openDb, type Db } from '../../../core/db/client'
+import { createCore } from '../../../core/index'
+import { person } from '../../../core/testing'
+
+// The data directory does not exist yet: the server must create it and migrate the empty database itself.
+const parent = mkdtempSync(join(tmpdir(), 'homeline-routes-'))
+const dataDir = join(parent, 'data')
+
+let db: Db
+let key: string
+let slowKey: string
+
+function post(path: string, body: unknown, bearer: string, headers: Record<string, string> = {}): Promise<Response> {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'authorization': `Bearer ${bearer}`, 'content-type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  })
+}
+
+function get(path: string, bearer: string): Promise<Response> {
+  return fetch(path, { headers: { authorization: `Bearer ${bearer}` } })
+}
+
+describe('the messages and me routes', async () => {
+  await setup({
+    rootDir: fileURLToPath(new URL('../../..', import.meta.url)),
+    env: { HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir },
+  })
+
+  beforeAll(() => {
+    // Runs after the server is up. Callers are added to the database the server created, without migrating it here.
+    const file = join(dataDir, 'homeline.db')
+    expect(existsSync(file)).toBe(true)
+    db = openDb(file)
+    expect(db.$client.prepare(`select count(*) as n from sqlite_master where name = 'callers'`).get()).toEqual({ n: 1 })
+    const core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir }), db })
+    key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
+    slowKey = createCaller(core, { kind: 'key', name: 'slow', permissions: ['send'], recipients: [person], ratePerMinute: 1 }).key
+  })
+
+  afterAll(() => {
+    db?.$client.close()
+    rmSync(parent, { recursive: true, force: true })
+  })
+
+  it('sends a message with one request', async () => {
+    const res = await post('/api/v1/messages', { to: '+15555550100', text: 'The backup finished.' }, key)
+    expect(res.status).toBe(201)
+    expect(await res.json()).toMatchObject({ status: 'sent', to: '+15555550100', text: 'The backup finished.', failure_reason: null })
+    expect(res.headers.get('cache-control')).toBe('no-store')
+  })
+  it('returns the same message for a repeated Idempotency-Key, with 200', async () => {
+    const a = await post('/api/v1/messages', { to: '+15555550100', text: 'once' }, key, { 'idempotency-key': 'abc' })
+    const b = await post('/api/v1/messages', { to: '+15555550100', text: 'once' }, key, { 'idempotency-key': 'abc' })
+    expect([a.status, b.status]).toEqual([201, 200])
+    expect((await a.json()).id).toBe((await b.json()).id)
+  })
+  it('reports a refusal in the error envelope', async () => {
+    const res = await post('/api/v1/messages', { to: '+15555550199', text: 'hi' }, key)
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: { code: 'recipient_not_allowed', message: expect.any(String) } })
+  })
+  it('sends Retry-After with a cap refusal', async () => {
+    expect((await post('/api/v1/messages', { to: '+15555550100', text: 'first' }, slowKey)).status).toBe(201)
+    const res = await post('/api/v1/messages', { to: '+15555550100', text: 'second' }, slowKey)
+    expect(res.status).toBe(429)
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0)
+    expect(await res.json()).toEqual({ error: { code: 'rate_limited', message: expect.any(String) } })
+  })
+  it('rejects an unknown field and a wrong type', async () => {
+    expect((await post('/api/v1/messages', { to: '+15555550100', text: 'hi', extra: 1 }, key)).status).toBe(400)
+    expect((await post('/api/v1/messages', { to: 15555550100, text: 'hi' }, key)).status).toBe(400)
+  })
+  it('gets a message and whoami', async () => {
+    const sent = await (await post('/api/v1/messages', { to: '+15555550100', text: 'hi' }, key)).json()
+    expect((await get(`/api/v1/messages/${sent.id}`, key)).status).toBe(200)
+    expect((await get('/api/v1/messages/msg_nope', key)).status).toBe(404)
+    expect(await (await get('/api/v1/me', key)).json()).toMatchObject({ name: 'alerts', permissions: ['send'], recipients: ['+15555550100'], limits: { daily_cap: 30 } })
+  })
+  // Without its own handler, HEAD fell through to the page renderer and answered with HTML.
+  it('answers HEAD /api/health with 200 and no body', async () => {
+    const res = await fetch('/api/health', { method: 'HEAD' })
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type') ?? '').not.toContain('text/html')
+    expect(await res.text()).toBe('')
+  })
+  it('refuses a key in the query string', async () => {
+    expect((await fetch(url(`/api/v1/me?key=${key}`))).status).toBe(400)
+  })
+})

@@ -27,7 +27,7 @@ export function versionAtLeast(version: string, minimum: string): boolean {
   const b = parseVersion(minimum)
   if (!a || !b) return false
   for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] > b[i]
+    if (a[i] !== b[i]) return a[i]! > b[i]!
   }
   return true
 }

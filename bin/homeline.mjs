@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // Nitro's node server listens on all interfaces unless told otherwise.
 // Homeline listens on loopback by default.
-import { resolveListen } from './listen.mjs'
+import { resolveListen, resolveMigrationsDir } from './listen.mjs'
 
 const { host, port } = resolveListen(process.env)
 process.env.NITRO_HOST = host
 process.env.NITRO_PORT = port
+// The bundled server cannot see its own path while its plugins run, so it is told where its migrations are.
+process.env.HOMELINE_MIGRATIONS_DIR = resolveMigrationsDir(process.env, import.meta.url)
 
 await import('../.output/server/index.mjs')

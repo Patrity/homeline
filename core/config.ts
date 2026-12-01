@@ -1,3 +1,5 @@
+import { isIP } from 'node:net'
+
 export interface Config {
   host: string
   port: number
@@ -10,6 +12,8 @@ export interface Config {
   defaultExpirySeconds: number
   maxExpirySeconds: number
   testRecipient: string | null
+  /** Folder holding the migrations' meta/_journal.json; null means locate it (see findMigrationsFolder). */
+  migrationsDir: string | null
 }
 
 export class ConfigError extends Error {
@@ -34,6 +38,18 @@ function integer(env: Env, name: string, fallback: number, min: number, max: num
     throw new ConfigError(`${name} must be a whole number from ${min} to ${max}`)
   }
   return value
+}
+
+/** A comma-separated list of literal IPv4 or IPv6 addresses: they are compared with the socket peer, so a name or range would never match. */
+function trustedProxies(env: Env): string[] {
+  const entries = (text(env, 'HOMELINE_TRUSTED_PROXIES') ?? '')
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(Boolean)
+  if (entries.some(entry => isIP(entry) === 0)) {
+    throw new ConfigError('HOMELINE_TRUSTED_PROXIES must list IP addresses only, separated by commas')
+  }
+  return entries
 }
 
 /** Reads configuration from environment variables. Error messages never include values. */
@@ -62,13 +78,11 @@ export function loadConfig(env: Env): Config {
     backend,
     blueBubblesUrl: text(env, 'BLUEBUBBLES_URL') ?? 'http://127.0.0.1:1234',
     blueBubblesPassword,
-    trustedProxies: (text(env, 'HOMELINE_TRUSTED_PROXIES') ?? '')
-      .split(',')
-      .map(entry => entry.trim())
-      .filter(Boolean),
+    trustedProxies: trustedProxies(env),
     defaultExpirySeconds,
     maxExpirySeconds,
     testRecipient: text(env, 'HOMELINE_TEST_RECIPIENT') ?? null,
+    migrationsDir: text(env, 'HOMELINE_MIGRATIONS_DIR') ?? null,
   }
 }
 

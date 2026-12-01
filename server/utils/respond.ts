@@ -1,0 +1,69 @@
+import type { H3Event } from 'h3'
+import type { Core } from '../../core/index'
+import type { Caller, Message, MessageStatus, Recipient } from '../../core/types'
+import { useCore } from './core'
+
+type ErrorBody = { error: { code: string; message: string } }
+
+export function errorBody(code: string, message: string): ErrorBody {
+  return { error: { code, message } }
+}
+
+/** Logs an unexpected error by name and code only (its message can quote message text or configuration) and answers 500 without detail. */
+export function internalError(event: H3Event, err: unknown): ErrorBody {
+  const name = err instanceof Error ? err.name : 'unknown error'
+  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined
+  console.error(`[homeline] ${event.method} ${event.path.split('?')[0]} failed: ${name}${typeof code === 'string' ? ` (${code})` : ''}`)
+  setResponseStatus(event, 500)
+  return errorBody('internal', 'Internal error')
+}
+
+/**
+ * An authenticated API route. The gate has already checked the key; this refuses a request that somehow
+ * arrived without a caller, waits for the core, and turns anything unexpected into a bare 500.
+ */
+export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>) {
+  return defineEventHandler(async (event): Promise<T | ErrorBody> => {
+    try {
+      const caller = event.context.caller
+      if (!caller) {
+        setResponseStatus(event, 401)
+        setResponseHeader(event, 'www-authenticate', 'Bearer')
+        return errorBody('unauthenticated', 'An Authorization header with a Bearer key is required.')
+      }
+      let core: Core
+      try {
+        core = await useCore()
+      }
+      catch {
+        setResponseStatus(event, 503)
+        return errorBody('unavailable', 'Homeline is not available.')
+      }
+      return await handler(event, caller, core)
+    }
+    catch (err) {
+      return internalError(event, err)
+    }
+  })
+}
+
+/** How a recipient is shown to callers: the address, or `chat:<id>` for a group. */
+export function recipientText(r: Recipient): string {
+  return r.kind === 'address' ? r.address : `chat:${r.chatId}`
+}
+
+export function serialiseMessage(m: Message): {
+  id: string; status: MessageStatus; to: string; text: string; failure_reason: string | null
+  created_at: string; expires_at: string; sent_at: string | null
+} {
+  return {
+    id: m.id,
+    status: m.status,
+    to: recipientText(m.to),
+    text: m.text,
+    failure_reason: m.failureReason,
+    created_at: m.acceptedAt.toISOString(),
+    expires_at: m.expiresAt.toISOString(),
+    sent_at: m.sentAt ? m.sentAt.toISOString() : null,
+  }
+}

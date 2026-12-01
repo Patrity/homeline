@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { resolveListen } from './listen.mjs'
+import { resolveListen, resolveMigrationsDir } from './listen.mjs'
 
 describe('resolveListen', () => {
   it('defaults to loopback and 4747 when nothing is set', () => {
@@ -23,5 +23,16 @@ describe('resolveListen', () => {
   it('lets an explicit NITRO value win over the HOMELINE value', () => {
     expect(resolveListen({ NITRO_HOST: '::1', HOMELINE_HOST: '192.0.2.10', NITRO_PORT: '6000', HOMELINE_PORT: '5000' }))
       .toEqual({ host: '::1', port: '6000' })
+  })
+})
+
+describe('resolveMigrationsDir', () => {
+  const launcher = 'file:///opt/homeline/bin/homeline.mjs'
+  it('points at the built server\'s migrations beside the launcher when unset or blank', () => {
+    for (const value of [undefined, '', '   '])
+      expect(resolveMigrationsDir({ HOMELINE_MIGRATIONS_DIR: value }, launcher)).toBe('/opt/homeline/.output/server/homeline-migrations')
+  })
+  it('keeps an explicit value', () => {
+    expect(resolveMigrationsDir({ HOMELINE_MIGRATIONS_DIR: '/srv/migrations' }, launcher)).toBe('/srv/migrations')
   })
 })

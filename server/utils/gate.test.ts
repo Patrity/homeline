@@ -1,0 +1,90 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import { createCaller, authenticateKey } from '../../core/callers/callers'
+import { createTestCore, person } from '../../core/testing'
+import { clientAddress } from './client-address'
+import { createFailureLimiter, type FailureLimiter } from './failures'
+import { runGate, type GateOutcome } from './gate'
+
+let clock: ReturnType<typeof createTestCore>
+let goodKey: string
+let failures: FailureLimiter & { failed: string[] }
+let authenticate: (key: string) => ReturnType<typeof authenticateKey>
+
+beforeEach(() => {
+  const core = createTestCore()
+  clock = core
+  goodKey = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
+  const real = createFailureLimiter(core.clock)
+  const failed: string[] = []
+  failures = {
+    failed,
+    check: address => real.check(address),
+    fail(address) {
+      failed.push(address)
+      real.fail(address)
+    },
+  }
+  authenticate = key => authenticateKey(core, key)
+})
+
+function gate(method: string, url: string, headers: Record<string, string> = {}, client: string | null = null): GateOutcome {
+  return runGate({ method, url, headers: new Headers(headers), client }, { authenticate, failures })
+}
+
+const pass = (o: GateOutcome) => expect(o.action).toBe('pass')
+const rejected = (o: GateOutcome, status: number, code: string) => expect(o).toMatchObject({ action: 'reject', status, code })
+/** The response headers of a rejection. */
+const headersOf = (o: GateOutcome): Record<string, string> => (o.action === 'reject' && o.headers) || {}
+
+describe('runGate', () => {
+  it('leaves non-API paths alone', () => pass(gate('GET', '/')))
+  it('rejects a credential in the URL before anything else, even on health', () => {
+    for (const p of ['key', 'API_KEY', 'token', 'access_token', 'password', 'Authorization'])
+      rejected(gate('GET', `/api/health?${p}=hl_abc`), 400, 'credential_in_url')
+  })
+  it('caps and frames bodies from the headers', () => {
+    rejected(gate('POST', '/api/v1/messages', { 'content-length': '1048577', 'authorization': `Bearer ${goodKey}` }), 413, 'too_large')
+    rejected(gate('POST', '/api/v1/messages', { 'transfer-encoding': 'chunked' }), 411, 'length_required')
+    rejected(gate('POST', '/api/v1/messages', { 'content-length': 'abc' }), 400, 'invalid')
+  })
+  it('lets health through without a credential', () => pass(gate('GET', '/api/health')))
+  it('404s an unknown API path before looking at any credential', () => {
+    const o = gate('GET', '/api/v1/nope', { authorization: 'Bearer hl_wrong' })
+    rejected(o, 404, 'not_found')
+    expect(failures.failed).toEqual([])
+  })
+  it('401s a missing credential without counting it', () => {
+    const o = gate('GET', '/api/v1/me')
+    rejected(o, 401, 'unauthenticated')
+    expect(headersOf(o)['www-authenticate']).toBe('Bearer')
+    expect(failures.failed).toEqual([])
+  })
+  it('authenticates a key, tolerating scheme case and spacing', () => {
+    for (const h of [`Bearer ${goodKey}`, `bearer ${goodKey}`, `  Bearer   ${goodKey}  `]) {
+      const o = gate('GET', '/api/v1/me', { authorization: h })
+      expect(o).toMatchObject({ action: 'pass', caller: { name: 'alerts' } })
+    }
+  })
+  it('counts a bad key against the address and locks it out after 10', () => {
+    for (let i = 0; i < 10; i++) rejected(gate('GET', '/api/v1/me', { authorization: 'Bearer hl_wrong' }, '192.0.2.10'), 401, 'unauthenticated')
+    const locked = gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, '192.0.2.10')
+    rejected(locked, 429, 'rate_limited')
+    expect(Number(headersOf(locked)['retry-after'])).toBeGreaterThan(0)
+    pass(gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, '192.0.2.11')) // another address is unaffected
+    clock.advance(600_001)
+    pass(gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, '192.0.2.10'))
+  })
+  it('requires JSON for a POST body', () => rejected(gate('POST', '/api/v1/messages', { 'authorization': `Bearer ${goodKey}`, 'content-length': '5', 'content-type': 'text/plain' }), 415, 'invalid'))
+})
+
+describe('clientAddress', () => {
+  it('ignores forwarded headers from an untrusted peer', () => expect(clientAddress('203.0.113.5', '198.51.100.1', [])).toBe('203.0.113.5'))
+  it('takes the right-most untrusted hop behind a trusted proxy', () => expect(clientAddress('192.0.2.10', '198.51.100.1, 203.0.113.7', ['192.0.2.10'])).toBe('203.0.113.7'))
+  it('skips trusted hops in the chain', () => expect(clientAddress('192.0.2.10', '203.0.113.7, 192.0.2.11', ['192.0.2.10', '192.0.2.11'])).toBe('203.0.113.7'))
+  it('falls back to the peer when the header is absent or all trusted', () => expect(clientAddress('192.0.2.10', null, ['192.0.2.10'])).toBe('192.0.2.10'))
+  // Node reports an IPv4 peer on a dual-stack socket in IPv4-mapped IPv6 form; it must still match a trusted IPv4 entry.
+  it('treats an IPv4-mapped IPv6 peer as the IPv4 address', () => {
+    expect(clientAddress('::ffff:192.0.2.10', '203.0.113.7', ['192.0.2.10'])).toBe('203.0.113.7')
+    expect(clientAddress('192.0.2.10', '203.0.113.7, ::ffff:192.0.2.11', ['::ffff:192.0.2.10', '192.0.2.11'])).toBe('203.0.113.7')
+  })
+})
