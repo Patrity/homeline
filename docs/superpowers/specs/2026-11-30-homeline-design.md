@@ -505,7 +505,7 @@ Added 2026-11-30, after the first build step (core and sending) and its reviews.
 - **One reading of the path.** The gate refuses any API request whose path it and the router would read differently, or that contains `%`, `\`, an empty or dot segment, or a trailing slash. It does not normalise.
 - **The failed-credential counter is bounded.** It tracks at most 50 000 sources, treats a whole IPv6 /64 as one source, and also refuses valid keys from a locked-out source.
 - **Request bodies are capped at 256 KiB** in this step. The text of a refused send is kept in the audit log up to 4 000 characters.
-- **Not yet safe to expose.** Reads have no rate limit until the step that adds the remaining routes. Homeline should not be reachable from the internet before then.
+- **Not yet safe to expose.** Reads have no rate limit until the step that adds the remaining routes. Homeline should not be reachable from the internet before then. (Closed by the reads step; see "Amendments from the reads step".)
 
 **The audit log**
 
@@ -543,8 +543,8 @@ Added 2026-12-01, after step A (inbound and send fixes) and its reviews. They we
 
 - A message whose outcome is unknown, while BlueBubbles cannot be asked, still stays in that state past its expiry until BlueBubbles answers.
 - The scan follows creation dates. A message that lands late, dated more than 5 minutes before a newer message from someone else that was already scanned, is missed by the scan (the live feed still reports it). Following the order of arrival instead would close this.
-- Events are not pruned yet, and reads of the event log are not rate-limited.
-- Nothing limits how many long-polls one key holds open.
+- Events are not pruned yet, and reads of the event log are not rate-limited. (Closed by the reads step.)
+- Nothing limits how many long-polls one key holds open. (Closed by the reads step.)
 
 ## Amendments from the reads step
 
@@ -563,7 +563,7 @@ Added 2026-12-01, after step B (reads and limits) and its reviews. They were dec
 
 - **Every key is limited to 120 requests a minute**, counted at the gate for any request with a valid key. Only the first refusal in a window is written to the audit log, so a caller that keeps going cannot grow it. The answer is 429 `too_many_requests` with `Retry-After`.
 - **A key may hold 2 long-polls open.** A third answers 429 `too_many_waits`.
-- **Tapbacks, typing and mark-as-read are not queued.** When BlueBubbles cannot be reached the answer is 503 with `Retry-After` and the caller retries. Such a call still counts against the caller's per-minute rate (and a tapback against the daily cap), because its outcome is unknown; a call BlueBubbles refused does not count.
+- **Tapbacks, typing and mark-as-read are not queued.** When BlueBubbles cannot be reached the answer is 503 with `Retry-After` and the caller retries. Such a call still counts against the caller's per-minute rate (and a tapback against the daily cap), because its outcome is unknown. A tapback BlueBubbles refused answers 502 `backend_refused` and does not count.
 
 **Retention and recovery**
 

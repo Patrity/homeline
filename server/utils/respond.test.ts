@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { Message } from '../../core/types'
 import type { OutEvent } from '../../core/events/read'
 import type { ThreadItem } from '../../core/chats/read'
-import { sendResponse, serialiseEvent, serialiseMessage, serialiseThreadItem } from './respond'
+import { createTestCore, person, stranger } from '../../core/testing'
+import { createCaller, revokeCaller, updateCaller } from '../../core/callers/callers'
+import { listAudit } from '../../core/audit/audit'
+import { freshCaller, sendResponse, serialiseEvent, serialiseMessage, serialiseThreadItem } from './respond'
 
 function message(patch: Partial<Message>): Message {
   return {
@@ -103,5 +106,36 @@ describe('the serialised thread item', () => {
       tapback: 'like', removed: true, target_message_id: 'msg_1',
     })
     expect('text' in out).toBe(false)
+  })
+})
+
+// Reading a request body is a wait; a key revoked or expired meanwhile must not act with the caller the request began with.
+describe('the caller reloaded after a body was read', () => {
+  const make = () => {
+    const core = createTestCore()
+    const { caller } = createCaller(core, { kind: 'key', name: 'present', permissions: ['presence'], recipients: [person] })
+    return { core, caller }
+  }
+
+  it('is the caller as stored now, with a list narrowed since the request began', () => {
+    const { core, caller } = make()
+    updateCaller(core, caller.id, { recipients: [stranger] })
+    const fresh = freshCaller(core, caller, 'presence.typing', null)
+    expect(fresh?.recipients).toEqual([stranger])
+    expect(listAudit(core, { actorId: caller.id, action: 'presence.typing' })).toHaveLength(0)
+  })
+
+  it('is null for a revoked caller, and the refusal is audited', () => {
+    const { core, caller } = make()
+    revokeCaller(core, caller.id)
+    expect(freshCaller(core, caller, 'presence.typing', '192.0.2.10')).toBeNull()
+    expect(listAudit(core, { actorId: caller.id, action: 'presence.typing' })[0]).toMatchObject({ result: 'refused', reason: 'permission_denied', clientAddress: '192.0.2.10' })
+  })
+
+  it('is null for a caller that has expired', () => {
+    const { core, caller } = make()
+    updateCaller(core, caller.id, { expiresAt: new Date(core.clock().getTime() + 1000) })
+    core.advance(2000)
+    expect(freshCaller(core, caller, 'presence.read', null)).toBeNull()
   })
 })
