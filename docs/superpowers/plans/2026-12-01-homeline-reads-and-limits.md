@@ -191,9 +191,9 @@ export function markRead(core: Core, caller: Caller, chat: string, ctx?: Ctx): P
   4. Reload the caller; gone, revoked, expired or without `react` → 403 `permission_denied`.
   5. The target's chat is on the caller's list, else **404 `not_found`** (the answer must not confirm that the message exists). The audit entry's reason is `recipient_not_allowed`.
   6. `checkAction(core, caller, 'tapback', chat)`; a refusal is returned as it is. Then `recordAction`, with no `await` between the two.
-  7. `core.backend.sendTapback(...)`. `{ ok: false }` → `forgetAction`, 502 `backend_refused`. `BackendUnavailable` → `forgetAction`, 503.
+  7. `core.backend.sendTapback(...)`. `{ ok: false }` → `forgetAction`, 502 `backend_refused`. `BackendUnavailable` → 503, and the attempt stays counted (the outcome is unknown; the tapback may have been applied).
   8. Audit `reaction.add` or `reaction.remove`, result `ok`, with `to`, `messageId` as given, `detail: { tapback }`.
-- Rules for `setTyping` and `markRead`: `presence` permission → parse the chat (400 `invalid_chat`) → `checkAction` (`'typing'` or `'read'`) and `recordAction` together → the backend call; `BackendUnavailable` → `forgetAction`, 503. Audit `presence.typing` with `detail: { on }`, or `presence.read`.
+- Rules for `setTyping` and `markRead`: `presence` permission → parse the chat (400 `invalid_chat`) → `checkAction` (`'typing'` or `'read'`) and `recordAction` together → the backend call; `BackendUnavailable` → 503, and the call stays counted. Audit `presence.typing` with `detail: { on }`, or `presence.read`.
 - Every refusal and every backend failure is audited (`refused` or `error`) with its reason. The 503 uses the same `Retry-After` value as the events read.
 
 - [ ] **Step 1: Failing tests** in `actions.test.ts`:
@@ -206,7 +206,7 @@ export function markRead(core: Core, caller: Caller, chat: string, ctx?: Ctx): P
   - Rate: with `ratePerMinute: 2`, the third action in a minute (any mix of tapback, typing, read) → 429 `rate_limited`, and the backend was not called for it.
   - Daily cap: with `dailyCap: 1` and one send today → `react` is 429 `daily_cap_reached`; `setTyping` still works.
   - Backend refusal → 502 `backend_refused`, and the action is not counted afterwards (a following action within the rate passes).
-  - Actions down → 503 with `retryAfterSeconds`, not counted, audited as an error.
+  - Actions down → 503 with `retryAfterSeconds`, still counted, audited as an error.
   - Caller revoked while `getMessage` is pending (hold it open) → 403, no tapback sent.
   - `setTyping(true)` and `setTyping(false)` reach the fake with `on` as given; `markRead` reaches the fake; each needs `presence` (403), a parseable chat (400), and a chat on the list (403 `recipient_not_allowed`, backend not called).
   - No audit entry written by this module holds message text.

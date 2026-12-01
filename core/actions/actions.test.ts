@@ -135,13 +135,14 @@ describe('react', () => {
     expect(await react(core, caller, inboundMessageId(m.guid), 'love', false)).toEqual({ ok: true })
   })
 
-  it('answers 503 with a retry time when actions are down, does not count the action, and audits an error', async () => {
+  // An unreachable or slow backend may still have applied the tapback, so the attempt counts against the limits.
+  it('answers 503 with a retry time when actions are down, still counts the attempt, and audits an error', async () => {
     const { core, fake, make, actionCount } = setup()
     const caller = make('reactor', ['react'])
     const m = fake.receive({ from: person.address })
     fake.setActionsDown(true)
     expect(await react(core, caller, inboundMessageId(m.guid), 'love', false)).toMatchObject({ ok: false, status: 503, code: 'backend_unavailable', retryAfterSeconds: 5 })
-    expect(actionCount()).toBe(0)
+    expect(actionCount()).toBe(1)
     expect(listAudit(core, { actorId: caller.id })[0]).toMatchObject({ result: 'error', reason: 'backend_unavailable' })
   })
 
@@ -203,13 +204,13 @@ describe('setTyping and markRead', () => {
     expect(listAudit(core, { actorId: caller.id, action: 'presence.read' })[0]).toMatchObject({ result: 'refused', reason: 'recipient_not_allowed', to: stranger })
   })
 
-  it('answers 503 when actions are down and does not count the call', async () => {
+  it('answers 503 when actions are down and still counts the calls', async () => {
     const { core, fake, make, actionCount } = setup()
     const caller = make('present', ['presence'])
     fake.setActionsDown(true)
     expect(await setTyping(core, caller, person.address, true)).toMatchObject({ ok: false, status: 503, retryAfterSeconds: 5 })
     expect(await markRead(core, caller, person.address)).toMatchObject({ ok: false, status: 503 })
-    expect(actionCount()).toBe(0)
+    expect(actionCount()).toBe(2)
     expect(listAudit(core, { actorId: caller.id })[0]).toMatchObject({ result: 'error', reason: 'backend_unavailable' })
   })
 

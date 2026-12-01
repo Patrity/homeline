@@ -32,8 +32,8 @@ function permissionMessage(permission: string): string {
   return `this caller does not have the ${permission} permission`
 }
 
-/** Why the caller as stored now may not use `permission`, or null when it may. */
-function staleCaller(core: Core, callerId: string, permission: 'react' | 'presence'): Caller | null {
+/** The caller as stored now, or null when it is gone, revoked, expired or without `permission`. */
+function currentCaller(core: Core, callerId: string, permission: 'react' | 'presence'): Caller | null {
   const fresh = getCaller(core, callerId)
   if (!fresh || fresh.id !== callerId || fresh.revokedAt !== null) return null
   if (fresh.expiresAt !== null && fresh.expiresAt.getTime() <= core.clock().getTime()) return null
@@ -106,7 +106,7 @@ export async function react(core: Core, caller: Caller, messageId: string, tapba
   }
 
   // 4. judge the caller as stored now
-  const fresh = staleCaller(core, caller.id, 'react')
+  const fresh = currentCaller(core, caller.id, 'react')
   if (!fresh) return denied()
 
   // 5. the chat is on the list; otherwise the message is not there as far as this caller can tell
@@ -125,8 +125,9 @@ export async function react(core: Core, caller: Caller, messageId: string, tapba
   try {
     outcome = await core.backend.sendTapback({ chat, targetGuid: guid, tapback: tapback as Tapback, remove })
   } catch (err) {
-    forgetAction(core, counted)
+    // The outcome is unknown: the tapback may have been applied. It stays counted, so a slow backend cannot be used to exceed the limits.
     if (err instanceof BackendUnavailable) return unavailable(chat)
+    audit('error', { reason: 'internal', to: chat })
     throw err
   }
   if (!outcome.ok) {
@@ -166,16 +167,17 @@ async function presence(
     audit('refused', { reason: checked.refusal.code, to })
     return fromRefusal(checked.refusal)
   }
-  const counted = recordAction(core, caller.id, kind)
+  recordAction(core, caller.id, kind)
 
   try {
     await call(to)
   } catch (err) {
-    forgetAction(core, counted)
+    // The outcome is unknown, so the call stays counted.
     if (err instanceof BackendUnavailable) {
       audit('error', { reason: 'backend_unavailable', to })
       return { ok: false, status: 503, code: 'backend_unavailable', message: UNAVAILABLE_MESSAGE, retryAfterSeconds: RETRY_AFTER_SECONDS }
     }
+    audit('error', { reason: 'internal', to })
     throw err
   }
   audit('ok', { to })
