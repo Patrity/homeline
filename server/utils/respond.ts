@@ -9,11 +9,16 @@ export function errorBody(code: string, message: string): ErrorBody {
   return { error: { code, message } }
 }
 
-/** Logs an unexpected error by name and code only (its message can quote message text or configuration) and answers 500 without detail. */
-export function internalError(event: H3Event, err: unknown): ErrorBody {
+/** Logs an unexpected error by name and code only: its message can quote message text or configuration. */
+export function logUnexpected(event: H3Event, err: unknown): void {
   const name = err instanceof Error ? err.name : 'unknown error'
   const code = err instanceof Error ? (err as { code?: unknown }).code : undefined
   console.error(`[homeline] ${event.method} ${event.path.split('?')[0]} failed: ${name}${typeof code === 'string' ? ` (${code})` : ''}`)
+}
+
+/** Logs an unexpected error (see logUnexpected) and answers 500 without detail. */
+export function internalError(event: H3Event, err: unknown): ErrorBody {
+  logUnexpected(event, err)
   setResponseStatus(event, 500)
   return errorBody('internal', 'Internal error')
 }

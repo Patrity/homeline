@@ -1,9 +1,14 @@
 import type { Caller } from '../../core/types'
 import type { FailureLimiter } from './failures'
+import { errorBody } from './respond'
 
 export const MAX_BODY_BYTES = 1_048_576
 
-export interface GateRequest { method: string; url: string; headers: Headers; client: string | null }
+/**
+ * `url` is the raw request target. `routerPath` is the path the router will match (h3's `event.path`, which is
+ * percent-decoded); anything from a `?` on is ignored.
+ */
+export interface GateRequest { method: string; url: string; routerPath: string; headers: Headers; client: string | null }
 export type GateOutcome =
   | { action: 'pass'; caller?: Caller }
   | { action: 'reject'; status: number; code: string; message: string; headers?: Record<string, string> }
@@ -18,8 +23,37 @@ function reject(status: number, code: string, message: string, headers?: Record<
   return { action: 'reject', status, code, message, ...(headers ? { headers } : {}) }
 }
 
+function beforeQuery(s: string): string {
+  const at = s.indexOf('?')
+  return at === -1 ? s : s.slice(0, at)
+}
+
 function isApiPath(path: string): boolean {
-  return path === '/api' || path.startsWith('/api/')
+  const lower = path.toLowerCase()
+  return lower === '/api' || lower.startsWith('/api/')
+}
+
+function safeDecode(path: string): string {
+  try {
+    return decodeURIComponent(path)
+  }
+  catch {
+    return path
+  }
+}
+
+/** True when the request is for the API by any reading: the raw path, the router's path, or the raw path decoded. */
+export function isApiBound(url: string, routerPath: string): boolean {
+  const raw = beforeQuery(url)
+  return isApiPath(raw) || isApiPath(beforeQuery(routerPath)) || isApiPath(safeDecode(raw))
+}
+
+/** A path both the gate and the router read the same way, with nothing that would need normalising. */
+function isWellFormed(raw: string, routerPath: string): boolean {
+  if (raw !== routerPath) return false
+  if (raw.includes('%') || raw.includes('\\')) return false
+  if (raw.length > 1 && raw.endsWith('/')) return false
+  return raw.split('/').slice(1).every(segment => segment !== '' && segment !== '.' && segment !== '..')
 }
 
 function isKnownRoute(method: string, path: string): boolean {
@@ -31,9 +65,12 @@ function isKnownRoute(method: string, path: string): boolean {
 /** Decides whether an HTTP request may reach a route. Pure: the framework adapter is server/middleware/gate.ts. */
 export function runGate(req: GateRequest, deps: { authenticate(key: string): Caller | null; failures: FailureLimiter }): GateOutcome {
   const queryAt = req.url.indexOf('?')
-  const path = queryAt === -1 ? req.url : req.url.slice(0, queryAt)
-  if (!isApiPath(path)) return { action: 'pass' }
+  const path = beforeQuery(req.url)
+  if (!isApiBound(req.url, req.routerPath)) return { action: 'pass' }
   const method = req.method.toUpperCase()
+
+  // 0. One path, read the same way by the gate and the router; nothing is normalised.
+  if (!isWellFormed(path, beforeQuery(req.routerPath))) return reject(400, 'invalid', 'Malformed request path')
 
   // 1. No credential in the URL, on any API path.
   if (queryAt !== -1) {
@@ -91,3 +128,32 @@ export function runGate(req: GateRequest, deps: { authenticate(key: string): Cal
   // 9.
   return { action: 'pass', caller }
 }
+
+/** Thrown by `authenticate` when the core is not available; answered as 503. */
+export class GateUnavailable extends Error {}
+
+export type GateResponse =
+  | { action: 'pass'; caller?: Caller }
+  | { action: 'respond'; status: number; headers: Record<string, string>; body: { error: { code: string; message: string } } }
+
+/**
+ * runGate, with its outcome turned into a response. An exception never escapes: GateUnavailable is 503,
+ * anything else is reported to `onError` and answered 500 with a fixed body.
+ */
+export function gateResponse(
+  req: GateRequest,
+  deps: { authenticate(key: string): Caller | null; failures: FailureLimiter; onError(err: unknown): void },
+): GateResponse {
+  let outcome: GateOutcome
+  try {
+    outcome = runGate(req, deps)
+  }
+  catch (err) {
+    if (err instanceof GateUnavailable) return { action: 'respond', status: 503, headers: {}, body: errorBody('unavailable', 'Homeline is not available.') }
+    deps.onError(err)
+    return { action: 'respond', status: 500, headers: {}, body: errorBody('internal', 'Internal error') }
+  }
+  if (outcome.action === 'pass') return outcome
+  return { action: 'respond', status: outcome.status, headers: outcome.headers ?? {}, body: errorBody(outcome.code, outcome.message) }
+}
+

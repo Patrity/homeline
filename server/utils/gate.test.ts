@@ -3,7 +3,7 @@ import { createCaller, authenticateKey } from '../../core/callers/callers'
 import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
-import { runGate, type GateOutcome } from './gate'
+import { gateResponse, GateUnavailable, runGate, type GateOutcome } from './gate'
 
 let clock: ReturnType<typeof createTestCore>
 let goodKey: string
@@ -19,6 +19,7 @@ beforeEach(() => {
   failures = {
     failed,
     check: address => real.check(address),
+    stats: () => real.stats(),
     fail(address) {
       failed.push(address)
       real.fail(address)
@@ -27,8 +28,19 @@ beforeEach(() => {
   authenticate = key => authenticateKey(core, key)
 })
 
-function gate(method: string, url: string, headers: Record<string, string> = {}, client: string | null = null): GateOutcome {
-  return runGate({ method, url, headers: new Headers(headers), client }, { authenticate, failures })
+/** The path as h3's router sees it: the raw path, percent-decoded. */
+function routerView(url: string): string {
+  const path = url.split('?')[0]!
+  try {
+    return decodeURI(path)
+  }
+  catch {
+    return path
+  }
+}
+
+function gate(method: string, url: string, headers: Record<string, string> = {}, client: string | null = null, routerPath = routerView(url)): GateOutcome {
+  return runGate({ method, url, routerPath, headers: new Headers(headers), client }, { authenticate, failures })
 }
 
 const pass = (o: GateOutcome) => expect(o.action).toBe('pass')
@@ -37,7 +49,29 @@ const rejected = (o: GateOutcome, status: number, code: string) => expect(o).toM
 const headersOf = (o: GateOutcome): Record<string, string> => (o.action === 'reject' && o.headers) || {}
 
 describe('runGate', () => {
-  it('leaves non-API paths alone', () => pass(gate('GET', '/')))
+  it('leaves non-API paths alone', () => {
+    pass(gate('GET', '/'))
+    pass(gate('GET', '/settings/keys'))
+    pass(gate('GET', '/apiary'))
+  })
+  // The router decodes the path before matching, so a path the gate reads differently could reach a route ungated.
+  it('refuses an API path the router would read differently, before anything else', () => {
+    for (const url of ['/%61pi/v1/me', '/ap%69/v1/messages', '/%61pi/health', '/api/v1/%6De', '/api/v1/me/', '/api/', '/api//v1/me',
+      '/api/./v1/me', '/api/v1/../v1/me', '/api/v1\\me', '/api/v1/messages/msg%2Fx', '/api/health/']) {
+      const o = gate('GET', url, { 'authorization': `Bearer ${goodKey}`, 'content-length': '99999999' })
+      rejected(o, 400, 'invalid')
+      expect(o).toMatchObject({ message: 'Malformed request path' })
+    }
+    // Same raw path, but the router was handed something else.
+    rejected(gate('GET', '/api/v1/me', { authorization: `Bearer ${goodKey}` }, null, '/api/v1/other'), 400, 'invalid')
+    // Upper case is well formed, the same to both views, and not a known route.
+    rejected(gate('GET', '/API/v1/me', { authorization: `Bearer ${goodKey}` }), 404, 'not_found')
+    expect(failures.failed).toEqual([])
+  })
+  it('still reads percent signs in the query string as query, not path', () => {
+    rejected(gate('GET', '/api/health?x=%41&token=1'), 400, 'credential_in_url')
+    pass(gate('GET', '/api/health?x=%41'))
+  })
   it('rejects a credential in the URL before anything else, even on health', () => {
     for (const p of ['key', 'API_KEY', 'token', 'access_token', 'password', 'Authorization'])
       rejected(gate('GET', `/api/health?${p}=hl_abc`), 400, 'credential_in_url')
@@ -86,5 +120,36 @@ describe('clientAddress', () => {
   it('treats an IPv4-mapped IPv6 peer as the IPv4 address', () => {
     expect(clientAddress('::ffff:192.0.2.10', '203.0.113.7', ['192.0.2.10'])).toBe('203.0.113.7')
     expect(clientAddress('192.0.2.10', '203.0.113.7, ::ffff:192.0.2.11', ['::ffff:192.0.2.10', '192.0.2.11'])).toBe('203.0.113.7')
+  })
+})
+
+describe('gateResponse', () => {
+  const req = (url: string, headers: Record<string, string> = {}) => ({ method: 'GET', url, routerPath: routerView(url), headers: new Headers(headers), client: '192.0.2.10' })
+
+  // An unexpected failure inside the gate must not leak its message or a stack trace.
+  it('answers 500 internal with the fixed body when authenticate throws, and reports the error', () => {
+    const seen: unknown[] = []
+    const boom = new Error('secret detail')
+    const r = gateResponse(req('/api/v1/me', { authorization: 'Bearer hl_x' }), {
+      authenticate() { throw boom },
+      failures,
+      onError: err => seen.push(err),
+    })
+    expect(r).toEqual({ action: 'respond', status: 500, headers: {}, body: { error: { code: 'internal', message: 'Internal error' } } })
+    expect(seen).toEqual([boom])
+  })
+  it('answers 503 unavailable when the core is not available', () => {
+    const r = gateResponse(req('/api/v1/me', { authorization: 'Bearer hl_x' }), {
+      authenticate() { throw new GateUnavailable() },
+      failures,
+      onError: () => { throw new Error('not an unexpected error') },
+    })
+    expect(r).toMatchObject({ action: 'respond', status: 503, body: { error: { code: 'unavailable' } } })
+  })
+  it('maps a rejection to its status, headers and error body, and a pass to its caller', () => {
+    expect(gateResponse(req('/api/v1/me'), { authenticate, failures, onError: () => {} }))
+      .toEqual({ action: 'respond', status: 401, headers: { 'www-authenticate': 'Bearer' }, body: { error: { code: 'unauthenticated', message: expect.any(String) } } })
+    expect(gateResponse(req('/api/v1/me', { authorization: `Bearer ${goodKey}` }), { authenticate, failures, onError: () => {} }))
+      .toMatchObject({ action: 'pass', caller: { name: 'alerts' } })
   })
 })

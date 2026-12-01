@@ -1,4 +1,5 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -92,6 +93,54 @@ describe('the messages and me routes', async () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('content-type') ?? '').not.toContain('text/html')
     expect(await res.text()).toBe('')
+  })
+  // The router matches the percent-decoded path; a path the gate would read differently must be refused by the gate itself.
+  describe('paths the router would read differently', () => {
+    /** Sends the request target exactly as written: no joining or normalising on the way. */
+    const raw = (path: string, init: RequestInit = {}) => globalThis.fetch(url('/').replace(/\/$/, '') + path, init)
+    const expectRefused = async (res: Response) => {
+      expect(res.status).toBe(400)
+      expect(res.headers.get('cache-control')).toBe('no-store')
+      expect(await res.json()).toEqual({ error: { code: 'invalid', message: 'Malformed request path' } })
+    }
+
+    it('refuses an encoded /api prefix even with a valid key', async () => {
+      await expectRefused(await raw('/%61pi/v1/me', { headers: { authorization: `Bearer ${key}` } }))
+      await expectRefused(await raw('/%61pi/health'))
+    })
+    it('refuses an encoded prefix before looking at the body size', async () => {
+      // fetch will not send a Content-Length that does not match its body, so this request is written by hand.
+      const { port, hostname } = new URL(url('/'))
+      const reply = await new Promise<string>((resolve, reject) => {
+        const socket = connect(Number(port), hostname, () => {
+          socket.write(`POST /ap%69/v1/messages HTTP/1.1\r\nHost: ${hostname}\r\nAuthorization: Bearer ${key}\r\nContent-Type: application/json\r\nContent-Length: 2000000\r\n\r\n{}`)
+        })
+        let data = ''
+        socket.setEncoding('utf8')
+        socket.on('data', (chunk: string) => {
+          data += chunk
+          if (data.includes('\r\n\r\n') && data.includes('}}')) socket.destroy()
+        })
+        socket.on('close', () => resolve(data))
+        socket.on('error', reject)
+      })
+      expect(reply).toMatch(/^HTTP\/1\.1 400 /)
+      expect(reply.toLowerCase()).toContain('cache-control: no-store')
+      expect(reply).toContain('"Malformed request path"')
+    })
+    it('refuses a trailing slash, an empty segment and an encoded character after /api/', async () => {
+      for (const path of ['/api/v1/me/', '/api//v1/me', '/api/v1/%6De'])
+        await expectRefused(await raw(path, { headers: { authorization: `Bearer ${key}` } }))
+    })
+    it('answers upper-case /API with 404: it is well formed and read the same by both, but is no route', async () => {
+      const res = await raw('/API/v1/me', { headers: { authorization: `Bearer ${key}` } })
+      expect(res.status).toBe(404)
+      expect(res.headers.get('cache-control')).toBe('no-store')
+    })
+    it('leaves non-API paths alone', async () => {
+      const res = await raw('/')
+      expect(res.headers.get('cache-control')).not.toBe('no-store')
+    })
   })
   it('refuses a key in the query string', async () => {
     expect((await fetch(url(`/api/v1/me?key=${key}`))).status).toBe(400)

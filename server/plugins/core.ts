@@ -28,8 +28,18 @@ function describeError(err: unknown): string {
 /**
  * Builds the core synchronously, then runs the health check and the recovery of interrupted sends.
  * The queue (and so every route) waits for that recovery: taking over a send that is in flight could send it twice.
+ * If any of it fails, the failure is logged once and the process exits non-zero, for the supervisor to see.
  */
 export default defineNitroPlugin((nitroApp) => {
+  let closed = false
+
+  function startupFailed(err: unknown): never {
+    // These two messages name a variable or a path, never a secret; anything else is logged by name and code.
+    const safe = err instanceof ConfigError || err instanceof MigrationsNotFound
+    console.error(`[homeline] startup failed: ${safe ? err.message : describeError(err)}`)
+    process.exit(1)
+  }
+
   let core: Core
   try {
     const config = loadConfig(process.env)
@@ -38,17 +48,10 @@ export default defineNitroPlugin((nitroApp) => {
     console.info(`[homeline] database at ${config.dataDir}/homeline.db; using ${describeBackend(config)}`)
   }
   catch (err) {
-    // These two messages name a variable or a path, never a secret.
-    const safe = err instanceof ConfigError || err instanceof MigrationsNotFound
-    console.error(`[homeline] startup failed: ${safe ? err.message : describeError(err)}`)
-    const failed = Promise.reject(new Error('Homeline did not start'))
-    failed.catch(() => {})
-    setCoreStartup(failed)
-    return
+    startupFailed(err)
   }
 
   let timer: ReturnType<typeof setInterval> | undefined
-  let closed = false
 
   const ready = (async () => {
     const health = await core.health.check(true)
@@ -62,7 +65,10 @@ export default defineNitroPlugin((nitroApp) => {
     }
     return core
   })()
-  ready.catch(err => console.error(`[homeline] startup failed: ${describeError(err)}`))
+  // A failure caused by shutting down while starting is not a startup failure.
+  ready.catch((err) => {
+    if (!closed) startupFailed(err)
+  })
   setCoreStartup(ready)
 
   nitroApp.hooks.hook('close', () => {
