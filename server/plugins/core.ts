@@ -4,7 +4,7 @@ import { MigrationsNotFound } from '../../core/db/client'
 import { createCore, type Core } from '../../core/index'
 import { recoverInterrupted } from '../../core/messages/queue'
 import { setCoreStartup } from '../utils/core'
-import { createQueueTimer, describeError, healthLine, startInbound, startupLine } from '../utils/startup'
+import { createPruneTimer, createQueueTimer, describeError, healthLine, startInbound, startupLine } from '../utils/startup'
 
 const TICK_MS = 2000
 
@@ -44,6 +44,7 @@ export default defineNitroPlugin((nitroApp) => {
 
   let timer: ReturnType<typeof setInterval> | undefined
   let stopInbound: (() => void) | undefined
+  let stopPrune: (() => void) | undefined
 
   const ready = (async () => {
     console.info(healthLine(await core.health.check(true)))
@@ -51,6 +52,7 @@ export default defineNitroPlugin((nitroApp) => {
     if (!closed) {
       timer = setInterval(createQueueTimer(core, err => console.error(`[homeline] queue tick failed: ${describeError(err)}`)), TICK_MS)
       timer.unref()
+      stopPrune = createPruneTimer(core, err => console.error(`[homeline] retention failed: ${describeError(err)}`))
       stopInbound = startInbound(core, err => console.error(`[homeline] inbound failed: ${describeError(err)}`))
     }
     return core
@@ -64,6 +66,7 @@ export default defineNitroPlugin((nitroApp) => {
   nitroApp.hooks.hook('close', () => {
     closed = true
     stopInbound?.()
+    stopPrune?.()
     if (timer) clearInterval(timer)
     core.db.$client.close()
   })

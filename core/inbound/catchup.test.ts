@@ -18,7 +18,8 @@ function setup() {
   const allEvents = () => core.db.select().from(events).all()
   const sendOne = async () => {
     const { caller } = createCaller(core, { kind: 'key', name: `k${Math.random()}`, permissions: ['send'], recipients: [person] })
-    const m = enqueue(core, { callerId: caller.id, to: person, text: 'outbound', expiresAt: new Date(core.clock().getTime() + 3_600_000) })
+    // Expires after the scan's overlap plus the time moveCursorPast advances, so a test that moves the clock past the overlap still has a live message.
+    const m = enqueue(core, { callerId: caller.id, to: person, text: 'outbound', expiresAt: new Date(core.clock().getTime() + 3 * 3_600_000) })
     return attempt(core, m.id)
   }
   /** Moves the cursor well past anything sent so far, so the scan's overlap no longer reaches it and only the refresh can see it. */
@@ -239,6 +240,35 @@ describe('catchUp', () => {
     expect(allEvents().map(e => e.backendGuid)).toEqual([late.guid])
   })
 
+  // The overlap is an hour: a message that lands in the database late, dated before the position, is still found.
+  it('records an inbound message dated 50 minutes before the position that appears after a run moved the position', async () => {
+    const { core, fake, cursor, allEvents } = setup()
+    await catchUp(core)
+    core.advance(2 * 3_600_000)
+    fake.receive({ from: person.address })
+    await catchUp(core)
+    const position = cursor()!
+    const late = fake.receive({ from: person.address })
+    fake.inbox[fake.inbox.length - 1]!.createdAt = new Date(position - 50 * 60_000)
+    const r = await catchUp(core)
+    expect(r.recorded).toBe(1)
+    expect(allEvents().map(e => e.backendGuid)).toContain(late.guid)
+  })
+
+  it('does not record an inbound message dated 70 minutes before the position', async () => {
+    const { core, fake, cursor, allEvents } = setup()
+    await catchUp(core)
+    core.advance(2 * 3_600_000)
+    fake.receive({ from: person.address })
+    await catchUp(core)
+    const position = cursor()!
+    const tooLate = fake.receive({ from: person.address })
+    fake.inbox[fake.inbox.length - 1]!.createdAt = new Date(position - 70 * 60_000)
+    const r = await catchUp(core)
+    expect(r.recorded).toBe(0)
+    expect(allEvents().map(e => e.backendGuid)).not.toContain(tooLate.guid)
+  })
+
   it('leaves the cursor where it was after a run that sees only own messages', async () => {
     const { core, cursor, sendOne } = setup()
     await catchUp(core)
@@ -265,9 +295,9 @@ describe('catchUp', () => {
   it('skips nothing when a run is cut short by the page limit', async () => {
     const { core, fake, allEvents } = setup()
     await catchUp(core)
-    // Spaced a second apart, so the next run's overlap window does not reach back to the first message.
+    // Spaced 5 seconds apart (720 an hour), so the next run's one-hour overlap reaches back over fewer messages than a run can read.
     for (let i = 0; i < 1100; i++) {
-      core.advance(1000)
+      core.advance(5000)
       fake.receive({ from: person.address })
     }
     const first = await catchUp(core)
@@ -284,8 +314,9 @@ describe('catchUp', () => {
     const { core, fake, cursor, allEvents } = setup()
     await catchUp(core)
     const t = cursor()!
+    // 720 an hour, so the one-hour overlap of the next run reaches back over fewer messages than a run can read.
     for (let i = 0; i < 1100; i++) {
-      core.advance(1000)
+      core.advance(5000)
       fake.inbox.push({
         guid: `own-${i}`, text: 'outbound', isFromMe: true, sender: person.address, chat: person,
         createdAt: core.clock(), deliveredAt: null, readAt: null, error: 0, association: null,

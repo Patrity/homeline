@@ -8,7 +8,7 @@ describe('loadConfig', () => {
     expect(c).toMatchObject({
       host: '127.0.0.1', port: 4747, baseUrl: null, dataDir: resolve('data'), backend: 'bluebubbles',
       blueBubblesUrl: 'http://127.0.0.1:1234', trustedProxies: [],
-      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, testRecipient: null, migrationsDir: null,
+      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, eventsRetentionDays: 30, auditRetentionDays: 90, testRecipient: null, migrationsDir: null,
     })
   })
   // A relative data directory read against whatever the current directory happens to be must at least be stated in full.
@@ -45,6 +45,17 @@ describe('loadConfig', () => {
   it('reads the migrations folder, treating blank as unset', () => {
     expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_MIGRATIONS_DIR: '/srv/homeline/migrations' }).migrationsDir).toBe('/srv/homeline/migrations')
     expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_MIGRATIONS_DIR: '  ' }).migrationsDir).toBeNull()
+  })
+  it('reads the retention days, treating blank as the default', () => {
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_EVENTS_RETENTION_DAYS: '7', HOMELINE_AUDIT_RETENTION_DAYS: '3650' }))
+      .toMatchObject({ eventsRetentionDays: 7, auditRetentionDays: 3650 })
+    expect(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_EVENTS_RETENTION_DAYS: ' ', HOMELINE_AUDIT_RETENTION_DAYS: '' }))
+      .toMatchObject({ eventsRetentionDays: 30, auditRetentionDays: 90 })
+  })
+  it('rejects retention days outside 1 to 3650 or not whole, naming the variable', () => {
+    for (const name of ['HOMELINE_EVENTS_RETENTION_DAYS', 'HOMELINE_AUDIT_RETENTION_DAYS'])
+      for (const bad of ['0', '3651', '1.5', 'abc'])
+        expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', [name]: bad })).toThrow(new RegExp(name))
   })
   // The client address is trusted from X-Forwarded-For only behind a listed proxy, compared as an address; a name or range would never match.
   it('accepts only literal IP addresses as trusted proxies', () => {

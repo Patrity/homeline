@@ -4,6 +4,7 @@ import type { Core } from '../../core/index'
 import { catchUp, CATCH_UP_INTERVAL_MS } from '../../core/inbound/catchup'
 import { handleFeedEvent } from '../../core/inbound/feed'
 import { tick } from '../../core/messages/queue'
+import { prune, PRUNE_INTERVAL_MS } from '../../core/retention'
 
 /** Where BlueBubbles is, without credentials or query string: safe to log. */
 export function describeBackend(config: Config): string {
@@ -97,5 +98,39 @@ export function startInbound(core: Core, onError: (err: unknown) => void): () =>
     stopped = true
     clearInterval(timer)
     unsubscribe()
+  }
+}
+
+const FIRST_PRUNE_MS = 60_000
+
+/**
+ * Runs the retention pass 60 seconds after start and then every PRUNE_INTERVAL_MS. A pass that throws is reported
+ * and the timer keeps going. One line is logged when something was deleted: counts only. Returns the stop function.
+ */
+export function createPruneTimer(core: Core, onError: (err: unknown) => void): () => void {
+  let stopped = false
+  let timer: ReturnType<typeof setTimeout>
+  const run = () => {
+    if (stopped) return
+    try {
+      const counts = prune(core)
+      if (counts.events > 0 || counts.audit > 0 || counts.messages > 0) {
+        console.info(`[homeline] pruned ${counts.events} events, ${counts.audit} audit entries, ${counts.messages} messages`)
+      }
+    }
+    catch (err) {
+      onError(err)
+    }
+    schedule(PRUNE_INTERVAL_MS)
+  }
+  const schedule = (ms: number) => {
+    if (stopped) return
+    timer = setTimeout(run, ms)
+    timer.unref()
+  }
+  schedule(FIRST_PRUNE_MS)
+  return () => {
+    stopped = true
+    clearTimeout(timer)
   }
 }

@@ -1,7 +1,8 @@
-import { eq, or, sql } from 'drizzle-orm'
+import { eq, or } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recordAudit } from '../audit/audit'
-import { callerRecipients, callers, events } from '../db/schema'
+import { callerRecipients, callers } from '../db/schema'
+import { endOfLog } from '../events/log'
 import { newId } from '../ids'
 import { normaliseAddress, recipientKey } from '../addresses'
 import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission, type Recipient } from '../types'
@@ -52,11 +53,6 @@ function toCaller(row: CallerRow, recipientRows: { kind: 'address' | 'group'; va
     lastUsedAt: row.lastUsedAt === null ? null : new Date(row.lastUsedAt),
     eventsCursor: row.eventsCursor,
   }
-}
-
-/** The highest `seq` in the event log, 0 when it is empty: where a caller newly granted `events` starts. */
-function endOfLog(core: Core): number {
-  return core.db.select({ seq: sql<number | null>`max(${events.seq})` }).from(events).get()?.seq ?? 0
 }
 
 function load(core: Core, where: ReturnType<typeof eq> | ReturnType<typeof or>): Caller | null {

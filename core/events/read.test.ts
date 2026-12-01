@@ -9,6 +9,8 @@ import { ingest } from '../inbound/ingest'
 import { sendMessage } from '../messages/send'
 import type { Caller, Permission, Recipient } from '../types'
 import { inboundMessageId } from './ids'
+import { endOfLog } from './log'
+import { prune } from '../retention'
 import { EVENTS_PAGE_MAX, MAX_WAIT_SECONDS, readEvents } from './read'
 
 function setup() {
@@ -534,5 +536,71 @@ describe('readEvents: an aborted wait', () => {
     expect(Date.now() - started).toBeLessThan(500)
     expect(r.events).toEqual([])
     expect(core.state.eventWaiters.size).toBe(0)
+  })
+})
+
+// Pruning deletes rows, but the log's numbering must keep going from where it was: a position stays valid and no
+// event is ever numbered twice, so a reader cannot receive an event twice or miss one.
+describe('readEvents: after the log is pruned', () => {
+  function pruned() {
+    const t = setup()
+    const old = t.make('old', ['events'])
+    for (let i = 0; i < 3; i++) t.inbound(person.address, `m${i}`)
+    return { ...t, old }
+  }
+  const pruneAll = (core: ReturnType<typeof setup>['core']) => {
+    core.advance(31 * 86_400_000)
+    expect(prune(core).events).toBe(3)
+  }
+
+  it('keeps the end of the log where it was, and starts a newly granted key there', async () => {
+    const { core, make, old, storedCursor } = pruned()
+    okEvents(await readEvents(core, old, { after: 3 }))
+    pruneAll(core)
+    expect(endOfLog(core)).toBe(3)
+    const fresh = make('fresh', ['events'])
+    expect(storedCursor(fresh.id)).toBe(3)
+    expect(okEvents(await readEvents(core, old, {})).events).toEqual([])
+    expect(storedCursor(old.id)).toBe(3)
+  })
+
+  it('numbers the next event 4 and gives it to both callers exactly once', async () => {
+    const { core, make, old, inbound } = pruned()
+    okEvents(await readEvents(core, old, { after: 3 }))
+    pruneAll(core)
+    const fresh = make('fresh', ['events'])
+    inbound(person.address, 'after prune')
+    for (const caller of [old, fresh]) {
+      const first = okEvents(await readEvents(core, caller, {}))
+      expect(first.events.map(e => e.seq)).toEqual([4])
+      expect(first.nextAfter).toBe(4)
+      expect(okEvents(await readEvents(core, caller, { after: 4 })).events).toEqual([])
+    }
+  })
+
+  it('treats an after beyond the end as the end, also when the log has been emptied', async () => {
+    const { core, old, inbound, storedCursor } = pruned()
+    pruneAll(core)
+    okEvents(await readEvents(core, old, { after: 50 }))
+    expect(storedCursor(old.id)).toBe(3)
+    inbound(person.address, 'next')
+    expect(okEvents(await readEvents(core, old, {})).events.map(e => e.seq)).toEqual([4])
+  })
+
+  it('lets a long-poll that is waiting while prune runs return normally', async () => {
+    const { core, old, inbound } = pruned()
+    okEvents(await readEvents(core, old, { after: 3 }))
+    const pending = readEvents(core, old, { waitSeconds: 2 })
+    setTimeout(() => {
+      core.advance(31 * 86_400_000)
+      prune(core)
+      inbound(person.address, 'late')
+    }, 50)
+    const r = okEvents(await pending)
+    expect(r.events.map(e => e.seq)).toEqual([4])
+  })
+
+  it('reports an end of 0 when no event has ever been recorded', () => {
+    expect(endOfLog(createTestCore())).toBe(0)
   })
 })

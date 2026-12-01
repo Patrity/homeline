@@ -4,7 +4,7 @@ import { messages, meta } from '../db/schema'
 import { ingest } from './ingest'
 
 export const CATCH_UP_INTERVAL_MS = 120_000
-export const CATCH_UP_OVERLAP_MS = 300_000
+export const CATCH_UP_OVERLAP_MS = 3_600_000
 export const CATCH_UP_MAX_LOOKBACK_MS = 86_400_000
 export const CATCH_UP_PAGE = 100
 export const CATCH_UP_MAX_PAGES = 10

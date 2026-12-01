@@ -1,4 +1,4 @@
-import { and, asc, eq, gt, lt, sql } from 'drizzle-orm'
+import { and, asc, eq, gt, lt } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recipientAllowed } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
@@ -8,6 +8,7 @@ import { callers, events } from '../db/schema'
 import { waitForEvent } from '../inbound/ingest'
 import type { Caller, Recipient, Tapback } from '../types'
 import { inboundMessageId } from './ids'
+import { endOfLog } from './log'
 
 export const MAX_WAIT_SECONDS = 25
 export const EVENTS_PAGE_MAX = 50
@@ -75,11 +76,6 @@ function visible(caller: Caller, row: EventRow): boolean {
     default:
       return false
   }
-}
-
-/** The highest `seq` in the log, 0 when it is empty. */
-function endOfLog(core: Core): number {
-  return core.db.select({ seq: sql<number | null>`max(${events.seq})` }).from(events).get()?.seq ?? 0
 }
 
 function storedCursor(core: Core, callerId: string): number {

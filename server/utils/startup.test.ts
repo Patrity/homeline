@@ -6,7 +6,8 @@ import { loadConfig } from '../../core/config'
 import { sendMessage } from '../../core/messages/send'
 import { createTestCore, person } from '../../core/testing'
 import { meta } from '../../core/db/schema'
-import { createQueueTimer, healthLine, startInbound, startupLine } from './startup'
+import { PRUNE_INTERVAL_MS } from '../../core/retention'
+import { createPruneTimer, createQueueTimer, healthLine, startInbound, startupLine } from './startup'
 
 const info = { version: '1.9.12', privateApi: true, helperConnected: true, identity: null }
 
@@ -91,6 +92,87 @@ describe('the queue timer', () => {
     core.db.$client.close()
     run(); await flush()
     expect(errors).toHaveLength(1)
+  })
+})
+
+describe('the prune timer', () => {
+  const eventRows = (core: ReturnType<typeof createTestCore>) => (core.db.$client.prepare('select count(*) as n from events').get() as { n: number }).n
+  const addOldEvent = (core: ReturnType<typeof createTestCore>, guid: string) =>
+    core.db.$client.prepare('insert into events (kind, at, occurred_at, backend_guid) values (?, ?, ?, ?)')
+      .run('message', core.clock().getTime() - 40 * 86_400_000, 0, guid)
+
+  it('prunes after 60 seconds and again an hour later', () => {
+    vi.useFakeTimers()
+    try {
+      const core = createTestCore()
+      addOldEvent(core, 'a')
+      const stop = createPruneTimer(core, () => {})
+      vi.advanceTimersByTime(59_000)
+      expect(eventRows(core)).toBe(1)
+      vi.advanceTimersByTime(1_000)
+      expect(eventRows(core)).toBe(0)
+      addOldEvent(core, 'b')
+      vi.advanceTimersByTime(PRUNE_INTERVAL_MS - 1)
+      expect(eventRows(core)).toBe(1)
+      vi.advanceTimersByTime(1)
+      expect(eventRows(core)).toBe(0)
+      stop()
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a pass that throws and keeps running', () => {
+    vi.useFakeTimers()
+    try {
+      const core = createTestCore()
+      const errors: unknown[] = []
+      const stop = createPruneTimer(core, err => errors.push(err))
+      core.db.$client.close()
+      vi.advanceTimersByTime(60_000)
+      expect(errors).toHaveLength(1)
+      vi.advanceTimersByTime(PRUNE_INTERVAL_MS)
+      expect(errors).toHaveLength(2)
+      stop()
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('logs one line with the counts only when something was deleted', () => {
+    vi.useFakeTimers()
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {})
+    try {
+      const core = createTestCore()
+      const stop = createPruneTimer(core, () => {})
+      vi.advanceTimersByTime(60_000)
+      expect(info).not.toHaveBeenCalled()
+      addOldEvent(core, 'c')
+      vi.advanceTimersByTime(PRUNE_INTERVAL_MS)
+      expect(info).toHaveBeenCalledExactlyOnceWith('[homeline] pruned 1 events, 0 audit entries, 0 messages')
+      stop()
+    }
+    finally {
+      info.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops when its stop function is called', () => {
+    vi.useFakeTimers()
+    try {
+      const core = createTestCore()
+      addOldEvent(core, 'd')
+      const stop = createPruneTimer(core, () => {})
+      stop()
+      vi.advanceTimersByTime(PRUNE_INTERVAL_MS * 2)
+      expect(eventRows(core)).toBe(1)
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })
 

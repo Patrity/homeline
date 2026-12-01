@@ -13,6 +13,10 @@ export interface Config {
   trustedProxies: string[]
   defaultExpirySeconds: number
   maxExpirySeconds: number
+  /** How long inbound events are kept, in days. */
+  eventsRetentionDays: number
+  /** How long audit entries and finished messages are kept, in days. */
+  auditRetentionDays: number
   testRecipient: string | null
   /** Folder holding the migrations' meta/_journal.json; null means locate it (see findMigrationsFolder). */
   migrationsDir: string | null
@@ -86,6 +90,8 @@ export function loadConfig(env: Env): Config {
     trustedProxies: trustedProxies(env),
     defaultExpirySeconds,
     maxExpirySeconds,
+    eventsRetentionDays: integer(env, 'HOMELINE_EVENTS_RETENTION_DAYS', 30, 1, 3650),
+    auditRetentionDays: integer(env, 'HOMELINE_AUDIT_RETENTION_DAYS', 90, 1, 3650),
     testRecipient: text(env, 'HOMELINE_TEST_RECIPIENT') ?? null,
     migrationsDir: text(env, 'HOMELINE_MIGRATIONS_DIR') ?? null,
   }
