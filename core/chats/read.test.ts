@@ -220,4 +220,77 @@ describe('readChat', () => {
     const r = ok(await readChat(core, reader, person.address, {}))
     expect(r.items.map(i => i.text)).toEqual(['plain'])
   })
+
+  it('gives nothing when the caller expires, or loses read, while the backend call is open', async () => {
+    for (const change of ['expire', 'narrow'] as const) {
+      const { core, fake, make, hold } = setup()
+      const reader = make('reader', ['read', 'events'])
+      fake.receive({ from: person.address, text: 'secret words' })
+      const release = hold()
+      const pending = readChat(core, reader, person.address, {})
+      if (change === 'expire') {
+        updateCaller(core, reader.id, { expiresAt: new Date(core.clock().getTime() + 1000) })
+        core.advance(2000)
+      } else {
+        updateCaller(core, reader.id, { permissions: ['events'] })
+      }
+      release()
+      const r = await pending
+      expect(r).toMatchObject({ ok: false, status: 403, code: 'permission_denied' })
+      expect(JSON.stringify(r)).not.toContain('secret words')
+    }
+  })
+
+  // A message the backend could not place in a chat must not be shown to anyone.
+  it('drops a message that carries no chat', async () => {
+    const { core, fake, make } = setup()
+    const reader = make('reader', ['read'])
+    fake.receive({ from: person.address, text: 'mine' })
+    const original = fake.chatMessages.bind(fake)
+    fake.chatMessages = async (chat, opts) => [
+      ...(await original(chat, opts)),
+      { ...fake.receive({ from: stranger.address, text: 'no chat' }), chat: null },
+    ]
+    const r = ok(await readChat(core, reader, person.address, {}))
+    expect(r.items.map(i => i.text)).toEqual(['mine'])
+  })
+
+  // A tapback could name a message Homeline sent in another chat; the reader must not learn that message's id or sender.
+  it('does not give the Homeline id of a tapback target, or a label, for a message sent in another chat', async () => {
+    const { core, fake, make } = setup()
+    const alpha = make('alpha', ['send'], [person, stranger])
+    const reader = make('reader', ['read'])
+    const elsewhere = enqueue(core, { callerId: alpha.id, to: stranger, text: 'to someone else', expiresAt: new Date(core.clock().getTime() + 3_600_000) })
+    const sentElsewhere = await attempt(core, elsewhere.id)
+    core.advance(1000)
+    fake.receive({ from: person.address, text: '', association: { kind: 'tapback', targetGuid: sentElsewhere.backendGuid!, tapback: 'like', removed: false } })
+    const r = ok(await readChat(core, reader, person.address, {}))
+    expect(r.items).toHaveLength(1)
+    expect(r.items[0]!.targetMessageId).toBe(inboundMessageId(sentElsewhere.backendGuid!))
+    expect(JSON.stringify(r)).not.toContain(sentElsewhere.id)
+  })
+
+  // Text is trusted only when this same caller sent it; everything else may have been written by anyone.
+  it('marks every text untrusted except a message this caller itself sent', async () => {
+    const { core, fake, make, sendOne } = setup()
+    const alpha = make('alpha', ['send', 'read'])
+    const beta = make('beta', ['send'])
+    await sendOne(alpha, 'from alpha')
+    core.advance(1000)
+    await sendOne(beta, 'from beta')
+    core.advance(1000)
+    const inbound = fake.receive({ from: person.address, text: 'from the person' })
+    core.advance(1000)
+    fake.inbox.push({ ...inbound, guid: 'typed-on-the-account', isFromMe: true, text: 'typed outside', createdAt: core.clock() })
+    core.advance(1000)
+    fake.receive({ from: person.address, text: '', association: { kind: 'tapback', targetGuid: inbound.guid, tapback: 'like', removed: false } })
+    const r = ok(await readChat(core, alpha, person.address, {}))
+    expect(r.items.map(i => [i.text, i.untrusted])).toEqual([
+      [null, false],
+      ['typed outside', true],
+      ['from the person', true],
+      ['from beta', true],
+      ['from alpha', false],
+    ])
+  })
 })

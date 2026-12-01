@@ -112,6 +112,7 @@ export interface ThreadItem {
   from: Address | null          // the other person's address when !fromMe
   sentBy: string | null         // name of the caller that sent it through Homeline
   text: string | null           // null for a tapback
+  untrusted: boolean            // true for every text except a message this same caller sent through Homeline
   targetMessageId: string | null
   tapback: Tapback | null
   removed: boolean
@@ -308,14 +309,14 @@ export function createRequestLimiter(opts?: { perMinute?: number; maxWaits?: num
 | `POST /messages/{id}/reactions` body `{"type":"like"}` | `react(…, false)` | 200 `{ "ok": true }` |
 | `DELETE /messages/{id}/reactions/{type}` | `react(…, true)` | 200 `{ "ok": true }` |
 
-- `serialiseThreadItem(item: ThreadItem): Record<string, unknown>` in `respond.ts`: `id`, `type`, `at` (ISO), `from_me`, `from`, `sent_by`; for a message `text`, plus `"untrusted": true` when `from_me` is false; for a tapback `tapback`, `removed`, `target_message_id`. No key with a null tapback field on a message, and no `text` key on a tapback.
+- `serialiseThreadItem(item: ThreadItem): Record<string, unknown>` in `respond.ts`: `id`, `type`, `at` (ISO), `from_me`, `from`, `sent_by`; for a message `text`, plus `"untrusted": true` when the item's `untrusted` is true (`ThreadItem.untrusted`, set in core: every text except a message this same caller sent); for a tapback `tapback`, `removed`, `target_message_id`. No key with a null tapback field on a message, and no `text` key on a tapback.
 - Query parsing for the thread uses the same whole-number rule as the events route (digits only, given once, else 400 `invalid`).
 - Bodies: an unknown field, a wrong type, or (for `typing`) a missing `on` → 400 `invalid` with one sentence saying what the body must be. `read` accepts an empty body or `{}` only.
 - Every non-2xx maps `status`, `code`, `message` to the existing error body; 429 and 503 set `Retry-After`.
 - Gate: the six routes are known routes, matched by method and exact shape (`/api/v1/chats`, `/api/v1/chats/<one segment>/messages|typing|read`, `/api/v1/messages/<one segment>/reactions`, `/api/v1/messages/<one segment>/reactions/<one segment>`). Any other method or shape stays unknown.
 
 - [ ] **Step 1: Failing tests** against the running test server, with keys made by the test helpers:
-  - Each route's happy path returns the body above; the thread's items are serialised as specified (an inbound message has `untrusted: true`; an own message has `sent_by` and no `untrusted`; a tapback has no `text` key).
+  - Each route's happy path returns the body above; the thread's items are serialised as specified (an inbound message has `untrusted: true`; a message the reading key itself sent has `sent_by` and no `untrusted`; a message another key sent has `sent_by` and `untrusted: true`; a tapback has no `text` key).
   - `GET /chats/+15555550100/messages` works with the `+` unencoded; `GET /chats/chat:abc123/messages` reaches the handler for a group on the list.
   - Each route without its permission → 403 with the code; a chat not on the list → 403 `recipient_not_allowed` (404 `not_found` for the reactions routes).
   - `POST …/typing` with `{}`, `{"on":"yes"}` and `{"on":true,"x":1}` → 400 `invalid`; `POST …/read` with `{"x":1}` → 400.

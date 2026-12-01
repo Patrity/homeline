@@ -1,4 +1,4 @@
-import { eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray } from 'drizzle-orm'
 import type { Core } from '../index'
 import { parseRecipient, recipientAllowed, recipientKey } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
@@ -19,6 +19,8 @@ export interface ThreadItem {
   from: Address | null // the other person's address when !fromMe
   sentBy: string | null // name of the caller that sent it through Homeline
   text: string | null // null for a tapback
+  /** True for every text except a message this same caller sent through Homeline: anyone else may have written it. */
+  untrusted: boolean
   targetMessageId: string | null
   tapback: Tapback | null
   removed: boolean
@@ -138,7 +140,13 @@ export async function readChat(
   }
   const ours = new Map<string, { id: string; callerId: string }>()
   if (guids.size > 0) {
-    const rows = core.db.select({ id: messages.id, callerId: messages.callerId, guid: messages.backendGuid }).from(messages).where(inArray(messages.backendGuid, [...guids])).all()
+    const rows = core.db.select({ id: messages.id, callerId: messages.callerId, guid: messages.backendGuid }).from(messages)
+      // Only messages sent in this chat: a tapback may name a message of another chat, whose id and sender are not this reader's to see.
+      .where(and(
+        inArray(messages.backendGuid, [...guids]),
+        eq(messages.toKind, recipient.kind),
+        eq(messages.toValue, recipient.kind === 'address' ? recipient.address : recipient.chatId),
+      )).all()
     for (const r of rows) if (r.guid !== null) ours.set(r.guid, { id: r.id, callerId: r.callerId })
   }
   const names = new Map<string, string>()
@@ -159,6 +167,7 @@ export async function readChat(
       from: m.isFromMe ? null : m.sender,
       sentBy: own ? (names.get(own.callerId) ?? null) : null,
       text: tapback ? null : m.text,
+      untrusted: !tapback && own?.callerId !== caller.id,
       targetMessageId: tapback ? idFor(tapback.targetGuid) : null,
       tapback: tapback ? tapback.tapback : null,
       removed: tapback ? tapback.removed : false,
