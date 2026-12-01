@@ -9,6 +9,64 @@ function setup() {
   return { core, fake: core.backend as FakeBackend }
 }
 
+describe('fake backend snapshots and own sends', () => {
+  it('an earlier read does not change when the message is patched', async () => {
+    const { core, fake } = setup()
+    const m = fake.receive({ from: '+15555550101' })
+    const before = await fake.getMessage(m.guid)
+    const listed = (await fake.messagesSince(new Date(0), 5))[0]!
+    fake.patch(m.guid, { deliveredAt: core.clock() })
+    expect(before?.deliveredAt).toBeNull()
+    expect(m.deliveredAt).toBeNull()
+    expect(listed.deliveredAt).toBeNull()
+    expect((await fake.getMessage(m.guid))?.deliveredAt).toEqual(core.clock())
+  })
+
+  it('mutating a returned object does not change later reads', async () => {
+    const { fake } = setup()
+    const m = fake.receive({ from: '+15555550101', text: 'original' })
+    const got = (await fake.getMessage(m.guid))!
+    got.text = 'changed'
+    got.createdAt.setTime(0)
+    if (got.chat?.kind === 'address') got.chat.address = 'x'
+    const listed = (await fake.messagesSince(new Date(0), 5))[0]!
+    listed.text = 'changed again'
+    const again = (await fake.getMessage(m.guid))!
+    expect(again.text).toBe('original')
+    expect(again.createdAt.getTime()).not.toBe(0)
+    expect(again.chat).toEqual({ kind: 'address', address: '+15555550101' })
+    m.text = 'from receive'
+    expect((await fake.getMessage(m.guid))?.text).toBe('original')
+  })
+
+  it('receive with a guid the fake already holds throws', () => {
+    const { fake } = setup()
+    fake.receive({ from: '+15555550101', guid: 'dup' })
+    expect(() => fake.receive({ from: '+15555550102', guid: 'dup' })).toThrow()
+  })
+
+  it('a send that went out despite a lost reply is held; final and ambiguous sends are not', async () => {
+    const { fake } = setup()
+    fake.script('final', 'ambiguous', 'accepted-then-ambiguous')
+    await fake.sendText({ to: person, text: 'a', tempId: 't1' })
+    await fake.sendText({ to: person, text: 'b', tempId: 't2' })
+    expect(fake.inbox).toHaveLength(0)
+    await fake.sendText({ to: person, text: 'c', tempId: 't3' })
+    expect(fake.inbox).toHaveLength(1)
+    expect(fake.inbox[0]).toMatchObject({ isFromMe: true, text: 'c' })
+    expect(fake.inbox[0]!.guid).toBe(fake.sent[0]!.guid)
+  })
+
+  it('an error set directly on a sent entry shows in reads of the held message', async () => {
+    const { fake } = setup()
+    const out = await fake.sendText({ to: person, text: 'x', tempId: 't1' })
+    if (out.kind !== 'accepted') throw new Error('expected accepted')
+    fake.sent[0]!.error = 22
+    expect((await fake.getMessage(out.guid))?.error).toBe(22)
+    expect((await fake.messagesSince(new Date(0), 5))[0]?.error).toBe(22)
+  })
+})
+
 describe('fake backend reads and feed', () => {
   it('receive returns a message that getMessage then returns, and unknown guids give null', async () => {
     const { fake } = setup()
@@ -16,6 +74,7 @@ describe('fake backend reads and feed', () => {
     expect(m.isFromMe).toBe(false)
     expect(m.chat).toEqual({ kind: 'address', address: '+15555550101' })
     expect(await fake.getMessage(m.guid)).toEqual(m)
+    expect(await fake.getMessage(m.guid)).not.toBe(m)
     expect(await fake.getMessage('nope')).toBeNull()
   })
 

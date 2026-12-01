@@ -11,7 +11,7 @@ export interface FakeBackend extends Backend {
   setInfo(patch: Partial<BackendInfo> | 'down'): void
   /** Make findOwnMessage throw BackendUnavailable until cleared. */
   setLookupDown(down: boolean): void
-  /** Every message the fake "holds", own and others'. Own sends are added here as well as to `sent`. */
+  /** Every message the fake "holds", own and others'. Own sends are added here as well as to `sent`. This is the live store, so a test may inspect it; reads return copies of its entries. */
   inbox: BackendMessage[]
   /** Add a message from someone else and return it. Defaults: createdAt = now, chat = the direct chat with `from`. */
   receive(input: { from: Address; text?: string; chat?: Recipient; association?: BackendMessage['association']; guid?: string }): BackendMessage
@@ -21,6 +21,22 @@ export interface FakeBackend extends Backend {
   emit(e: FeedEvent): void
   /** Make getMessage and messagesSince throw BackendUnavailable until cleared (separate from setLookupDown). */
   setReadsDown(down: boolean): void
+}
+
+function copyRecipient(r: Recipient | null): Recipient | null {
+  return r ? { ...r } : null
+}
+
+function copyMessage(m: BackendMessage, errorOverride?: number): BackendMessage {
+  return {
+    ...m,
+    chat: copyRecipient(m.chat),
+    createdAt: new Date(m.createdAt),
+    deliveredAt: m.deliveredAt ? new Date(m.deliveredAt) : null,
+    readAt: m.readAt ? new Date(m.readAt) : null,
+    error: errorOverride ?? m.error,
+    association: m.association ? { ...m.association } : null,
+  }
 }
 
 export function createFakeBackend(clock: Clock): FakeBackend {
@@ -33,6 +49,12 @@ export function createFakeBackend(clock: Clock): FakeBackend {
   let counter = 0
   let scripted: (SendOutcome['kind'] | 'accepted-then-ambiguous')[] = []
   const sent: FakeBackend['sent'] = []
+
+  // A fresh snapshot, as a real backend returns. For an own message the send record's `error` wins, so the two never disagree.
+  function snapshot(m: BackendMessage): BackendMessage {
+    const own = m.isFromMe ? sent.find((s) => s.guid === m.guid) : undefined
+    return copyMessage(m, own?.error)
+  }
 
   function record(to: Recipient, text: string, tempId: string): string {
     const guid = `fake-guid-${++counter}`
@@ -58,8 +80,9 @@ export function createFakeBackend(clock: Clock): FakeBackend {
         error: 0,
         association,
       }
+      if (inbox.some((m) => m.guid === message.guid)) throw new Error(`fake backend already holds message ${message.guid}`)
       inbox.push(message)
-      return message
+      return snapshot(message)
     },
     patch(guid, change) {
       const message = inbox.find((m) => m.guid === guid)
@@ -68,7 +91,7 @@ export function createFakeBackend(clock: Clock): FakeBackend {
       // Keep the send record in step so findOwnMessage agrees with what the inbox says.
       const own = sent.find((s) => s.guid === guid)
       if (own && change.error !== undefined) own.error = change.error
-      return message
+      return snapshot(message)
     },
     emit(e) {
       for (const handler of [...subscribers]) handler(e)
@@ -78,7 +101,8 @@ export function createFakeBackend(clock: Clock): FakeBackend {
     },
     async getMessage(guid) {
       if (readsDown) throw new BackendUnavailable('fake reads are down')
-      return inbox.find((m) => m.guid === guid) ?? null
+      const found = inbox.find((m) => m.guid === guid)
+      return found ? snapshot(found) : null
     },
     async messagesSince(since, limit) {
       if (readsDown) throw new BackendUnavailable('fake reads are down')
@@ -86,6 +110,7 @@ export function createFakeBackend(clock: Clock): FakeBackend {
         .filter((m) => m.createdAt >= since)
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
         .slice(0, limit)
+        .map(snapshot)
     },
     subscribe(onEvent) {
       subscribers.add(onEvent)
