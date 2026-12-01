@@ -477,3 +477,44 @@ Each step is usable on its own.
 - The web app's layout and component library.
 - OAuth scope names.
 - How the process is supervised on the Mac. An example launch agent may be added to the documentation later; an installer is not part of this version.
+
+## Amendments from the first build
+
+Added 2026-11-30, after the first build step (core and sending) and its reviews. Each item changes or sharpens something above. They were decided during the build and await the maintainer's confirmation.
+
+**Sending**
+
+- **A send that has already failed answers 502.** `POST /api/v1/messages` answers 201 for a message that is `sent` or `queued`. If the first attempt ended in `failed`, it answers 502 with `{"error":{"code":"send_failed",…},"message":{…}}`, so a script that tests the exit code of `curl -f` sees the failure. A repeated request for a failed message also answers 502.
+- **An unusable `Idempotency-Key` is refused.** A key that is present but empty, or longer than 255 characters, answers 400 `invalid_idempotency_key`. It is not ignored, because a caller that sent one believes its retries are safe.
+- **Looking before every re-send.** Any message that has been handed to BlueBubbles once is looked up before it is sent again, whatever the first outcome was. The lookup ignores messages that Messages itself marked as failed, and ignores messages Homeline has already matched to another send.
+- **A rejection of a re-send is not trusted.** BlueBubbles can refuse a second send while it is still working on the first. A refusal on a re-send is therefore treated as "unknown" and looked up. Only a refusal of a message's first send fails it at once.
+- **No re-send within 75 seconds of an unknown outcome.** When a send's outcome is unknown and the lookup does not find it, the next attempt waits at least 75 seconds.
+- **Limits are checked again at the last moment.** The caller is re-checked immediately before every send, including after the lookup.
+- **Reading a message needs a permission.** `GET /api/v1/messages/{id}` requires `send` or `read`, as the routes table says.
+
+**Running it**
+
+- **Two launchers.** `bin/homeline.mjs` starts the built server and `bin/homeline-key.mjs` runs the built key command. Both use the same data directory: `data` beside the application unless `HOMELINE_DATA_DIR` says otherwise. The key command is part of the build, because until the web app exists it is the only way to create a key.
+- **Loopback however it is started.** The default listen address is applied by the server itself, so starting the built server directly also listens on loopback only.
+- **The migrations folder is located explicitly**, from `HOMELINE_MIGRATIONS_DIR` (set by the launchers) or from the server's own directory.
+- **A failed startup exits.** If the server cannot start (for example it cannot open or migrate its database), it logs one line and exits, so its supervisor restarts it. It does not stay up refusing every request.
+- **The database file is readable by its owner only.**
+
+**The public edge**
+
+- **One reading of the path.** The gate refuses any API request whose path it and the router would read differently, or that contains `%`, `\`, an empty or dot segment, or a trailing slash. It does not normalise.
+- **The failed-credential counter is bounded.** It tracks at most 50 000 sources, treats a whole IPv6 /64 as one source, and also refuses valid keys from a locked-out source.
+- **Request bodies are capped at 256 KiB** in this step. The text of a refused send is kept in the audit log up to 4 000 characters.
+- **Not yet safe to expose.** Reads have no rate limit until the step that adds the remaining routes. Homeline should not be reachable from the internet before then.
+
+**The audit log**
+
+- **A message's failure is recorded.** When a queued message fails, expires, or is stopped because its caller was revoked, the log gets an entry saying so.
+- **Caller changes record what was granted**: permissions, whether "anyone" is set, how many recipients, the caps and the expiry. Never the key.
+
+**Known gaps carried to the next step**
+
+- A message whose outcome is unknown, while BlueBubbles cannot be asked, stays in that state past its expiry until BlueBubbles answers.
+- A server error (5xx) from BlueBubbles is retried after 5 seconds and one lookup. If BlueBubbles can answer 5xx while a send is still under way, a duplicate is possible. This has not been checked against BlueBubbles' source.
+- A successful answer from BlueBubbles is not checked for an error code inside it.
+- Matching a sent message by its text is a stopgap. The inbound step replaces it with the feed's echo of the temporary identifier.
