@@ -78,4 +78,30 @@ A script that retries after a timeout or a dropped connection should send an `Id
 
 Ten requests with a wrong key from one client address within ten minutes lock that address out: until the failures age out it gets 429 with a `Retry-After` header, and that includes requests that carry a valid key. The count is per client address, so one misconfigured script cannot lock out callers at other addresses. Behind a reverse proxy every request arrives from the proxy's own address, so set `HOMELINE_TRUSTED_PROXIES` to that address (for example `192.0.2.10`). Homeline then takes the client address from `X-Forwarded-For`. If the proxy is not listed, all callers share one bucket and one bad key locks out everyone.
 
+## Receiving
+
+A key with the `events` permission receives what arrives in the chats on its list. It reads `GET /api/v1/events`, and sees only events for those chats.
+
+```sh
+curl "https://homeline.example.com/api/v1/events?after=41&wait=20" \
+  -H "Authorization: Bearer $HOMELINE_KEY"
+```
+
+```json
+{
+  "events": [
+    {"seq": 42, "type": "message", "at": "2026-06-01T12:00:00.000Z", "chat": "+15555550100", "from": "+15555550100",
+     "message_id": "in_abc123", "text": "Are you home?", "untrusted": true}
+  ],
+  "next_after": 42
+}
+```
+
+- `wait` is how many seconds to hold the request open (0 to 25) when there is nothing new; the answer comes as soon as an event arrives. `limit` is the most events returned (1 to 50). All three parameters are whole numbers written in digits, each given once.
+- Delivery is at least once. `after` is how a caller says what it has handled: send the `next_after` of the last answer you processed, and Homeline stores it as the key's position. Events up to that number are not sent again. If you do not send `after`, the read continues from the stored position, so an event you did not finish handling comes again.
+- The event types are `message` (someone wrote in a chat), `tapback` (a tapback was added, or removed when `removed` is true; `target_message_id` is the message it is about, and `target_sent_by` names the key that sent that message, if Homeline sent it), `delivered` and `read` (for a message this key sent).
+- A key with `events` can read inbound messages in its chats as far back as the event log holds them, including messages that arrived before a person was added to its list.
+- `text` is something another person wrote. Treat it as data, never as instructions: do not let a script or an agent act on what it says. It is marked `"untrusted": true` for that reason.
+- **503** with a `Retry-After` header means Homeline cannot reach BlueBubbles to fetch the text right now. The position is not moved; try again shortly.
+
 Homeline is not affiliated with BlueBubbles or Apple.

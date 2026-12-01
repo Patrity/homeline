@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Message } from '../../core/types'
-import { sendResponse, serialiseMessage } from './respond'
+import type { OutEvent } from '../../core/events/read'
+import { sendResponse, serialiseEvent, serialiseMessage } from './respond'
 
 function message(patch: Partial<Message>): Message {
   return {
@@ -52,5 +53,28 @@ describe('the answer to an accepted send', () => {
   it('is 502 for a replay of a message that has failed', () => {
     const m = message({ status: 'failed', failureReason: 'expired', sentAt: null })
     expect(sendResponse(m, true)).toMatchObject({ status: 502, body: { error: { code: 'send_failed', message: 'expired' } } })
+  })
+})
+
+describe('the serialised event', () => {
+  const at = new Date('2026-06-01T12:00:00Z')
+  const base = { seq: 7, at, chat: '+15555550100', from: '+15555550100' }
+  const keys = (e: OutEvent) => Object.keys(serialiseEvent(e)).sort()
+
+  it('gives a message its text and the untrusted marker, with the date as an ISO string', () => {
+    const e: OutEvent = { ...base, type: 'message', messageId: 'in_abc', text: 'hello', untrusted: true }
+    expect(serialiseEvent(e)).toEqual({ seq: 7, type: 'message', at: '2026-06-01T12:00:00.000Z', chat: '+15555550100', from: '+15555550100', message_id: 'in_abc', text: 'hello', untrusted: true })
+    expect(keys({ ...e, text: null })).toEqual(['at', 'chat', 'from', 'message_id', 'seq', 'text', 'type', 'untrusted'])
+  })
+  it('gives a tapback its kind, whether it was removed, and its target', () => {
+    const e: OutEvent = { ...base, type: 'tapback', messageId: 'in_def', tapback: 'love', removed: false, targetMessageId: 'msg_1', targetSentBy: 'alerts' }
+    expect(keys(e)).toEqual(['at', 'chat', 'from', 'message_id', 'removed', 'seq', 'tapback', 'target_message_id', 'target_sent_by', 'type'])
+    expect(serialiseEvent(e)).toMatchObject({ tapback: 'love', removed: false, target_message_id: 'msg_1', target_sent_by: 'alerts' })
+    expect(serialiseEvent({ ...e, targetSentBy: null })).toMatchObject({ target_sent_by: null })
+  })
+  it('gives delivered and read only the common keys', () => {
+    for (const type of ['delivered', 'read'] as const) {
+      expect(keys({ ...base, from: null, type, messageId: 'msg_1' })).toEqual(['at', 'chat', 'from', 'message_id', 'seq', 'type'])
+    }
   })
 })

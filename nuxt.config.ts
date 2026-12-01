@@ -38,6 +38,8 @@ export default defineNuxtConfig({
           format: 'esm',
           target: 'node22',
           external: ['better-sqlite3'],
+          // The live feed's client (reached through the core) carries CommonJS requires of Node built-ins, which an ES module bundle needs a require for.
+          banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
           logLevel: 'warning',
         })
       },

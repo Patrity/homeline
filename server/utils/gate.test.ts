@@ -83,6 +83,13 @@ describe('runGate', () => {
     rejected(gate('POST', '/api/v1/messages', { 'transfer-encoding': 'chunked' }), 411, 'length_required')
     rejected(gate('POST', '/api/v1/messages', { 'content-length': 'abc' }), 400, 'invalid')
   })
+  it('passes the events read with its query parameters, and refuses other methods on it', () => {
+    const auth = { authorization: `Bearer ${goodKey}` }
+    const o = gate('GET', '/api/v1/events?after=3&wait=5&limit=10', auth)
+    pass(o)
+    expect(o).toMatchObject({ caller: { name: 'alerts' } })
+    rejected(gate('POST', '/api/v1/events', { ...auth, 'content-type': 'application/json' }), 404, 'not_found')
+  })
   it('lets health through without a credential', () => pass(gate('GET', '/api/health')))
   it('404s an unknown API path before looking at any credential', () => {
     const o = gate('GET', '/api/v1/nope', { authorization: 'Bearer hl_wrong' })

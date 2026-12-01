@@ -19,6 +19,7 @@ let db: Db
 let key: string
 let slowKey: string
 let noneKey: string
+let eventsKey: string
 
 function post(path: string, body: unknown, bearer: string, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(path, {
@@ -47,6 +48,7 @@ describe('the messages and me routes', async () => {
     const core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir }), db })
     key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
     slowKey = createCaller(core, { kind: 'key', name: 'slow', permissions: ['send'], recipients: [person], ratePerMinute: 1 }).key
+    eventsKey = createCaller(core, { kind: 'key', name: 'inbox', permissions: ['events'], recipients: [person] }).key
     noneKey = createCaller(core, { kind: 'key', name: 'none', recipients: [person] }).key
   })
 
@@ -170,5 +172,44 @@ describe('the messages and me routes', async () => {
   })
   it('refuses a key in the query string', async () => {
     expect((await fetch(url(`/api/v1/me?key=${key}`))).status).toBe(400)
+  })
+
+  // The fake backend cannot be fed from outside the server process, so events with content are covered by the
+  // core tests; these check the route, its permission, its query parsing and its waiting.
+  describe('the events route', () => {
+    it('refuses a key without the events permission', async () => {
+      const res = await get('/api/v1/events', key)
+      expect(res.status).toBe(403)
+      expect((await res.json()).error.code).toBe('permission_denied')
+    })
+    it('answers an empty read with the position to continue from', async () => {
+      const res = await get('/api/v1/events', eventsKey)
+      expect(res.status).toBe(200)
+      const body = await res.json()
+      expect(body.events).toEqual([])
+      expect(Number.isInteger(body.next_after)).toBe(true)
+    })
+    it('refuses a value that is not plain digits, a repeated parameter, and a wait that is too long', async () => {
+      for (const query of ['after=abc', 'after=-1', 'after=1.5', 'wait=99', 'limit=0', 'wait=1&wait=2']) {
+        const res = await get(`/api/v1/events?${query}`, eventsKey)
+        expect(res.status, query).toBe(400)
+        expect((await res.json()).error.code).toBe('invalid')
+      }
+    })
+    it('ignores a parameter it does not know', async () => {
+      expect((await get('/api/v1/events?colour=red', eventsKey)).status).toBe(200)
+    })
+    it('holds a read open for about the wait it was given', async () => {
+      const started = Date.now()
+      const res = await get('/api/v1/events?wait=1', eventsKey)
+      const elapsed = Date.now() - started
+      expect(res.status).toBe(200)
+      expect((await res.json()).events).toEqual([])
+      expect(elapsed).toBeGreaterThanOrEqual(800)
+      expect(elapsed).toBeLessThan(3000)
+    })
+    it('refuses the other methods', async () => {
+      expect((await post('/api/v1/events', {}, eventsKey)).status).toBe(404)
+    })
   })
 })

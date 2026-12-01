@@ -31,6 +31,12 @@ describe('key command', () => {
     expect(shown.out.join('\n')).toMatch(/\+15555550100/)
     expect(shown.out.join('\n')).not.toMatch(/hl_/)
   })
+  it('shows where a key with events reads from, and nothing for a key without', () => {
+    run(['create', 'inbox', '--may', 'events', '--to', '+15555550100'])
+    run(['create', 'alerts', '--may', 'send', '--to', '+15555550100'])
+    expect(run(['show', 'inbox']).out.join('\n')).toMatch(/^Events from:\s+0$/m)
+    expect(run(['show', 'alerts']).out.join('\n')).not.toMatch(/Events from/)
+  })
   it('the created key authenticates', () => {
     const { out } = run(['create', 'alerts', '--may', 'send', '--to', '+15555550100'])
     const key = out.join('\n').match(/hl_[A-Za-z0-9_-]{43}/)![0]

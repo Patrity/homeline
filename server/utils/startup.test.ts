@@ -1,10 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { CATCH_UP_INTERVAL_MS } from '../../core/inbound/catchup'
 import type { FakeBackend } from '../../core/backend/fake'
 import { createCaller } from '../../core/callers/callers'
 import { loadConfig } from '../../core/config'
 import { sendMessage } from '../../core/messages/send'
 import { createTestCore, person } from '../../core/testing'
-import { createQueueTimer, healthLine, startupLine } from './startup'
+import { meta } from '../../core/db/schema'
+import { createQueueTimer, healthLine, startInbound, startupLine } from './startup'
 
 const info = { version: '1.9.12', privateApi: true, helperConnected: true, identity: null }
 
@@ -89,5 +91,79 @@ describe('the queue timer', () => {
     core.db.$client.close()
     run(); await flush()
     expect(errors).toHaveLength(1)
+  })
+})
+
+describe('inbound', () => {
+  const flush = () => new Promise(resolve => setTimeout(resolve, 20))
+  const cursorRow = (core: ReturnType<typeof createTestCore>) => core.db.select().from(meta).all().find(r => r.key === 'inbound_cursor')
+  const eventCount = (core: ReturnType<typeof createTestCore>) => core.db.$client.prepare('select count(*) as n from events').get() as { n: number }
+
+  async function arrive(core: ReturnType<typeof createTestCore>, text = 'hello') {
+    const fake = core.backend as FakeBackend
+    const m = fake.receive({ from: person.kind === 'address' ? person.address : '+15555550100', text })
+    return { fake, guid: m.guid }
+  }
+
+  it('runs one catch-up at once, handles a feed event, and records nothing after it is stopped', async () => {
+    const core = createTestCore()
+    const errors: unknown[] = []
+    expect(cursorRow(core)).toBeUndefined()
+    const stop = startInbound(core, err => errors.push(err))
+    await flush()
+    expect(cursorRow(core)).toBeDefined()
+
+    const first = await arrive(core)
+    first.fake.emit({ type: 'message', guid: first.guid, tempId: null })
+    await flush()
+    const recorded = eventCount(core).n
+
+    stop()
+    const second = await arrive(core, 'again')
+    second.fake.emit({ type: 'message', guid: second.guid, tempId: null })
+    await flush()
+    expect(eventCount(core).n).toBe(recorded)
+    expect(errors).toEqual([])
+  })
+  it('logs one line when the feed connects and one when it disconnects, and nothing else', async () => {
+    const core = createTestCore()
+    const lines: string[] = []
+    const spy = vi.spyOn(console, 'info').mockImplementation((line: string) => { lines.push(line) })
+    try {
+      const stop = startInbound(core, () => {})
+      const fake = core.backend as FakeBackend
+      fake.emit({ type: 'connected' }); await flush()
+      fake.emit({ type: 'connected' }); await flush()
+      fake.emit({ type: 'disconnected' }); await flush()
+      stop()
+    }
+    finally {
+      spy.mockRestore()
+    }
+    expect(lines).toEqual(['[homeline] feed connected', '[homeline] feed disconnected'])
+  })
+  it('runs the scan again every interval, and no more after it is stopped', async () => {
+    const core = createTestCore()
+    const fake = core.backend as FakeBackend
+    let scans = 0
+    const real = fake.messagesSince.bind(fake)
+    fake.messagesSince = (since, limit) => { scans++; return real(since, limit) }
+    vi.useFakeTimers()
+    try {
+      const stop = startInbound(core, () => {})
+      await vi.advanceTimersByTimeAsync(0)
+      // A fresh database only stores its starting point, so the first run reads nothing from the backend.
+      expect(cursorRow(core)).toBeDefined()
+      expect(scans).toBe(0)
+      await vi.advanceTimersByTimeAsync(CATCH_UP_INTERVAL_MS)
+      expect(scans).toBeGreaterThan(0)
+      stop()
+      const stopped = scans
+      await vi.advanceTimersByTimeAsync(CATCH_UP_INTERVAL_MS * 3)
+      expect(scans).toBe(stopped)
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })

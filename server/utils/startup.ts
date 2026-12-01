@@ -1,6 +1,8 @@
 import type { HealthState } from '../../core/backend/health'
 import type { Config } from '../../core/config'
 import type { Core } from '../../core/index'
+import { catchUp, CATCH_UP_INTERVAL_MS } from '../../core/inbound/catchup'
+import { handleFeedEvent } from '../../core/inbound/feed'
 import { tick } from '../../core/messages/queue'
 
 /** Where BlueBubbles is, without credentials or query string: safe to log. */
@@ -64,5 +66,36 @@ export function createQueueTimer(core: Core, onError: (err: unknown) => void): (
       })
     }
     tick(core).catch(onError)
+  }
+}
+
+/**
+ * Subscribes to the feed and runs the catch-up scan now and every CATCH_UP_INTERVAL_MS. Returns a stop function that
+ * unsubscribes and clears the timer. One line is logged when the feed connects and one when it disconnects: no
+ * payload, identifier or text.
+ */
+export function startInbound(core: Core, onError: (err: unknown) => void): () => void {
+  let stopped = false
+  let logged = false
+  const run = (work: Promise<unknown>) => {
+    work.catch(onError)
+  }
+  const unsubscribe = core.backend.subscribe((e) => {
+    if (stopped) return
+    run(handleFeedEvent(core, e).then(() => {
+      if (core.state.feedConnected === logged) return
+      logged = core.state.feedConnected
+      console.info(`[homeline] feed ${logged ? 'connected' : 'disconnected'}`)
+    }))
+  })
+  run(catchUp(core))
+  const timer = setInterval(() => {
+    if (!stopped) run(catchUp(core))
+  }, CATCH_UP_INTERVAL_MS)
+  timer.unref()
+  return () => {
+    stopped = true
+    clearInterval(timer)
+    unsubscribe()
   }
 }

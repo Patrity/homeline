@@ -1,4 +1,5 @@
 import type { H3Event } from 'h3'
+import type { OutEvent } from '../../core/events/read'
 import type { Core } from '../../core/index'
 import type { Caller, Message, MessageStatus, Recipient } from '../../core/types'
 import { useCore } from './core'
@@ -91,4 +92,23 @@ export function sendResponse(message: Message, replay: boolean):
     return { status: 502, body: { ...errorBody('send_failed', message.failureReason ?? 'failed'), message: serialised } }
   }
   return { status: replay ? 200 : 201, body: serialised }
+}
+
+/** An event as it goes on the wire: snake_case keys, dates as ISO strings, fields an event does not have left out. */
+export function serialiseEvent(e: OutEvent): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    seq: e.seq,
+    type: e.type,
+    at: e.at.toISOString(),
+    chat: e.chat,
+    from: e.from,
+    message_id: e.messageId,
+  }
+  if (e.text !== undefined) out.text = e.text
+  if (e.untrusted !== undefined) out.untrusted = e.untrusted
+  if (e.tapback !== undefined) out.tapback = e.tapback
+  if (e.removed !== undefined) out.removed = e.removed
+  if (e.targetMessageId !== undefined) out.target_message_id = e.targetMessageId
+  if (e.targetSentBy !== undefined) out.target_sent_by = e.targetSentBy
+  return out
 }

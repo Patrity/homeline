@@ -59,7 +59,7 @@ function isWellFormed(raw: string, routerPath: string): boolean {
 
 function isKnownRoute(method: string, path: string): boolean {
   if (method === 'POST' && path === '/api/v1/messages') return true
-  if (method === 'GET' && path === '/api/v1/me') return true
+  if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events')) return true
   return method === 'GET' && MESSAGE_PATH.test(path)
 }
 

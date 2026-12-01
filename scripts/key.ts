@@ -117,6 +117,7 @@ function showLines(caller: Caller, now: Date): string[] {
     `Max length:   ${caller.maxLength}`,
     `Prefix:       ${caller.prefix ?? '(none)'}`,
     `Expires:      ${caller.expiresAt?.toISOString() ?? 'never'}`,
+    ...(caller.permissions.has('events') ? [`Events from:  ${caller.eventsCursor}`] : []),
     `Created:      ${caller.createdAt.toISOString()}`,
     `Last used:    ${caller.lastUsedAt?.toISOString() ?? 'never'}`,
   ]
