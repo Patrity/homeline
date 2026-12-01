@@ -277,4 +277,28 @@ describe('catchUp', () => {
     expect(first.recorded + second.recorded).toBe(1100)
     expect(allEvents()).toHaveLength(1100)
   })
+
+  // Own sends do not move the cursor. Without this, a window holding more own sends than one run reads would be
+  // read from the same place on every run, and an inbound message behind them would wait for the lookback to pass.
+  it('moves on past own sends when the page limit cuts a run short, and reaches an inbound message behind them', async () => {
+    const { core, fake, cursor, allEvents } = setup()
+    await catchUp(core)
+    const t = cursor()!
+    for (let i = 0; i < 1100; i++) {
+      core.advance(1000)
+      fake.inbox.push({
+        guid: `own-${i}`, text: 'outbound', isFromMe: true, sender: person.address, chat: person,
+        createdAt: core.clock(), deliveredAt: null, readAt: null, error: 0, association: null,
+      })
+    }
+    core.advance(1000)
+    const behind = fake.receive({ from: person.address })
+    const first = await catchUp(core)
+    expect(first.recorded).toBe(0)
+    expect(cursor()).toBeGreaterThan(t)
+    const second = await catchUp(core)
+    expect(second.recorded).toBe(1)
+    expect(allEvents().map(e => e.backendGuid)).toEqual([behind.guid])
+    expect(cursor()).toBe(behind.createdAt.getTime())
+  })
 })

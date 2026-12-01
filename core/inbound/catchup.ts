@@ -61,6 +61,7 @@ async function scan(core: Core, cursor: number, now: number, result: { scanned: 
   // them, so they never move it: an inbound message dated earlier that turns up later must stay inside the overlap.
   let newest = cursor
   let blockedAt = Infinity // earliest createdAt whose ingest threw
+  let cutShort = false // the page limit ended the run before the backend ran out of messages
   let ok = true
 
   try {
@@ -82,6 +83,7 @@ async function scan(core: Core, cursor: number, now: number, result: { scanned: 
       }
       if (batch.length < CATCH_UP_PAGE || pageNewest <= from) break
       from = pageNewest
+      cutShort = page === CATCH_UP_MAX_PAGES - 1
     }
   } catch (err) {
     ok = false
@@ -90,6 +92,9 @@ async function scan(core: Core, cursor: number, now: number, result: { scanned: 
 
   // A failed read keeps the cursor. Otherwise: never past a failed message, never past now, never backwards.
   if (!ok) return false
+  // Cut short: go on from where this run stopped, own sends included. Otherwise a window holding more own sends
+  // than one run reads would be read from the same place every run, and what lies behind them would wait.
+  if (cutShort) newest = Math.max(newest, from)
   const next = Math.max(cursor, Math.min(newest, now, blockedAt === Infinity ? Infinity : blockedAt - 1))
   if (next > cursor) writeCursor(core, next)
   return true
