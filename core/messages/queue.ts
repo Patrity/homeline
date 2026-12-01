@@ -96,17 +96,37 @@ function fail(core: Core, row: MessageRow, held: 'queued' | { claimedAt: number 
   return core.db.transaction(() => {
     const set: Changes = { ...extra, status: 'failed', failureReason: reason }
     const changed = held === 'queued' ? updateQueued(core, row.id, set) : updateClaimed(core, row.id, held.claimedAt, set)
-    if (changed) {
-      recordAudit(core, {
-        actor: { kind: 'system' },
-        action: 'message.failed',
-        result: 'error',
-        reason,
-        messageId: row.id,
-        to: recipientOf(row),
-        detail: { callerId: row.callerId },
-      })
-    }
+    if (changed) recordFailed(core, row, reason)
+    return changed
+  })
+}
+
+/** The audit entry every failure writes. The entry carries no text; the send's entry already holds it. */
+function recordFailed(core: Core, row: MessageRow, reason: string): void {
+  recordAudit(core, {
+    actor: { kind: 'system' },
+    action: 'message.failed',
+    result: 'error',
+    reason,
+    messageId: row.id,
+    to: recipientOf(row),
+    detail: { callerId: row.callerId },
+  })
+}
+
+/**
+ * Moves a message Homeline recorded as 'sent' or 'delivered' to 'failed', when the backend later reports that it
+ * did not go out, with the same audit entry as every other failure. Changes nothing unless the row is still 'sent'
+ * or 'delivered'. Returns whether the message failed.
+ */
+export function failAfterSend(core: Core, id: string, reason: string, lastError: string): boolean {
+  return core.db.transaction(() => {
+    const row = core.db.select().from(messages).where(eq(messages.id, id)).get()
+    if (!row) return false
+    const changed = core.db.update(messages).set({ status: 'failed', failureReason: reason, lastError })
+      .where(and(eq(messages.id, id), inArray(messages.status, ['sent', 'delivered'])))
+      .run().changes > 0
+    if (changed) recordFailed(core, row, reason)
     return changed
   })
 }
