@@ -30,4 +30,5 @@ coverage/
 # Tooling
 .playwright-cli/
 .superpowers/
+.claude/worktrees/
 .DS_Store
