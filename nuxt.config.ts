@@ -19,9 +19,9 @@ export default defineNuxtConfig({
     },
     hooks: {
       // The migration SQL files are read from disk at run time, so they are
-      // copied beside the server output (core/db/client.ts looks for them there).
+      // copied beside the server output (core/db/client.ts looks for homeline-migrations there).
       compiled(nitro) {
-        cpSync(join(nitro.options.rootDir, 'core/db/migrations'), join(nitro.options.output.serverDir, 'migrations'), { recursive: true })
+        cpSync(join(nitro.options.rootDir, 'core/db/migrations'), join(nitro.options.output.serverDir, 'homeline-migrations'), { recursive: true })
       },
     },
   },

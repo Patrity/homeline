@@ -17,24 +17,44 @@ export function openDb(path: string): Db {
   return drizzle(sqlite, { schema })
 }
 
-/**
- * The migrations folder. From source it is `migrations/` beside this file. In
- * the built server this module is bundled into a chunk somewhere under
- * `.output/server/`, where the build copies the folder (`.output/server/migrations`),
- * so the search walks up from the running file until it finds one.
- */
-function migrationsFolder(): string {
-  let dir = dirname(fileURLToPath(import.meta.url))
-  for (;;) {
-    const candidate = join(dir, 'migrations')
-    if (existsSync(join(candidate, 'meta', '_journal.json'))) return candidate
-    const parent = dirname(dir)
-    if (parent === dir) throw new Error('Database migrations not found')
-    dir = parent
-  }
+const MIGRATIONS_DIR_IN_BUILD = 'homeline-migrations'
+const MAX_PARENTS = 4
+
+function hasJournal(dir: string): boolean {
+  return existsSync(join(dir, 'meta', '_journal.json'))
 }
 
-/** Applies every migration in core/db/migrations. Idempotent. */
-export function migrate(db: Db): void {
-  runMigrations(db, { migrationsFolder: migrationsFolder() })
+/**
+ * Locates the migrations folder, trying in order:
+ * 1. `<startDir>/migrations` (running from source: core/db/migrations);
+ * 2. `homeline-migrations` in `startDir` or up to 4 parents (the built server,
+ *    where the build copies it to `.output/server/homeline-migrations`);
+ * 3. `<cwd>/core/db/migrations` (`nuxt dev`, where the bundle lives under `.nuxt/`).
+ * A plain `migrations` folder is accepted only directly beside `startDir`.
+ */
+export function findMigrationsFolder(startDir: string, cwd: string): string {
+  const tried: string[] = []
+  const check = (dir: string): string | undefined => {
+    tried.push(dir)
+    return hasJournal(dir) ? dir : undefined
+  }
+  const beside = check(join(startDir, 'migrations'))
+  if (beside) return beside
+  let dir = startDir
+  for (let i = 0; i <= MAX_PARENTS; i++) {
+    const found = check(join(dir, MIGRATIONS_DIR_IN_BUILD))
+    if (found) return found
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  const dev = check(join(cwd, 'core', 'db', 'migrations'))
+  if (dev) return dev
+  throw new Error(`Database migrations not found. Looked in: ${tried.join(', ')}`)
+}
+
+/** Applies every migration in core/db/migrations (or `folder`). Idempotent. */
+export function migrate(db: Db, folder?: string): void {
+  const migrationsFolder = folder ?? findMigrationsFolder(dirname(fileURLToPath(import.meta.url)), process.cwd())
+  runMigrations(db, { migrationsFolder })
 }
