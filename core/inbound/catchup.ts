@@ -38,7 +38,8 @@ export async function catchUp(core: Core): Promise<{ scanned: number; recorded: 
   try {
     const now = core.clock().getTime()
     const cursor = readCursor(core)
-    // A fresh install starts from now and never replays old messages.
+    // A fresh install starts from now. Its later runs reach back by the overlap, so messages from the hour before
+    // it started are recorded too; a key granted `events` after that starts at the end of the log and does not see them.
     if (cursor === null) {
       writeCursor(core, now)
       return result
