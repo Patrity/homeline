@@ -48,6 +48,13 @@ function changes(): Record<string, unknown> {
   return out
 }
 
+/** Empties the field; nothing is sent until Save, so the page says so and drops a stale "Saved.". */
+function removeExpiry() {
+  form.value.expires = ''
+  error.value = ''
+  notice.value = 'The expiry is removed when you save.'
+}
+
 async function save() {
   error.value = ''
   notice.value = ''
@@ -117,7 +124,7 @@ async function revoke() {
         <p v-if="notice" role="status">{{ notice }}</p>
         <div v-if="!revoked" class="actions">
           <button type="submit" :disabled="busy || anyoneWithBoth(form)">Save changes</button>
-          <button v-if="form.expires" type="button" class="secondary" @click="form.expires = ''">Remove the expiry</button>
+          <button v-if="form.expires" type="button" class="secondary" @click="removeExpiry">Remove the expiry</button>
         </div>
       </form>
 

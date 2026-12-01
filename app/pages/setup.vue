@@ -120,7 +120,7 @@ async function finish() {
       </svg>
       <div class="field">
         <label for="secret">Secret</label>
-        <input id="secret" class="mono" :value="secret" type="text" readonly spellcheck="false" @focus="($event.target as HTMLInputElement).select()">
+        <textarea id="secret" class="mono" :value="secret" rows="2" readonly spellcheck="false" @focus="($event.target as HTMLTextAreaElement).select()" />
       </div>
       <div class="field">
         <label for="code">The six-digit code your app shows</label>
