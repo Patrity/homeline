@@ -230,4 +230,139 @@ describe('BlueBubbles backend', () => {
     const { backend: b2 } = stub([() => { throw new TypeError('fetch failed: http://127.0.0.1:1234/api/v1/server/info?password=secret') }])
     await expect(b2.info()).rejects.toSatisfy((e: Error) => e instanceof BackendUnavailable && !String(e).includes('secret') && !String((e as { cause?: unknown }).cause ?? '').includes('secret'))
   })
+
+  describe('chatMessages', () => {
+    const group = { kind: 'group', chatId: 'chat123456' } as const
+
+    it('asks for limit + 1, newest first, with before in milliseconds, and encodes the chat', async () => {
+      const { backend, requests } = stub([json(200, fixture('chat-thread'))])
+      await backend.chatMessages(person, { limit: 2, before: new Date(1780317300000) })
+      const url = new URL(requests[0].url)
+      expect(requests[0].method).toBe('GET')
+      expect(url.pathname).toBe('/api/v1/chat/iMessage%3B-%3B%2B15555550100/message')
+      expect(url.searchParams.get('limit')).toBe('3')
+      expect(url.searchParams.get('sort')).toBe('DESC')
+      expect(url.searchParams.get('before')).toBe('1780317300000')
+    })
+    it('omits before when none is given and parses the rows', async () => {
+      const { backend, requests } = stub([json(200, fixture('chat-thread'))])
+      const out = await backend.chatMessages(person, { limit: 10 })
+      expect(new URL(requests[0].url).searchParams.has('before')).toBe(false)
+      expect(out.map((m) => [m.text, m.isFromMe, m.sender, m.chat])).toEqual([
+        ['see you then', false, '+15555550100', person],
+        ['sounds good', true, null, person],
+        ['are you free tomorrow', false, '+15555550100', person],
+      ])
+    })
+    it('drops the row whose date equals before (the server treats before as inclusive)', async () => {
+      const { backend } = stub([json(200, fixture('chat-thread'))])
+      const out = await backend.chatMessages(person, { limit: 10, before: new Date(1780317300000) })
+      expect(out.map((m) => m.text)).toEqual(['sounds good', 'are you free tomorrow'])
+    })
+    it('returns at most limit rows', async () => {
+      const { backend } = stub([json(200, fixture('chat-thread'))])
+      expect((await backend.chatMessages(person, { limit: 2 })).map((m) => m.text)).toEqual(['see you then', 'sounds good'])
+    })
+    it('drops rows it cannot parse', async () => {
+      const { backend } = stub([json(200, { status: 200, data: [{ text: 'no guid' }, ...fixture('chat-thread').data.slice(0, 1)] })])
+      expect((await backend.chatMessages(person, { limit: 10 })).map((m) => m.text)).toEqual(['see you then'])
+    })
+    it('gives [] for a chat the server does not know', async () => {
+      const { backend } = stub([json(404, { status: 404, message: 'Chat does not exist' })])
+      expect(await backend.chatMessages(person, { limit: 5 })).toEqual([])
+    })
+    it('percent-encodes a group chat identifier', async () => {
+      const { backend, requests } = stub([json(200, { status: 200, data: [] })])
+      await backend.chatMessages(group, { limit: 5 })
+      expect(new URL(requests[0].url).pathname).toBe('/api/v1/chat/iMessage%3B%2B%3Bchat123456/message')
+    })
+    it('throws BackendUnavailable on 500, on a body that is not a list, and on a network failure, never leaking the password', async () => {
+      const pw = 'p@ss word/1'
+      const leak = `oops ${pw} ${encodeURIComponent(pw)}`
+      const cases: Scripted[] = [
+        json(500, { status: 500, message: leak }),
+        json(200, { status: 200, data: { not: 'a list' } }),
+        new Response('<html>Bad gateway</html>', { status: 200 }),
+        () => { throw Object.assign(new TypeError(`fetch failed for password=${pw}`), { cause: { code: 'ECONNREFUSED' } }) },
+      ]
+      for (const c of cases) {
+        const { backend } = stub([c], pw)
+        const err = await backend.chatMessages(person, { limit: 5 }).then(() => null, (e: unknown) => e)
+        expect(err).toBeInstanceOf(BackendUnavailable)
+        expect((err as Error).message).not.toContain(pw)
+        expect((err as Error).message).not.toContain(encodeURIComponent(pw))
+      }
+    })
+  })
+
+  describe('sendTapback', () => {
+    const input = { chat: person, targetGuid: '00000000-0000-4000-8000-000000000031', tapback: 'like', remove: false } as const
+
+    it('posts the exact body for an add and for a remove', async () => {
+      const { backend, requests } = stub([json(200, fixture('react-ok')), json(200, fixture('react-ok'))])
+      expect(await backend.sendTapback(input)).toEqual({ ok: true })
+      expect(await backend.sendTapback({ ...input, remove: true })).toEqual({ ok: true })
+      expect(requests[0].method).toBe('POST')
+      expect(new URL(requests[0].url).pathname).toBe('/api/v1/message/react')
+      expect(JSON.parse(requests[0].body)).toEqual({ chatGuid: 'iMessage;-;+15555550100', selectedMessageGuid: input.targetGuid, reaction: 'like', partIndex: 0 })
+      expect(JSON.parse(requests[1].body)).toEqual({ chatGuid: 'iMessage;-;+15555550100', selectedMessageGuid: input.targetGuid, reaction: '-like', partIndex: 0 })
+    })
+    it('maps a 2xx that carries an error code to a refusal, by code only', async () => {
+      const { backend } = stub([json(200, { status: 200, data: { error: 4, text: 'private words' } })])
+      expect(await backend.sendTapback(input)).toEqual({ ok: false, error: 'backend error 4' })
+    })
+    it('accepts a 2xx whose error is 0', async () => {
+      const { backend } = stub([json(200, { status: 200, data: { error: 0 } })])
+      expect(await backend.sendTapback(input)).toEqual({ ok: true })
+    })
+    it('maps a 400 to a refusal carrying the server message', async () => {
+      const { backend } = stub([json(400, fixture('react-400'))])
+      expect(await backend.sendTapback(input)).toEqual({ ok: false, error: 'HTTP 400: selectedMessageGuid is invalid' })
+    })
+    it.each([
+      ['a 500', () => json(500, { status: 500, message: 'boom' })],
+      ['a 401', () => json(401, { status: 401, message: 'Unauthorized' })],
+      ['a 403', () => json(403, { status: 403, message: 'Forbidden' })],
+      ['a timeout', () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }) }],
+      ['a refused connection', netError('ECONNREFUSED')],
+    ] as const)('throws BackendUnavailable on %s', async (_name, respond) => {
+      const { backend } = stub([respond])
+      await expect(backend.sendTapback(input)).rejects.toBeInstanceOf(BackendUnavailable)
+    })
+    it('scrubs the password from a refusal', async () => {
+      const pw = 'p@ss word/1'
+      const { backend } = stub([json(400, { status: 400, message: `bad ${pw}` })], pw)
+      const out = await backend.sendTapback(input)
+      expect(JSON.stringify(out)).not.toContain(pw)
+    })
+  })
+
+  describe('setTyping and markRead', () => {
+    const group = { kind: 'group', chatId: 'chat123456' } as const
+
+    it('setTyping(true) is a POST and setTyping(false) a DELETE to the same encoded path', async () => {
+      const { backend, requests } = stub([json(200, { status: 200 }), json(200, { status: 200 })])
+      await backend.setTyping(group, true)
+      await backend.setTyping(group, false)
+      expect(requests.map((r) => r.method)).toEqual(['POST', 'DELETE'])
+      for (const r of requests) expect(new URL(r.url).pathname).toBe('/api/v1/chat/iMessage%3B%2B%3Bchat123456/typing')
+    })
+    it('markRead is a POST to the read path', async () => {
+      const { backend, requests } = stub([json(200, { status: 200 })])
+      await backend.markRead(person)
+      expect(requests[0].method).toBe('POST')
+      expect(new URL(requests[0].url).pathname).toBe('/api/v1/chat/iMessage%3B-%3B%2B15555550100/read')
+      expect(new URL(requests[0].url).searchParams.get('password')).toBe('secret')
+    })
+    it.each([
+      ['setTyping(true)', (b: ReturnType<typeof stub>['backend']) => b.setTyping(person, true)],
+      ['setTyping(false)', (b: ReturnType<typeof stub>['backend']) => b.setTyping(person, false)],
+      ['markRead', (b: ReturnType<typeof stub>['backend']) => b.markRead(person)],
+    ] as const)('%s throws BackendUnavailable on 400, on 500 and on a network failure', async (_name, run) => {
+      for (const c of [json(400, { status: 400, message: 'bad' }), json(500, { status: 500, message: 'boom' }), netError('ECONNREFUSED')] as Scripted[]) {
+        const { backend } = stub([c])
+        await expect(run(backend)).rejects.toBeInstanceOf(BackendUnavailable)
+      }
+    })
+  })
 })

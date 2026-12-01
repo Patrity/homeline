@@ -1,0 +1,39 @@
+{
+  "status": 200,
+  "message": "Success",
+  "data": [
+    {
+      "guid": "00000000-0000-4000-8000-000000000033",
+      "text": "see you then",
+      "isFromMe": false,
+      "dateCreated": 1780317300000,
+      "dateDelivered": 1780317301000,
+      "dateRead": 0,
+      "error": 0,
+      "handle": { "address": "+15555550100" },
+      "chats": [{ "guid": "iMessage;-;+15555550100", "style": 45 }]
+    },
+    {
+      "guid": "00000000-0000-4000-8000-000000000032",
+      "text": "sounds good",
+      "isFromMe": true,
+      "dateCreated": 1780317200000,
+      "dateDelivered": 1780317201000,
+      "dateRead": 1780317250000,
+      "error": 0,
+      "handle": null,
+      "chats": [{ "guid": "iMessage;-;+15555550100", "style": 45 }]
+    },
+    {
+      "guid": "00000000-0000-4000-8000-000000000031",
+      "text": "are you free tomorrow",
+      "isFromMe": false,
+      "dateCreated": 1780317100000,
+      "dateDelivered": 1780317101000,
+      "dateRead": 0,
+      "error": 0,
+      "handle": { "address": "+15555550100" },
+      "chats": [{ "guid": "iMessage;-;+15555550100", "style": 45 }]
+    }
+  ]
+}

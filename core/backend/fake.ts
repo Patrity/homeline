@@ -1,6 +1,6 @@
 import type { Clock } from '../clock'
 import { recipientKey } from '../addresses'
-import type { Address, BackendMessage, FeedEvent, Recipient } from '../types'
+import type { Address, BackendMessage, FeedEvent, Recipient, Tapback } from '../types'
 import { BackendUnavailable, type Backend, type BackendInfo, type SendOutcome } from './types'
 
 export interface FakeBackend extends Backend {
@@ -21,6 +21,16 @@ export interface FakeBackend extends Backend {
   emit(e: FeedEvent): void
   /** Make getMessage and messagesSince throw BackendUnavailable until cleared (separate from setLookupDown). */
   setReadsDown(down: boolean): void
+  /** Every tapback the fake "sent", in order. */
+  tapbacks: { chat: Recipient; targetGuid: string; tapback: Tapback; remove: boolean }[]
+  /** Every typing call, in order. */
+  typing: { chat: Recipient; on: boolean }[]
+  /** Every chat marked read, in order. */
+  reads: Recipient[]
+  /** Make sendTapback, setTyping and markRead throw BackendUnavailable until cleared. */
+  setActionsDown(value: boolean): void
+  /** Make sendTapback answer `{ ok: false, error }` until cleared with null. */
+  refuseTapbacks(error: string | null): void
 }
 
 function copyRecipient(r: Recipient | null): Recipient | null {
@@ -44,6 +54,11 @@ export function createFakeBackend(clock: Clock): FakeBackend {
   let down = false
   let lookupDown = false
   let readsDown = false
+  let actionsDown = false
+  let tapbackRefusal: string | null = null
+  const tapbacks: FakeBackend['tapbacks'] = []
+  const typing: FakeBackend['typing'] = []
+  const reads: FakeBackend['reads'] = []
   const subscribers = new Set<(e: FeedEvent) => void>()
   const inbox: BackendMessage[] = []
   let counter = 0
@@ -67,6 +82,38 @@ export function createFakeBackend(clock: Clock): FakeBackend {
   return {
     sent,
     inbox,
+    tapbacks,
+    typing,
+    reads,
+    setActionsDown(value) {
+      actionsDown = value
+    },
+    refuseTapbacks(error) {
+      tapbackRefusal = error
+    },
+    async chatMessages(chat, { limit, before }) {
+      if (readsDown) throw new BackendUnavailable('fake reads are down')
+      const key = recipientKey(chat)
+      return inbox
+        .filter((m) => m.chat !== null && recipientKey(m.chat) === key && (before === undefined || m.createdAt < before))
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .slice(0, limit)
+        .map(snapshot)
+    },
+    async sendTapback(input) {
+      if (actionsDown) throw new BackendUnavailable('fake actions are down')
+      if (tapbackRefusal !== null) return { ok: false, error: tapbackRefusal }
+      tapbacks.push({ ...input, chat: { ...input.chat } })
+      return { ok: true }
+    },
+    async setTyping(chat, on) {
+      if (actionsDown) throw new BackendUnavailable('fake actions are down')
+      typing.push({ chat: { ...chat }, on })
+    },
+    async markRead(chat) {
+      if (actionsDown) throw new BackendUnavailable('fake actions are down')
+      reads.push({ ...chat })
+    },
     receive({ from, text = '', chat, association = null, guid }) {
       const message: BackendMessage = {
         guid: guid ?? `fake-guid-${++counter}`,

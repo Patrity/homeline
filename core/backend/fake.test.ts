@@ -140,3 +140,80 @@ describe('fake backend reads and feed', () => {
     expect(await fake.messagesSince(new Date(0), 5)).toHaveLength(1)
   })
 })
+
+describe('fake backend chat reads and actions', () => {
+  const group = { kind: 'group', chatId: 'chat123456' } as const
+
+  it('lists only that chat, newest first, strictly before `before`, at most `limit`', async () => {
+    const { core, fake } = setup()
+    const base = core.clock().getTime()
+    const at = (n: number) => new Date(base + n)
+    const a = fake.receive({ from: person.address, text: 'a' })
+    const b = fake.receive({ from: person.address, text: 'b' })
+    const c = fake.receive({ from: person.address, text: 'c' })
+    const other = fake.receive({ from: stranger.address, text: 'other' })
+    const inGroup = fake.receive({ from: person.address, text: 'group', chat: group })
+    for (const [m, n] of [[a, 1], [b, 2], [c, 3], [other, 4], [inGroup, 5]] as const) fake.inbox.find((x) => x.guid === m.guid)!.createdAt = at(n)
+
+    expect((await fake.chatMessages(person, { limit: 10 })).map((m) => m.text)).toEqual(['c', 'b', 'a'])
+    expect((await fake.chatMessages(person, { limit: 2 })).map((m) => m.text)).toEqual(['c', 'b'])
+    expect((await fake.chatMessages(person, { limit: 10, before: at(3) })).map((m) => m.text)).toEqual(['b', 'a'])
+    expect((await fake.chatMessages(group, { limit: 10 })).map((m) => m.text)).toEqual(['group'])
+  })
+
+  it('includes the fake\'s own sends in the chat', async () => {
+    const { fake } = setup()
+    await fake.sendText({ to: person, text: 'mine', tempId: 't' })
+    const listed = await fake.chatMessages(person, { limit: 5 })
+    expect(listed.map((m) => [m.text, m.isFromMe])).toEqual([['mine', true]])
+  })
+
+  it('returns copies, [] for a chat it has never seen, and throws with reads down', async () => {
+    const { fake } = setup()
+    const m = fake.receive({ from: person.address, text: 'original' })
+    const [got] = await fake.chatMessages(person, { limit: 5 })
+    got!.text = 'changed'
+    got!.createdAt.setTime(0)
+    expect(m.text).toBe('original')
+    expect((await fake.chatMessages(person, { limit: 5 }))[0]!.text).toBe('original')
+    expect(await fake.chatMessages(stranger, { limit: 5 })).toEqual([])
+    fake.setReadsDown(true)
+    await expect(fake.chatMessages(person, { limit: 5 })).rejects.toBeInstanceOf(BackendUnavailable)
+  })
+
+  it('records tapbacks, typing and reads', async () => {
+    const { fake } = setup()
+    expect(await fake.sendTapback({ chat: person, targetGuid: 'g1', tapback: 'like', remove: false })).toEqual({ ok: true })
+    await fake.sendTapback({ chat: group, targetGuid: 'g2', tapback: 'love', remove: true })
+    await fake.setTyping(person, true)
+    await fake.setTyping(person, false)
+    await fake.markRead(group)
+    expect(fake.tapbacks).toEqual([
+      { chat: person, targetGuid: 'g1', tapback: 'like', remove: false },
+      { chat: group, targetGuid: 'g2', tapback: 'love', remove: true },
+    ])
+    expect(fake.typing).toEqual([{ chat: person, on: true }, { chat: person, on: false }])
+    expect(fake.reads).toEqual([group])
+  })
+
+  it('throws from all three writes with actions down, and recovers', async () => {
+    const { fake } = setup()
+    fake.setActionsDown(true)
+    await expect(fake.sendTapback({ chat: person, targetGuid: 'g', tapback: 'like', remove: false })).rejects.toBeInstanceOf(BackendUnavailable)
+    await expect(fake.setTyping(person, true)).rejects.toBeInstanceOf(BackendUnavailable)
+    await expect(fake.markRead(person)).rejects.toBeInstanceOf(BackendUnavailable)
+    expect([fake.tapbacks, fake.typing, fake.reads].map((l) => l.length)).toEqual([0, 0, 0])
+    fake.setActionsDown(false)
+    await fake.markRead(person)
+    expect(fake.reads).toHaveLength(1)
+  })
+
+  it('answers a tapback refusal until cleared, and records nothing for it', async () => {
+    const { fake } = setup()
+    fake.refuseTapbacks('no such message')
+    expect(await fake.sendTapback({ chat: person, targetGuid: 'g', tapback: 'like', remove: false })).toEqual({ ok: false, error: 'no such message' })
+    expect(fake.tapbacks).toHaveLength(0)
+    fake.refuseTapbacks(null)
+    expect(await fake.sendTapback({ chat: person, targetGuid: 'g', tapback: 'like', remove: false })).toEqual({ ok: true })
+  })
+})

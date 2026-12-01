@@ -1,4 +1,4 @@
-import type { BackendMessage, FeedEvent, Recipient } from '../types'
+import type { BackendMessage, FeedEvent, Recipient, Tapback } from '../types'
 
 export interface BackendInfo {
   version: string
@@ -35,6 +35,20 @@ export interface Backend {
   getMessage(guid: string): Promise<BackendMessage | null>
   /** Messages created at or after `since`, oldest first, at most `limit`. Throws BackendUnavailable. Resolves or throws within 30 seconds. */
   messagesSince(since: Date, limit: number): Promise<BackendMessage[]>
+  /**
+   * Messages of one chat created strictly before `before` (the newest when absent), newest first, at most `limit`.
+   * `[]` when the backend has no such chat. Throws BackendUnavailable. Resolves or throws within 30 seconds.
+   */
+  chatMessages(chat: Recipient, opts: { limit: number; before?: Date }): Promise<BackendMessage[]>
+  /**
+   * Adds or removes a tapback. `{ ok: false }` when the backend refused it (nothing was applied).
+   * Throws BackendUnavailable when the backend cannot be reached, times out or answers 5xx. Resolves or throws within 30 seconds.
+   */
+  sendTapback(input: { chat: Recipient; targetGuid: string; tapback: Tapback; remove: boolean }): Promise<{ ok: true } | { ok: false; error: string }>
+  /** Shows or hides the typing indicator. Throws BackendUnavailable on any failure. Resolves or throws within 30 seconds. */
+  setTyping(chat: Recipient, on: boolean): Promise<void>
+  /** Marks a chat read. Throws BackendUnavailable on any failure. Resolves or throws within 30 seconds. */
+  markRead(chat: Recipient): Promise<void>
   /** Starts the live feed and returns a function that stops it. Never throws; connection loss is reported as events. */
   subscribe(onEvent: (e: FeedEvent) => void): () => void
 }

@@ -79,7 +79,7 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   const safe = (s: string) => clip(scrub(s))
   const base = opts.url.replace(/\/+$/, '')
 
-  function request(method: 'GET' | 'POST', path: string, query: Record<string, string> = {}, body?: unknown): Promise<Response> {
+  function request(method: 'GET' | 'POST' | 'DELETE', path: string, query: Record<string, string> = {}, body?: unknown): Promise<Response> {
     const params = new URLSearchParams({ ...query, password: opts.password })
     return fetchImpl(`${base}/api/v1${path}?${params}`, {
       method,
@@ -90,7 +90,7 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
   }
 
   /** For calls that throw BackendUnavailable on any failure. */
-  async function call(method: 'GET' | 'POST', path: string, query?: Record<string, string>, body?: unknown): Promise<{ res: Response; env: Envelope | null }> {
+  async function call(method: 'GET' | 'POST' | 'DELETE', path: string, query?: Record<string, string>, body?: unknown): Promise<{ res: Response; env: Envelope | null }> {
     let res: Response
     try {
       res = await request(method, path, query, body)
@@ -98,6 +98,15 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       throw new BackendUnavailable(safe(`BlueBubbles unreachable (${describeNetworkError(e)})`))
     }
     return { res, env: await readEnvelope(res) }
+  }
+
+  const unavailable = (res: Response, env: Envelope | null) =>
+    new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
+
+  /** A chat action that returns nothing: any non-2xx is BackendUnavailable. */
+  async function chatAction(method: 'POST' | 'DELETE', chat: Recipient, suffix: 'typing' | 'read'): Promise<void> {
+    const { res, env } = await call(method, `/chat/${encodeURIComponent(chatGuidFor(chat))}/${suffix}`)
+    if (!res.ok) throw unavailable(res, env)
   }
 
   return {
@@ -158,6 +167,46 @@ export function createBlueBubblesBackend(opts: BlueBubblesOptions): Backend {
       if (!res.ok) throw new BackendUnavailable(safe(`BlueBubbles answered HTTP ${res.status}${serverMessage(env) ? `: ${serverMessage(env)}` : ''}`))
       if (!env || !Array.isArray(env.data)) throw new BackendUnavailable(safe('BlueBubbles answered something that is not a message list'))
       return env.data.map(parseBackendMessage).filter((m): m is BackendMessage => m !== null)
+    },
+
+    async chatMessages(chat, { limit, before }): Promise<BackendMessage[]> {
+      const query: Record<string, string> = { limit: String(limit + 1), sort: 'DESC' }
+      if (before) query.before = String(before.getTime())
+      const { res, env } = await call('GET', `/chat/${encodeURIComponent(chatGuidFor(chat))}/message`, query)
+      if (res.status === 404) return []
+      if (!res.ok) throw unavailable(res, env)
+      if (!env || !Array.isArray(env.data)) throw new BackendUnavailable(safe('BlueBubbles answered something that is not a message list'))
+      // `before` is inclusive on the server; the contract is strictly before.
+      return env.data
+        .map(parseBackendMessage)
+        .filter((m): m is BackendMessage => m !== null && (!before || m.createdAt.getTime() < before.getTime()))
+        .slice(0, limit)
+    },
+
+    async sendTapback({ chat, targetGuid, tapback, remove }) {
+      const { res, env } = await call('POST', '/message/react', {}, {
+        chatGuid: chatGuidFor(chat),
+        selectedMessageGuid: targetGuid,
+        reaction: remove ? `-${tapback}` : tapback,
+        partIndex: 0,
+      })
+      if (res.status >= 200 && res.status < 300) {
+        const data = env?.data as { error?: unknown } | null | undefined
+        // BlueBubbles took the request and Messages failed it. The code only.
+        if (typeof data?.error === 'number' && data.error !== 0) return { ok: false, error: `backend error ${data.error}` }
+        return { ok: true }
+      }
+      if (res.status === 401 || res.status === 403 || res.status >= 500) throw unavailable(res, env)
+      const reason = serverMessage(env)
+      return { ok: false, error: safe(`HTTP ${res.status}${reason ? `: ${reason}` : ''}`) }
+    },
+
+    setTyping(chat, on) {
+      return chatAction(on ? 'POST' : 'DELETE', chat, 'typing')
+    },
+
+    markRead(chat) {
+      return chatAction('POST', chat, 'read')
     },
 
     subscribe(onEvent): () => void {
