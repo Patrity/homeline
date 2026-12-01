@@ -8,6 +8,12 @@ Homeline is a small self-hosted service that sits next to [BlueBubbles Server](h
 - a web app to read and send messages and to manage those keys
 - an MCP endpoint so agents such as Claude Code can use it
 
-**Status: design stage. There is no code yet.**
+## Development
+
+```sh
+pnpm install
+pnpm dev
+pnpm test
+```
 
 Homeline is not affiliated with BlueBubbles or Apple.

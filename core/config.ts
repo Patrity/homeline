@@ -1,0 +1,93 @@
+export interface Config {
+  host: string
+  port: number
+  baseUrl: string | null
+  dataDir: string
+  backend: 'bluebubbles' | 'fake'
+  blueBubblesUrl: string
+  blueBubblesPassword: string
+  trustedProxies: string[]
+  defaultExpirySeconds: number
+  maxExpirySeconds: number
+  testRecipient: string | null
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ConfigError'
+  }
+}
+
+type Env = Record<string, string | undefined>
+
+function text(env: Env, name: string): string | undefined {
+  const value = env[name]?.trim()
+  return value ? value : undefined
+}
+
+function integer(env: Env, name: string, fallback: number, min: number, max: number): number {
+  const raw = text(env, name)
+  if (raw === undefined) return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new ConfigError(`${name} must be a whole number from ${min} to ${max}`)
+  }
+  return value
+}
+
+/** Reads configuration from environment variables. Error messages never include values. */
+export function loadConfig(env: Env): Config {
+  const backend = text(env, 'HOMELINE_BACKEND') ?? 'bluebubbles'
+  if (backend !== 'bluebubbles' && backend !== 'fake') {
+    throw new ConfigError('HOMELINE_BACKEND must be "bluebubbles" or "fake"')
+  }
+
+  const blueBubblesPassword = text(env, 'BLUEBUBBLES_PASSWORD') ?? ''
+  if (backend === 'bluebubbles' && !blueBubblesPassword) {
+    throw new ConfigError('BLUEBUBBLES_PASSWORD is required when HOMELINE_BACKEND is "bluebubbles"')
+  }
+
+  const maxExpirySeconds = integer(env, 'HOMELINE_MAX_EXPIRY_SECONDS', 86400, 1, 31_536_000)
+  const defaultExpirySeconds = integer(env, 'HOMELINE_DEFAULT_EXPIRY_SECONDS', 3600, 1, 31_536_000)
+  if (defaultExpirySeconds > maxExpirySeconds) {
+    throw new ConfigError('HOMELINE_DEFAULT_EXPIRY_SECONDS must not exceed HOMELINE_MAX_EXPIRY_SECONDS')
+  }
+
+  return {
+    host: text(env, 'HOMELINE_HOST') ?? '127.0.0.1',
+    port: integer(env, 'HOMELINE_PORT', 4747, 1, 65535),
+    baseUrl: text(env, 'HOMELINE_BASE_URL') ?? null,
+    dataDir: text(env, 'HOMELINE_DATA_DIR') ?? './data',
+    backend,
+    blueBubblesUrl: text(env, 'BLUEBUBBLES_URL') ?? 'http://127.0.0.1:1234',
+    blueBubblesPassword,
+    trustedProxies: (text(env, 'HOMELINE_TRUSTED_PROXIES') ?? '')
+      .split(',')
+      .map(entry => entry.trim())
+      .filter(Boolean),
+    defaultExpirySeconds,
+    maxExpirySeconds,
+    testRecipient: text(env, 'HOMELINE_TEST_RECIPIENT') ?? null,
+  }
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host)
+}
+
+/** Startup warnings: currently one, when blueBubblesUrl is neither loopback nor https. */
+export function configWarnings(config: Config): string[] {
+  let url: URL
+  try {
+    url = new URL(config.blueBubblesUrl)
+  }
+  catch {
+    return ['BLUEBUBBLES_URL is not a valid URL']
+  }
+  if (url.protocol !== 'https:' && !isLoopbackHost(url.hostname)) {
+    return ['BLUEBUBBLES_URL is neither loopback nor https: the BlueBubbles password crosses the network unencrypted']
+  }
+  return []
+}

@@ -6,7 +6,7 @@ Guidance for Claude Code in this repository.
 
 Homeline is an open-source, self-hosted messaging service. It runs on a Mac next to BlueBubbles Server and exposes iMessage to the owner's other services, scripts and agents through a REST API with per-service keys, a web app, and an MCP endpoint. See `README.md`.
 
-**Status: design stage.** No stack or structure is final until a design doc in `docs/superpowers/specs/` is approved. Do not scaffold before that.
+**Status: building.** See `docs/superpowers/plans/`.
 
 ## This repository is public
 
