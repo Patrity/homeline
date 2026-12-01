@@ -5,7 +5,7 @@ import type { FakeBackend } from '../backend/fake'
 import { createCaller } from '../callers/callers'
 import { events, meta } from '../db/schema'
 import { attempt, enqueue, loadMessage } from '../messages/queue'
-import { CATCH_UP_MAX_LOOKBACK_MS, CATCH_UP_OVERLAP_MS, catchUp } from './catchup'
+import { CATCH_UP_MAX_LOOKBACK_MS, CATCH_UP_OVERLAP_MS, CATCH_UP_PAGE, catchUp } from './catchup'
 import { handleFeedEvent } from './feed'
 
 function setup() {
@@ -176,5 +176,66 @@ describe('catchUp', () => {
     core.advance(1000)
     await catchUp(core) // rescans the overlap; same message only
     expect(cursor()).toBeGreaterThanOrEqual(after)
+  })
+  // Sends that never change must not crowd a newer send out of the refresh.
+  it('refreshes the newest sent messages first, so old unchanged sends do not hide a recent one', async () => {
+    const { core, sendOne, fake, moveCursorPast } = setup()
+    await catchUp(core)
+    for (let i = 0; i < 60; i++) {
+      await sendOne()
+      core.advance(1000)
+    }
+    const recent = await sendOne()
+    await moveCursorPast()
+    fake.patch(recent.backendGuid!, { deliveredAt: core.clock() })
+    await catchUp(core)
+    expect(loadMessage(core, recent.id)!.status).toBe('delivered')
+  })
+
+  it('holds the cursor before a message whose ingest throws, records later ones, and records it on the next run', async () => {
+    const { core, fake, cursor, allEvents } = setup()
+    await catchUp(core)
+    core.advance(1000)
+    const a = fake.receive({ from: person.address })
+    core.advance(1000)
+    const bad = fake.receive({ from: person.address })
+    core.advance(1000)
+    const c = fake.receive({ from: person.address })
+    // Make the database refuse the event insert for one message only.
+    const realInsert = core.db.insert.bind(core.db)
+    let failing = true
+    ;(core.db as { insert: unknown }).insert = (table: unknown) => {
+      const builder = (realInsert as (t: unknown) => { values: (v: { backendGuid?: string }) => unknown })(table)
+      const realValues = builder.values.bind(builder)
+      builder.values = (v) => {
+        if (failing && v.backendGuid === bad.guid) throw new Error('disk trouble')
+        return realValues(v)
+      }
+      return builder
+    }
+    const first = await catchUp(core)
+    expect(first.recorded).toBe(2)
+    expect(allEvents().map(e => e.backendGuid).sort()).toEqual([a.guid, c.guid].sort())
+    expect(cursor()!).toBeLessThan(bad.createdAt.getTime())
+    failing = false
+    const second = await catchUp(core)
+    expect(second.recorded).toBe(1)
+    expect(allEvents()).toHaveLength(3)
+  })
+
+  it('skips nothing when a run is cut short by the page limit', async () => {
+    const { core, fake, allEvents } = setup()
+    await catchUp(core)
+    // Spaced a second apart, so the next run's overlap window does not reach back to the first message.
+    for (let i = 0; i < 1100; i++) {
+      core.advance(1000)
+      fake.receive({ from: person.address })
+    }
+    const first = await catchUp(core)
+    expect(first.recorded).toBeGreaterThanOrEqual(CATCH_UP_PAGE * 9)
+    expect(first.recorded).toBeLessThan(1100)
+    const second = await catchUp(core)
+    expect(first.recorded + second.recorded).toBe(1100)
+    expect(allEvents()).toHaveLength(1100)
   })
 })

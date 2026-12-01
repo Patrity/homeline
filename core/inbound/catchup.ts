@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, isNotNull } from 'drizzle-orm'
+import { and, desc, eq, gte, isNotNull, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { messages, meta } from '../db/schema'
 import { ingest } from './ingest'
@@ -93,10 +93,11 @@ async function scan(core: Core, cursor: number, now: number, result: { scanned: 
   return true
 }
 
+/** Newest first: sends that never change must not crowd a newer send out of the limit. */
 async function refresh(core: Core, now: number, result: { refreshed: number }): Promise<void> {
   const rows = core.db.select({ guid: messages.backendGuid }).from(messages)
     .where(and(eq(messages.status, 'sent'), isNotNull(messages.backendGuid), gte(messages.sentAt, now - REFRESH_WINDOW_MS)))
-    .orderBy(asc(messages.sentAt)).limit(STATUS_REFRESH_LIMIT).all()
+    .orderBy(desc(messages.sentAt), sql`${messages}.rowid desc`).limit(STATUS_REFRESH_LIMIT).all()
   for (const row of rows) {
     try {
       const m = await core.backend.getMessage(row.guid!)
