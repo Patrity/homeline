@@ -79,6 +79,8 @@ What each page is for:
 
 There is no sign-up, and no password reset by email: nothing in Homeline sends email. A lost password or authenticator is fixed in a terminal on the machine, with `pnpm owner reset` and then `pnpm owner create`.
 
+Behind a reverse proxy, the proxy's address must be in `HOMELINE_TRUSTED_PROXIES` (see "Failed keys and lockout" below), or every visitor shares one sign-in limit and one count of failed credentials.
+
 Over plain `http:` to another machine, the password, the code and the session cookie cross the network unencrypted. Use the web app on the machine that runs Homeline, or put HTTPS in front of it and set `HOMELINE_BASE_URL` to the `https:` address. Homeline prints a warning at startup when the base URL is plain `http:` to a host that is not loopback.
 
 The owner can also send a request to BlueBubbles' own API through Homeline, which adds the BlueBubbles password on the server side: `POST /api/owner/passthrough` with `{"method": "GET", "path": "/api/v1/server/info"}` (and optionally `query` and `body`). It needs the owner's signed-in session; a key cannot use it, and it has no page.
@@ -95,7 +97,7 @@ pnpm owner reset                      # after a lost password or authenticator
 
 `create` prints the password once, after the account exists. Copy it then; it cannot be shown again. The owner signs in with it, and sets up the authenticator app (TOTP) at the first sign-in; nothing else in the web app opens until that is done. Sign in and set up TOTP straight after `create`: until then the password alone is enough to do so, from any browser. Completing the setup ends every other session of the owner. `create` refuses when an owner already exists.
 
-`reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. Keys, messages and the audit log are untouched. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run without a terminal, so a script or a pipe cannot use them. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
+`reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. Keys, messages and the audit log are untouched. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run unless their output is a terminal. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
 
 ## Sending a message
 

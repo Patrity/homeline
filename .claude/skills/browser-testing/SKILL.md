@@ -89,7 +89,7 @@ To see which origins a page contacted, `goto` it and run `playwright-cli eval "J
 ## 5. Gotchas
 
 - **Sign-in is limited to 5 attempts a minute** per address on each of the sign-in, code and change-password routes. After a few wrong tries, wait 60 seconds. Restarting the server clears it.
-- **A TOTP code works once.** Right after enrolling, wait for the next 30-second step before signing in with a code. A backup code works once too.
+- **A TOTP code can be used more than once** within its 30-second step (and the step either side of it): the library does not remember used codes. A backup code works once.
 - **The audit's client address is empty on the dev server.** Nuxt's dev server hands requests to the app over a channel with no peer address, so the gate has no address to record. The built server records it. Do the audit check on the built server.
 - **Chromium logs every 4xx as a console error** ("Failed to load resource"). A 401 from `GET /api/owner/me` before sign-in, and the 400s from deliberate wrong passwords, are expected. Anything else is not.
 - **The browser refuses a markup email** (`<b>x</b>@example.com`) before it is sent. To see markup in the audit's failed sign-ins, post it with `curl` (with `Origin: <base>`); the server refuses it as an invalid email and records the attempt.
