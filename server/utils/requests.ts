@@ -24,9 +24,10 @@ export function createRequestLimiter(opts: { perMinute?: number; maxWaits?: numb
 
   return {
     take(callerId, now) {
-      // Windows that have ended are dropped whenever the map is touched.
+      // Windows that have ended are dropped whenever the map is touched; so is one that starts after `now`,
+      // which means the clock stepped backwards.
       for (const [id, w] of windows) {
-        if (now - w.start >= WINDOW_MS) windows.delete(id)
+        if (now - w.start >= WINDOW_MS || now < w.start) windows.delete(id)
       }
       let w = windows.get(callerId)
       if (!w) {

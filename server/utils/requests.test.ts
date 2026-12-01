@@ -29,6 +29,15 @@ describe('createRequestLimiter: take', () => {
     expect(limiter.take('c1', T0 + 62_000)).toMatchObject({ ok: false, first: true })
   })
 
+  // The clock can step backwards (a time correction); a caller must not stay refused until it catches up.
+  it('starts a new window when the clock is earlier than the window it holds', () => {
+    const limiter = createRequestLimiter({ perMinute: 1 })
+    const t = 10_000_000
+    expect(limiter.take('c1', t).ok).toBe(true)
+    expect(limiter.take('c1', t + 1).ok).toBe(false)
+    expect(limiter.take('c1', t - 3_600_000).ok).toBe(true)
+  })
+
   it('does not share a count between callers', () => {
     const limiter = createRequestLimiter({ perMinute: 1 })
     expect(limiter.take('a', T0)).toEqual({ ok: true })
