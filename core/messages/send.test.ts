@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import { eq } from 'drizzle-orm'
 import { createTestCore, person } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { createCaller, updateCaller } from '../callers/callers'
 import { listAudit } from '../audit/audit'
 import { getMessage, sendMessage, whoami, type SendInput, type SendResult } from './send'
-import { idempotencyKeys, messages } from '../db/schema'
+import { audit, idempotencyKeys, messages } from '../db/schema'
 import { bodyHash } from './idempotency'
 import type { Caller } from '../types'
 import { tick } from './queue'
@@ -73,6 +74,17 @@ it('refuses a local-format number with a message that names E.164', async () => 
   const r = await sendMessage(core, caller, { to: '555-555-0100', text: 'hi' }, {})
   expect(r).toMatchObject({ ok: false, status: 400, code: 'invalid_recipient' })
   expect(r.ok ? '' : r.message).toMatch(/E\.164/)
+})
+// An address over 254 characters is not an address, so it never reaches the audit log as a recipient.
+it('refuses a 300-character address as invalid_recipient, and its audit entry holds no recipient and not the address', async () => {
+  const { core, caller } = setup()
+  const address = `${'a'.repeat(300 - '@example.com'.length)}@example.com`
+  expect(address).toHaveLength(300)
+  expect(await sendMessage(core, caller, { to: address, text: 'hi' }, {})).toMatchObject({ ok: false, status: 400, code: 'invalid_recipient' })
+  const rows = core.db.select().from(audit).where(eq(audit.action, 'message.send')).all()
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({ reason: 'invalid_recipient', toKind: null, toValue: null })
+  for (const value of Object.values(rows[0]!)) expect(String(value)).not.toContain(address)
 })
 it('keeps the text of a refused send in the audit log', async () => {
   const { core, fake, caller } = setup()

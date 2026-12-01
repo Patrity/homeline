@@ -20,6 +20,22 @@ describe('normaliseAddress', () => {
     ['', 'not_an_address'],
     ['hello', 'not_an_address'],
   ])('%s is refused as %s', (input, error) => expect(normaliseAddress(input)).toEqual({ ok: false, error }))
+
+  // An address reaches the audit log, so its length is bounded; 254 is the longest valid email address.
+  it('accepts a 254-character email and refuses a 255-character one', () => {
+    const at254 = `${'a'.repeat(254 - '@example.com'.length)}@example.com`
+    expect(at254).toHaveLength(254)
+    expect(normaliseAddress(at254)).toEqual({ ok: true, address: at254 })
+    expect(normaliseAddress(`a${at254}`)).toEqual({ ok: false, error: 'not_an_address' })
+  })
+
+  // The length is checked before any regular expression runs on a huge input.
+  it('refuses a 300 000-character input promptly', () => {
+    const huge = `${'+1'.repeat(150_000)}`
+    const started = performance.now()
+    expect(normaliseAddress(huge)).toEqual({ ok: false, error: 'not_an_address' })
+    expect(performance.now() - started).toBeLessThan(50)
+  })
 })
 
 describe('parseRecipient', () => {

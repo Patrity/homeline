@@ -5,7 +5,7 @@ import type { Caller } from '../types'
 import { messages } from '../db/schema'
 import { newId } from '../ids'
 import { createCaller, revokeCaller, updateCaller } from './callers'
-import { checkAction, checkSend, forgetAction, recheckBeforeAttempt, recordAction, usageToday } from './limits'
+import { checkAction, checkSend, forgetAction, recheckBeforeAttempt, recordAction, unconfirmAction, usageToday } from './limits'
 
 let counter = 0
 /** Inserts an accepted message row directly, so counts can be set up at any time. */
@@ -140,6 +140,19 @@ describe('actions', () => {
     forgetAction(core, id)
     expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
     expect(usageToday(core, c)).toMatchObject({ tapbacksToday: 0, lastMinute: 0 })
+  })
+  // A tapback of unknown outcome may have been applied, so it counts against the rate; it must not use up the daily cap that sends share.
+  it('an unconfirmed action counts in the last minute and not in the day', () => {
+    const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })
+    const c = caller(core, { dailyCap: 1, ratePerMinute: 2 })
+    unconfirmAction(core, recordAction(core, c.id, 'tapback'))
+    expect(usageToday(core, c)).toMatchObject({ tapbacksToday: 0, lastMinute: 1 })
+    expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
+    unconfirmAction(core, recordAction(core, c.id, 'tapback'))
+    expect(checkSend(core, c, person, 'hi')).toMatchObject({ ok: false, refusal: { code: 'rate_limited' } })
+    core.advance(60_000)
+    expect(usageToday(core, c)).toMatchObject({ tapbacksToday: 0, lastMinute: 0 })
+    expect(checkSend(core, c, person, 'hi')).toEqual({ ok: true })
   })
   it('usageToday reports tapbacksToday and a lastMinute that includes actions', () => {
     const core = createTestCore({ now: new Date(2026, 5, 15, 12, 0, 0) })

@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { eq } from 'drizzle-orm'
 import { createTestCore, person, stranger } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { listAudit } from '../audit/audit'
 import { createCaller, revokeCaller } from '../callers/callers'
-import { actions } from '../db/schema'
+import { checkSend, usageToday } from '../callers/limits'
+import { actions, audit } from '../db/schema'
 import { inboundMessageId } from '../events/ids'
 import { attempt, enqueue } from '../messages/queue'
 import type { Caller, Permission, Recipient } from '../types'
@@ -79,6 +81,30 @@ describe('react', () => {
     expect(fake.tapbacks).toHaveLength(0)
   })
 
+  // A caller chooses the id; an overlong one must not be stored in the audit log.
+  it('answers 404 for a 5 000-character id without asking the backend, and does not record the id', async () => {
+    const { core, fake, make } = setup()
+    const caller = make('reactor', ['react'])
+    const asked: string[] = []
+    const original = fake.getMessage.bind(fake)
+    fake.getMessage = async (guid) => {
+      asked.push(guid)
+      return original(guid)
+    }
+    const ids = [inboundMessageId('g'.repeat(3_750)).slice(0, 5_000), `msg_${'x'.repeat(4_996)}`]
+    for (const id of ids) {
+      expect(id).toHaveLength(5_000)
+      expect(await react(core, caller, id, 'love', false)).toMatchObject({ ok: false, status: 404, code: 'not_found' })
+    }
+    expect(asked).toHaveLength(0)
+    const rows = core.db.select().from(audit).where(eq(audit.action, 'reaction.add')).all()
+    expect(rows).toHaveLength(2)
+    for (const row of rows) {
+      expect(row).toMatchObject({ result: 'refused', reason: 'not_found', messageId: null })
+      for (const id of ids) expect(JSON.stringify(row)).not.toContain(id.slice(0, 100))
+    }
+  })
+
   // The answer for a message in a chat off the list must match "no such message", or it would confirm the message exists.
   it('answers 404, not 403, for an inbound message in a chat off the list, and sends nothing', async () => {
     const { core, fake, make } = setup()
@@ -135,15 +161,32 @@ describe('react', () => {
     expect(await react(core, caller, inboundMessageId(m.guid), 'love', false)).toEqual({ ok: true })
   })
 
-  // An unreachable or slow backend may still have applied the tapback, so the attempt counts against the limits.
-  it('answers 503 with a retry time when actions are down, still counts the attempt, and audits an error', async () => {
+  // An unreachable or slow backend may still have applied the tapback, so the attempt counts against the per-minute
+  // rate; it does not count toward the day, so retries during an outage cannot use up the cap that sends share.
+  it('answers 503 with a retry time when actions are down, counts the attempt in the minute but not the day, and audits an error', async () => {
     const { core, fake, make, actionCount } = setup()
     const caller = make('reactor', ['react'])
     const m = fake.receive({ from: person.address })
     fake.setActionsDown(true)
     expect(await react(core, caller, inboundMessageId(m.guid), 'love', false)).toMatchObject({ ok: false, status: 503, code: 'backend_unavailable', retryAfterSeconds: 5 })
     expect(actionCount()).toBe(1)
+    expect(usageToday(core, caller)).toMatchObject({ tapbacksToday: 0, lastMinute: 1 })
     expect(listAudit(core, { actorId: caller.id })[0]).toMatchObject({ result: 'error', reason: 'backend_unavailable' })
+  })
+
+  it('does not let tapbacks retried during an outage use up the daily cap, and counts a successful one toward the day', async () => {
+    const { core, fake, make } = setup()
+    const caller = make('reactor', ['send', 'react'], [person], { dailyCap: 2, ratePerMinute: 10 })
+    const id = inboundMessageId(fake.receive({ from: person.address }).guid)
+    fake.setActionsDown(true)
+    for (let i = 0; i < 3; i++) {
+      expect(await react(core, caller, id, 'love', false)).toMatchObject({ ok: false, status: 503, code: 'backend_unavailable' })
+    }
+    expect(checkSend(core, caller, person, 'hi')).toEqual({ ok: true })
+    expect(usageToday(core, caller)).toMatchObject({ tapbacksToday: 0, lastMinute: 3 })
+    fake.setActionsDown(false)
+    expect(await react(core, caller, id, 'love', false)).toEqual({ ok: true })
+    expect(usageToday(core, caller)).toMatchObject({ tapbacksToday: 1, lastMinute: 4 })
   })
 
   it('answers 503 when the lookup is down', async () => {

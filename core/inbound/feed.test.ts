@@ -91,6 +91,21 @@ describe('handleFeedEvent', () => {
     expect(row.backendGuid).toBeNull()
   })
 
+  // A change to an old message from someone else (marked read, say) must not deliver it as if it had just arrived.
+  it('records nothing for an updated event about an inbound message with no event recorded', async () => {
+    const { core, fake, allEvents } = setup()
+    const m = fake.receive({ from: person.address, text: 'old words' })
+    await expect(handleFeedEvent(core, { type: 'updated', guid: m.guid })).resolves.toBeUndefined()
+    expect(allEvents()).toHaveLength(0)
+  })
+
+  it('records nothing for a send-error event carrying the guid of an inbound message', async () => {
+    const { core, fake, allEvents } = setup()
+    const m = fake.receive({ from: person.address })
+    await expect(handleFeedEvent(core, { type: 'send-error', guid: m.guid, tempId: null })).resolves.toBeUndefined()
+    expect(allEvents()).toHaveLength(0)
+  })
+
   it('changes nothing on a send-error event with only a temporary id', async () => {
     const { core, queue, tempIdOf } = setup()
     const msg = queue('outbound')

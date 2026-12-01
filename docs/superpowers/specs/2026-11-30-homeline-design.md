@@ -542,7 +542,7 @@ Added 2026-12-01, after step A (inbound and send fixes) and its reviews. They we
 **Known gaps carried to the next step**
 
 - A message whose outcome is unknown, while BlueBubbles cannot be asked, still stays in that state past its expiry until BlueBubbles answers.
-- The scan follows creation dates. A message that lands late, dated more than 5 minutes before a newer message from someone else that was already scanned, is missed by the scan (the live feed still reports it). Following the order of arrival instead would close this.
+- The scan follows creation dates. A message that lands late, dated more than 5 minutes before a newer message from someone else that was already scanned, is missed by the scan (the live feed still reports it). Following the order of arrival instead would close this. (The reads step widened this to one hour.)
 - Events are not pruned yet, and reads of the event log are not rate-limited. (Closed by the reads step.)
 - Nothing limits how many long-polls one key holds open. (Closed by the reads step.)
 
@@ -563,12 +563,14 @@ Added 2026-12-01, after step B (reads and limits) and its reviews. They were dec
 
 - **Every key is limited to 120 requests a minute**, counted at the gate for any request with a valid key. Only the first refusal in a window is written to the audit log, so a caller that keeps going cannot grow it. The answer is 429 `too_many_requests` with `Retry-After`.
 - **A key may hold 2 long-polls open.** A third answers 429 `too_many_waits`.
-- **Tapbacks, typing and mark-as-read are not queued.** When BlueBubbles cannot be reached the answer is 503 with `Retry-After` and the caller retries. Such a call still counts against the caller's per-minute rate (and a tapback against the daily cap), because its outcome is unknown. A tapback BlueBubbles refused answers 502 `backend_refused` and does not count.
+- **Tapbacks, typing and mark-as-read are not queued.** When BlueBubbles cannot be reached the answer is 503 with `Retry-After` and the caller retries. Such a call still counts against the caller's per-minute rate, because its outcome is unknown. A tapback of unknown outcome does not count against the daily cap, so retries during an outage cannot use up the cap that messages share. A 503 from looking up the target message, before any tapback is tried, does not count. A tapback BlueBubbles refused answers 502 `backend_refused` and does not count.
+- **Length limits on what a caller can make Homeline store.** An address longer than 254 characters is not an address. A message id longer than 200 characters answers 404 like any unknown id, and the audit entry does not record it.
 
 **Retention and recovery**
 
 - **Retention runs hourly.** Events are kept 30 days and audit entries 90. Sent messages are deleted along with the audit entries that cover them.
 - **The catch-up scan re-reads the last hour** before its position, where the inbound step re-read five minutes.
+- **An update to a message from someone else never creates an event; only a new message does.**
 - **A message of unknown outcome is reported `queued` until BlueBubbles can be asked**, even past its expiry, and is never sent after its expiry. This is the intended behaviour and no longer a known gap.
 
 ## Revised build order

@@ -8,11 +8,15 @@ const PHONE_LIKE = /^[+\d\s\-.()]+$/
 // BlueBubbles chat identifiers such as 'iMessage;-;+15555550100' are never accepted.
 const CHAT_GUID_PREFIX = /^[A-Za-z]+;[-+];/
 const GROUP_REF = /^chat:([A-Za-z0-9._-]{1,128})$/
+/** The longest valid email address. An address reaches the audit log, so nothing longer is accepted. */
+const MAX_ADDRESS_LENGTH = 254
 
 export function normaliseAddress(
   input: string,
 ): { ok: true; address: Address } | { ok: false; error: AddressError } {
   const text = input.trim()
+  // Checked before any regular expression runs, so a huge input costs nothing.
+  if (text.length > MAX_ADDRESS_LENGTH) return { ok: false, error: 'not_an_address' }
   if (text === '' || text.includes(';') || CHAT_GUID_PREFIX.test(text)) {
     return { ok: false, error: 'not_an_address' }
   }

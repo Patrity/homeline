@@ -19,9 +19,12 @@ function secondsUntil(target: number, now: number): number {
 
 export type ActionKind = 'tapback' | 'typing' | 'read'
 
+/** What an `actions` row can hold: a caller's kind, or 'unconfirmed' for a tapback whose outcome is unknown. */
+type StoredActionKind = ActionKind | 'unconfirmed'
+
 /** Counts a caller's messages and actions since a time. `actionKinds` limits which actions count. */
 function countSince(
-  core: Core, callerId: string, since: number, inclusive: boolean, actionKinds: readonly ActionKind[] = ['tapback', 'typing', 'read'],
+  core: Core, callerId: string, since: number, inclusive: boolean, actionKinds: readonly StoredActionKind[] = ['tapback', 'typing', 'read', 'unconfirmed'],
 ): { n: number; oldest: number | null; messages: number; actions: number } {
   const bound = inclusive ? gte(messages.acceptedAt, since) : gt(messages.acceptedAt, since)
   const m = core.db
@@ -111,6 +114,14 @@ export function recordAction(core: Core, callerId: string, kind: ActionKind): nu
 /** Takes an action back out of the counts, for a call that did not go through. */
 export function forgetAction(core: Core, id: number): void {
   core.db.delete(actions).where(eq(actions.id, id)).run()
+}
+
+/**
+ * Marks a counted tapback whose outcome is unknown (the backend could not be reached). It keeps counting against the
+ * per-minute rate, and stops counting toward the daily cap.
+ */
+export function unconfirmAction(core: Core, id: number): void {
+  core.db.update(actions).set({ kind: 'unconfirmed' }).where(eq(actions.id, id)).run()
 }
 
 /** Counts for GET /me. */

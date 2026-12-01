@@ -4,9 +4,9 @@ import { parseRecipient, recipientAllowed } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
 import { BackendUnavailable } from '../backend/types'
 import { getCaller } from '../callers/callers'
-import { checkAction, forgetAction, recordAction, type ActionKind } from '../callers/limits'
+import { checkAction, forgetAction, recordAction, unconfirmAction, type ActionKind } from '../callers/limits'
 import { messages } from '../db/schema'
-import { guidFromInboundId } from '../events/ids'
+import { MAX_MESSAGE_ID_LENGTH, guidFromInboundId } from '../events/ids'
 import type { Caller, Recipient, Tapback } from '../types'
 
 export type ActionResult =
@@ -54,8 +54,10 @@ function fromRefusal(r: Extract<ReturnType<typeof checkAction>, { ok: false }>['
  */
 export async function react(core: Core, caller: Caller, messageId: string, tapback: string, remove: boolean, ctx: Ctx = {}): Promise<ActionResult> {
   const actor = actorOf(caller)
+  // The caller chooses the id, so one too long to be any message's is never stored.
+  const overlong = messageId.length > MAX_MESSAGE_ID_LENGTH
   const audit = (result: 'refused' | 'error' | 'ok', extra: { reason?: string; to?: Recipient; detail?: Record<string, unknown> } = {}) =>
-    recordAudit(core, { actor, action: remove ? 'reaction.remove' : 'reaction.add', result, messageId, clientAddress: ctx.clientAddress, ...extra })
+    recordAudit(core, { actor, action: remove ? 'reaction.remove' : 'reaction.add', result, ...(overlong ? {} : { messageId }), clientAddress: ctx.clientAddress, ...extra })
   const denied = (): ActionResult => {
     audit('refused', { reason: 'permission_denied' })
     return { ok: false, status: 403, code: 'permission_denied', message: permissionMessage('react') }
@@ -81,6 +83,7 @@ export async function react(core: Core, caller: Caller, messageId: string, tapba
   // 3. the target and its chat
   let guid: string
   let chat: Recipient
+  if (overlong) return notFound('not_found')
   if (messageId.startsWith('msg_')) {
     const row = core.db.select({ guid: messages.backendGuid, toKind: messages.toKind, toValue: messages.toValue })
       .from(messages).where(eq(messages.id, messageId)).get()
@@ -125,8 +128,12 @@ export async function react(core: Core, caller: Caller, messageId: string, tapba
   try {
     outcome = await core.backend.sendTapback({ chat, targetGuid: guid, tapback: tapback as Tapback, remove })
   } catch (err) {
-    // The outcome is unknown: the tapback may have been applied. It stays counted, so a slow backend cannot be used to exceed the limits.
-    if (err instanceof BackendUnavailable) return unavailable(chat)
+    // The outcome is unknown: the tapback may have been applied. It stays counted against the per-minute rate, so a slow
+    // backend cannot be used to exceed it, but not toward the daily cap, so retries during an outage do not use up the cap sends share.
+    if (err instanceof BackendUnavailable) {
+      unconfirmAction(core, counted)
+      return unavailable(chat)
+    }
     audit('error', { reason: 'internal', to: chat })
     throw err
   }

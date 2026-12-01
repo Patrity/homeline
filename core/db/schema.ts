@@ -83,7 +83,7 @@ export const audit = sqliteTable('audit', {
 export const actions = sqliteTable('actions', {
   id: integer('id').primaryKey({ autoIncrement: true }),
   callerId: text('caller_id').notNull().references(() => callers.id),
-  kind: text('kind', { enum: ['tapback', 'typing', 'read'] }).notNull(),
+  kind: text('kind', { enum: ['tapback', 'typing', 'read', 'unconfirmed'] }).notNull(),
   at: integer('at').notNull(),
 }, t => [
   index('actions_caller_at_idx').on(t.callerId, t.at),
