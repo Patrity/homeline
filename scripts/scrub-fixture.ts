@@ -7,8 +7,10 @@
 export const FIXTURE_TEXT = '[homeline test] fixture'
 export const FIXTURE_PHONE = '+15555550100'
 export const FIXTURE_EMAIL = 'agent@example.com'
-/** The largest date in a document is moved to this instant (2026-01-01T00:00:00Z). */
+/** The newest date in a document is rewritten to this instant (2026-01-01T00:00:00Z). */
 export const FIXTURE_LATEST_DATE = 1767225600000
+/** Each older date in a document is rewritten to this long before the next newer one, whatever the real gap was. */
+export const FIXTURE_DATE_SPACING_MS = 60_000
 
 const REDACTED = 'redacted'
 
@@ -153,31 +155,34 @@ export function scrubFixtureWithReport(input: unknown): ScrubReport {
   }
 
   const first = walk(input, { depth: 0, inError: false, handleish: false, force: false, path: '' })
-  shiftDates(first)
+  respaceDates(first)
   return { value: first, keptFields: [...kept], scrubbed }
 }
 
-/** Moves every positive numeric `date*` field by one offset so the largest lands on FIXTURE_LATEST_DATE. Mutates the fresh copy only. */
-function shiftDates(root: unknown): void {
-  let max = 0
+/**
+ * Rewrites every positive numeric `date*` field so that only the order of the dates survives: the newest becomes
+ * FIXTURE_LATEST_DATE and each older distinct date is FIXTURE_DATE_SPACING_MS before the next newer one. Equal
+ * dates stay equal; zero (BlueBubbles' "no date") stays zero. Mutates the fresh copy only.
+ */
+function respaceDates(root: unknown): void {
+  const isDate = (key: string, value: unknown): value is number => key.toLowerCase().startsWith('date') && typeof value === 'number' && value > 0
+  const found = new Set<number>()
   const find = (v: unknown) => {
     if (Array.isArray(v)) v.forEach(find)
     else if (isObject(v)) {
       for (const [k, item] of Object.entries(v)) {
-        if (k.toLowerCase().startsWith('date') && typeof item === 'number' && item > 0) {
-          max = Math.max(max, item)
-        } else find(item)
+        if (isDate(k, item)) found.add(item)
+        else find(item)
       }
     }
   }
   find(root)
-  if (max === 0) return
-  const offset = FIXTURE_LATEST_DATE - max
+  const placed = new Map([...found].sort((a, b) => b - a).map((date, rank) => [date, FIXTURE_LATEST_DATE - rank * FIXTURE_DATE_SPACING_MS]))
   const apply = (v: unknown) => {
     if (Array.isArray(v)) v.forEach(apply)
     else if (isObject(v)) {
       for (const [k, item] of Object.entries(v)) {
-        if (k.toLowerCase().startsWith('date') && typeof item === 'number' && item > 0) v[k] = item + offset
+        if (isDate(k, item)) v[k] = placed.get(item)
         else apply(item)
       }
     }

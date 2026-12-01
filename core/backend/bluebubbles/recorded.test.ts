@@ -72,7 +72,7 @@ describe.skipIf(!present)('recorded BlueBubbles fixtures', () => {
   const FIXED = new Set(['agent@example.com', '+15555550100', '[homeline test] fixture', '[text removed]'])
   const KEYS = new Set([
     'status', 'message', 'data', 'error', '_otherFields', 'type',
-    'server_version', 'os_version', 'private_api', 'helper_connected', 'detected_imessage',
+    'server_version', 'private_api', 'helper_connected', 'detected_imessage',
     'guid', 'tempGuid', 'text', 'isFromMe', 'dateCreated',
   ])
   const OTHER_NAME = /^[A-Za-z_][A-Za-z0-9_]*(\((unexpected type|unexpected format)\))?$/
@@ -90,6 +90,8 @@ describe.skipIf(!present)('recorded BlueBubbles fixtures', () => {
         if (k === '_otherFields') {
           return Array.isArray(v) && v.every(n => typeof n === 'string' && OTHER_NAME.test(n)) ? [] : [`${path}._otherFields holds a bad name`]
         }
+        // A message with no text (an attachment, for example) is recorded with an empty one.
+        if (k === 'text' && v === '') return []
         return problems(v, `${path}.${k}`)
       })
     }
@@ -100,6 +102,21 @@ describe.skipIf(!present)('recorded BlueBubbles fixtures', () => {
     for (const name of readdirSync(dir).filter(f => f.endsWith('.json'))) {
       const found = problems(JSON.parse(readFileSync(new URL(name, dir), 'utf8')), name)
       expect(found).toEqual([])
+    }
+  })
+
+  /** Every positive number held under a key that starts with `date`, anywhere in a parsed value. */
+  function dates(value: unknown): number[] {
+    if (Array.isArray(value)) return value.flatMap(dates)
+    if (typeof value !== 'object' || value === null) return []
+    return Object.entries(value).flatMap(([k, v]) => (k.toLowerCase().startsWith('date') && typeof v === 'number' && v > 0 ? [v] : dates(v)))
+  }
+
+  // The real gaps between messages say when someone was writing: a recorded file may keep only their order.
+  it('holds dates at the fixed spacing only: the newest at 2026-01-01, each older one a minute earlier', () => {
+    for (const name of readdirSync(dir).filter(f => f.endsWith('.json'))) {
+      const distinct = [...new Set(dates(JSON.parse(readFileSync(new URL(name, dir), 'utf8'))))].sort((a, b) => b - a)
+      expect(distinct, name).toEqual(distinct.map((_, rank) => 1767225600000 - rank * 60_000))
     }
   })
 })

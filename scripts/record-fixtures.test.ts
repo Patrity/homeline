@@ -48,7 +48,13 @@ function server(opts: { version?: string; helper?: boolean; failAt?: string; mut
       }
       return reply(200, { status: 200, message: 'Message sent!', data: message })
     }
-    if (url.pathname.endsWith('/message')) return reply(200, { status: 200, message: 'Success', data: [message, { ...message, guid: 'BBBBBBBB-1111-2222-3333-444444444444' }] })
+    if (url.pathname.endsWith('/message')) {
+      return reply(200, { status: 200, message: 'Success', data: [
+        message,
+        { ...message, guid: 'BBBBBBBB-1111-2222-3333-444444444444', dateCreated: message.dateCreated - 11_817_000, error: 22 },
+        { ...message, guid: 'CCCCCCCC-1111-2222-3333-444444444444', dateCreated: message.dateCreated - 86_400_123, error: 0 },
+      ] })
+    }
     return json(404, {})
   }) as typeof fetch
   return { fetchImpl, requests }
@@ -160,8 +166,32 @@ describe('recordFixtures', () => {
     expect(Object.keys(sent.data).sort()).toEqual(['_otherFields', 'dateCreated', 'guid', 'isFromMe', 'text'])
     expect(sent.data._otherFields).toEqual(['chats', 'handle'])
     const list = JSON.parse(r.files.get('chat-messages.json')!)
-    expect(list.data).toHaveLength(2)
+    expect(list.data).toHaveLength(3)
     expect(list.data[0]._otherFields).toEqual(['chats', 'handle'])
+    // The client reads `error` to tell a message that failed inside Messages from a sent one.
+    expect(list.data.map((m: any) => m.error)).toEqual([undefined, 22, 0])
+  })
+
+  // The real gaps between messages say when someone was writing.
+  it('writes dates one minute apart, newest first at the fixed instant, whatever the real gaps were', async () => {
+    const r = run(goodEnv)
+    await r.done
+    const list = JSON.parse(r.files.get('chat-messages.json')!)
+    expect(list.data.map((m: any) => m.dateCreated)).toEqual([1767225600000, 1767225600000 - 60_000, 1767225600000 - 120_000])
+    expect(JSON.parse(r.files.get('send-text-ok.json')!).data.dateCreated).toBe(1767225600000)
+  })
+
+  // The client never reads it, and it describes the machine the recording was made on.
+  it('never writes the operating system version, only its name', async () => {
+    for (const os_version of ['15.8.0', '15.8 Real Person Name']) {
+      const mutate = (p: string, b: any) => (p.endsWith('/server/info') ? { ...b, data: { ...b.data, os_version } } : b)
+      const r = run(goodEnv, server({ mutate }))
+      expect(await r.done).toBe(0)
+      const info = JSON.parse(r.files.get('server-info.json')!)
+      expect(info.data.os_version).toBeUndefined()
+      expect(info.data._otherFields).toEqual(['local_ipv4s', 'os_version', 'server_address'])
+      expect(r.files.get('server-info.json')).not.toContain('15.8')
+    }
   })
 
   it('replaces the detected account and server text that holds an address or a name, and still writes', async () => {
@@ -190,7 +220,6 @@ describe('recordFixtures', () => {
       ['string error in the 400 response', 'send-text-400.json', (p, b) => (b.status === 400 ? { ...b, error: 'at /Users/someone/app.js:1:2' } : b), 'error'],
       ['object-valued guid in the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: { ...b.data, guid: { a: 'Real Person Name' } } } : b), 'data.guid'],
       ['free text in the guid of the success response', 'send-text-ok.json', (p, b) => (p.endsWith('/message/text') && b.status === 200 ? { ...b, data: { ...b.data, guid: 'Real Person Name 5555550123' } } : b), 'data.guid'],
-      ['a name in the OS version', 'server-info.json', (p, b) => (p.endsWith('/server/info') ? { ...b, data: { ...b.data, os_version: '15.8 Real Person Name' } } : b), 'data.os_version'],
       ['an out-of-range status', 'send-text-400.json', (p, b) => (b.status === 400 ? { ...b, status: 15555550123 } : b), 'status'],
       ['string item in the chat messages', 'chat-messages.json', (p, b) => (p.endsWith('/message') ? { ...b, data: [...b.data, 'Real Person Name'] } : b), 'data[]'],
     ]

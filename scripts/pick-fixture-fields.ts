@@ -24,7 +24,7 @@ export const FIELD_ALLOWLIST: Readonly<Record<FixtureKind, Allowlist>> = {
   'server-info': {
     data: {
       shape: 'object',
-      fields: { server_version: 'version', os_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
+      fields: { server_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
     },
   },
   'send-ok': { data: { shape: 'object', fields: { guid: 'guid', tempGuid: 'guid', text: 'string', isFromMe: 'boolean', dateCreated: 'number', error: 'number' } } },

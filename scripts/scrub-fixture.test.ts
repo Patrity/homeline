@@ -188,12 +188,33 @@ describe('scrubFixture', () => {
   })
 
   describe('dates', () => {
-    it('shifts date fields so the largest is 2026-01-01 and keeps distances and zero', () => {
+    // The real distances between messages say when someone was writing; only their order is kept.
+    it('rewrites date fields to one minute apart, newest at 2026-01-01, keeping order and zero', () => {
       const out = scrub({ data: [{ dateCreated: 1780315500000, dateRead: 1780315400000, dateDelivered: 0, text: 'a' }, { dateCreated: 1780315000000 }] })
       expect(out.data[0].dateCreated).toBe(1767225600000)
-      expect(out.data[0].dateRead).toBe(1767225600000 - 100000)
+      expect(out.data[0].dateRead).toBe(1767225600000 - 60_000)
       expect(out.data[0].dateDelivered).toBe(0)
-      expect(out.data[1].dateCreated).toBe(1767225600000 - 500000)
+      expect(out.data[1].dateCreated).toBe(1767225600000 - 120_000)
+    })
+    it('spaces dates the same whatever the real gaps were, and whatever order they appear in', () => {
+      const real = [1780315500000, 1780315499999, 1780229100000, 1700000000000, 5]
+      const expected = real.map((_, i) => 1767225600000 - i * 60_000)
+      const newestFirst = scrub({ data: real.map(dateCreated => ({ dateCreated })) })
+      expect(newestFirst.data.map((m: { dateCreated: number }) => m.dateCreated)).toEqual(expected)
+      const oldestFirst = scrub({ data: [...real].reverse().map(dateCreated => ({ dateCreated })) })
+      expect(oldestFirst.data.map((m: { dateCreated: number }) => m.dateCreated)).toEqual([...expected].reverse())
+    })
+    it('keeps equal dates equal', () => {
+      const out = scrub({ data: [{ dateCreated: 900, dateDelivered: 900 }, { dateCreated: 100 }, { dateCreated: 900 }] })
+      expect(out.data).toEqual([
+        { dateCreated: 1767225600000, dateDelivered: 1767225600000 },
+        { dateCreated: 1767225600000 - 60_000 },
+        { dateCreated: 1767225600000 },
+      ])
+    })
+    it('leaves a document with one date, or with none, at the fixed instant or untouched', () => {
+      expect(scrub({ data: { dateCreated: 1780315500000 } }).data.dateCreated).toBe(1767225600000)
+      expect(scrub({ data: { dateCreated: 0, dateRead: null } }).data).toEqual({ dateCreated: 0, dateRead: null })
     })
 
     it('leaves numbers whose names do not start with date alone', () => {

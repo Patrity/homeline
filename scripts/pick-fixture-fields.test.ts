@@ -11,7 +11,7 @@ describe('pickFixtureFields', () => {
   it('lists exactly the fields the client reads, each with its type', () => {
     expect(FIELD_ALLOWLIST['server-info'].data).toEqual({
       shape: 'object',
-      fields: { server_version: 'version', os_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
+      fields: { server_version: 'version', private_api: 'boolean', helper_connected: 'boolean', detected_imessage: 'detected-address' },
     })
     expect(FIELD_ALLOWLIST['send-ok'].data).toEqual({
       shape: 'object',
@@ -36,6 +36,15 @@ describe('pickFixtureFields', () => {
     expect(out._otherFields).toEqual(['extra'])
     expect(JSON.stringify(out)).not.toContain('LEAK')
     expect(JSON.stringify(out)).not.toContain('198.51.100.1')
+  })
+
+  // The client never reads the operating system version, and it describes the machine the recording was made on.
+  it('drops the operating system version, whatever it holds, and keeps only its name', () => {
+    for (const os_version of ['15.8.0', 'Real Person Name', 15, null]) {
+      const r = pickFixtureFieldsChecked('server-info', { status: 200, message: 'Success', data: { server_version: '1.9.12', os_version } })
+      expect((r.value as any).data).toEqual({ server_version: '1.9.12', _otherFields: ['os_version'] })
+      expect(r.unexpected).toEqual([])
+    }
   })
 
   it('picks inside every item of a data array', () => {
@@ -177,8 +186,8 @@ describe('pickFixtureFields', () => {
     })
 
     it('accepts versions of one to four numeric parts and rejects the rest', () => {
-      for (const v of ['15', '15.8', '1.9.12', '1.2.3.4']) expect(info({ os_version: v }).data.os_version).toBe(v)
-      for (const v of ['1.2.3.4.5', 'v1.9', '1.9.', '']) expect(info({ os_version: v }).data.os_version).toBeNull()
+      for (const v of ['15', '15.8', '1.9.12', '1.2.3.4']) expect(info({ server_version: v }).data.server_version).toBe(v)
+      for (const v of ['1.2.3.4.5', 'v1.9', '1.9.', '']) expect(info({ server_version: v }).data.server_version).toBeNull()
     })
 
     it('replaces detected_imessage unconditionally: email form, any other form, null', () => {
