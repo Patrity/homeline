@@ -29,4 +29,5 @@ coverage/
 
 # Tooling
 .playwright-cli/
+.superpowers/
 .DS_Store

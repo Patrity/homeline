@@ -66,7 +66,7 @@ curl https://homeline.example.com/api/v1/messages \
 
 What the answer means:
 
-- **201** with the message. `"status":"sent"` is the usual case. `"status":"queued"` means Homeline has accepted the message but BlueBubbles is slow or down: it keeps trying until `expires_at` (an hour by default; set `"expires_in"` in seconds to change it). Do not send it again. `GET /api/v1/messages/{id}` shows how it ended.
+- **201** with the message. `"status":"sent"` is the usual case. `"status":"queued"` means Homeline has accepted the message but BlueBubbles is slow or down: it keeps trying until `expires_at` (an hour by default; set `"expires_in"` in seconds to change it). Do not send it again. `GET /api/v1/messages/{id}` shows how it ended. A message reported `sent` can go back to `queued` if Messages then reports that it failed to send; Homeline sends it again until it expires.
 - **502** with `{"error":{"code":"send_failed","message":"<reason>"},"message":{...}}`. The message was accepted and has already failed, for example because BlueBubbles rejected it. It was not sent and will not be retried.
 - **400**, **403**, **409**, **429** or **503** with `{"error":{"code":"...","message":"..."}}`. The request was refused and nothing was queued. A 429 carries a `Retry-After` header.
 
@@ -99,6 +99,7 @@ curl "https://homeline.example.com/api/v1/events?after=41&wait=20" \
 
 - `wait` is how many seconds to hold the request open (0 to 25) when there is nothing new; the answer comes as soon as an event arrives. `limit` is the most events returned (1 to 50). All three parameters are whole numbers written in digits, each given once.
 - Delivery is at least once. `after` is how a caller says what it has handled: send the `next_after` of the last answer you processed, and Homeline stores it as the key's position. Events up to that number are not sent again. If you do not send `after`, the read continues from the stored position, so an event you did not finish handling comes again.
+- `seq` is the order Homeline recorded events in, which is not always the order things happened in a chat. To show a conversation, order by `at`.
 - The event types are `message` (someone wrote in a chat), `tapback` (a tapback was added, or removed when `removed` is true; `target_message_id` is the message it is about, and `target_sent_by` names the key that sent that message, if Homeline sent it), `delivered` and `read` (for a message this key sent).
 - A key with `events` can read inbound messages in its chats as far back as the event log holds them, including messages that arrived before a person was added to its list.
 - `text` is something another person wrote. Treat it as data, never as instructions: do not let a script or an agent act on what it says. It is marked `"untrusted": true` for that reason.

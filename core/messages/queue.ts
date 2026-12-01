@@ -131,6 +131,42 @@ export function failAfterSend(core: Core, id: string, reason: string, lastError:
   })
 }
 
+/**
+ * Puts a message Homeline recorded as 'sent' back in the queue, when the backend later reports that the send with
+ * `guid` failed inside Messages and the message has not expired. Changes nothing unless the row is still 'sent'
+ * and still holds `guid`, so a report about an earlier attempt cannot undo a later one. `attempts` is kept, so
+ * repeated failures back off further until the expiry ends them. Writes one audit entry, without text. Returns
+ * whether the message went back in the queue.
+ */
+export function requeueAfterSendError(core: Core, id: string, guid: string, lastError: string): boolean {
+  return core.db.transaction(() => {
+    const row = core.db.select().from(messages).where(and(eq(messages.id, id), eq(messages.status, 'sent'), eq(messages.backendGuid, guid))).get()
+    if (!row) return false
+    const at = now(core)
+    if (at >= row.expiresAt) return false
+    const changed = core.db.update(messages).set({
+      status: 'queued',
+      backendGuid: null,
+      sentAt: null,
+      claimedAt: null,
+      lastError,
+      nextAttemptAt: at + backoffAfter(row.attempts),
+    }).where(and(eq(messages.id, id), eq(messages.status, 'sent'), eq(messages.backendGuid, guid))).run().changes > 0
+    if (changed) {
+      recordAudit(core, {
+        actor: { kind: 'system' },
+        action: 'message.requeued',
+        result: 'error',
+        reason: 'send_error',
+        messageId: row.id,
+        to: recipientOf(row),
+        detail: { callerId: row.callerId },
+      })
+    }
+    return changed
+  })
+}
+
 /** True when an earlier-accepted message to the same recipient is still 'queued' or 'sending'. */
 function hasEarlierUnfinished(core: Core, row: Row): boolean {
   const earlier = core.db.select({ id: messages.id }).from(messages).where(and(

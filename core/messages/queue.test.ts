@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
+import { eq } from 'drizzle-orm'
 import { createTestCore, person, stranger } from '../testing'
 import type { FakeBackend } from '../backend/fake'
 import { listAudit } from '../audit/audit'
 import { createCaller, revokeCaller, updateCaller } from '../callers/callers'
 import type { Recipient } from '../types'
 import { recipientKey } from '../addresses'
+import { messages } from '../db/schema'
+import { ingest } from '../inbound/ingest'
 import { AMBIGUOUS_RETRY_MS, SENDING_STALE_MS, attempt, backoffAfter, enqueue, loadMessage, recoverInterrupted, tick } from './queue'
 
 function setup(opts: { recipients?: Recipient[] } = {}) {
@@ -444,5 +447,59 @@ describe('send queue', () => {
     q('hello')
     const [a, b] = await Promise.all([tick(core), tick(core)])
     expect(a.attempted + b.attempted).toBe(1)
+  })
+})
+
+// Messages can report a send as failed after the backend accepted it; the message is then sent again until it expires.
+describe('a sent message the backend later reports as failed', () => {
+  /** Marks the backend's copy of the message's current send errored and lets ingest see it, as the feed or the catch-up would. */
+  function reportError(core: ReturnType<typeof setup>['core'], fake: FakeBackend, id: string): string {
+    const guid = loadMessage(core, id)!.backendGuid!
+    expect(ingest(core, fake.patch(guid, { error: 22 }))).toBe('own:requeued')
+    return guid
+  }
+
+  it('is sent again after the backoff, and the second send is recorded with its own GUID', async () => {
+    const { core, fake, q } = setup()
+    const m = q('hello')
+    expect((await attempt(core, m.id)).status).toBe('sent')
+    const first = reportError(core, fake, m.id)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', backendGuid: null })
+    core.advance(backoffAfter(1))
+    await tick(core)
+    expect(fake.sent).toHaveLength(2)
+    expect(fake.sent[1]!.error ?? 0).toBe(0)
+    const after = loadMessage(core, m.id)!
+    expect(after).toMatchObject({ status: 'sent', attempts: 2, backendGuid: fake.sent[1]!.guid })
+    expect(after.backendGuid).not.toBe(first)
+  })
+
+  it('is not sent again when its caller was revoked meanwhile', async () => {
+    const { core, fake, caller, q } = setup()
+    const m = q('hello')
+    await attempt(core, m.id)
+    reportError(core, fake, m.id)
+    revokeCaller(core, caller.id)
+    core.advance(backoffAfter(1))
+    await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'caller_revoked' })
+    expect(fake.sent).toHaveLength(1)
+  })
+
+  it('keeps being sent on the backoff schedule while it keeps failing, and stops at its expiry', async () => {
+    const { core, fake, q } = setup()
+    const m = q('hello') // expires in one hour
+    const expiresAt = loadMessage(core, m.id)!.expiresAt.getTime()
+    await attempt(core, m.id)
+    for (let i = 0; i < 100 && loadMessage(core, m.id)!.status !== 'failed'; i++) {
+      const row = loadMessage(core, m.id)!
+      if (row.status === 'sent') reportError(core, fake, m.id)
+      core.setNow(new Date(core.db.select().from(messages).where(eq(messages.id, m.id)).get()!.nextAttemptAt))
+      await tick(core)
+    }
+    // Sends at 0 s, 5 s, 20 s, 80 s, then every 300 s up to 3380 s; the next would be at 3680 s, past the hour.
+    expect(fake.sent).toHaveLength(15)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'expired' })
+    for (const s of fake.sent) expect(s.at.getTime()).toBeLessThan(expiresAt)
   })
 })

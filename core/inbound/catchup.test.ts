@@ -126,16 +126,17 @@ describe('catchUp', () => {
     expect(loadMessage(core, msg.id)!.status).toBe('delivered')
   })
 
-  it('fails a sent message whose held copy carries an error, through the refresh', async () => {
+  it('puts a sent message whose held copy carries an error back in the queue, through the refresh', async () => {
     const { core, fake, sendOne, moveCursorPast } = setup()
     await catchUp(core)
     const msg = await sendOne()
     await moveCursorPast()
     fake.patch(msg.backendGuid!, { error: 22 })
-    await catchUp(core)
+    const r = await catchUp(core)
+    expect(r.refreshed).toBe(1)
     const row = loadMessage(core, msg.id)!
-    expect(row.status).toBe('failed')
-    expect(row.failureReason).toBe('send_error')
+    expect(row.status).toBe('queued')
+    expect(row.backendGuid).toBeNull()
   })
 
   it('goes on to the next refresh when one message is gone', async () => {
@@ -221,6 +222,44 @@ describe('catchUp', () => {
     const second = await catchUp(core)
     expect(second.recorded).toBe(1)
     expect(allEvents()).toHaveLength(3)
+  })
+
+  // Own sends are dated "now"; if they moved the cursor, an inbound message dated earlier but arriving later would fall outside the overlap.
+  it('records an inbound message dated before an own send that an earlier run already scanned', async () => {
+    const { core, fake, cursor, allEvents, sendOne } = setup()
+    await catchUp(core)
+    const t = cursor()!
+    core.advance(20 * 60_000)
+    await sendOne()
+    await catchUp(core)
+    const late = fake.receive({ from: person.address })
+    fake.inbox[fake.inbox.length - 1]!.createdAt = new Date(t + 2 * 60_000)
+    const r = await catchUp(core)
+    expect(r.recorded).toBe(1)
+    expect(allEvents().map(e => e.backendGuid)).toEqual([late.guid])
+  })
+
+  it('leaves the cursor where it was after a run that sees only own messages', async () => {
+    const { core, cursor, sendOne } = setup()
+    await catchUp(core)
+    const t = cursor()!
+    core.advance(20 * 60_000)
+    await sendOne()
+    const r = await catchUp(core)
+    expect(r.scanned).toBe(1)
+    expect(cursor()).toBe(t)
+  })
+
+  it('moves the cursor to the newest inbound message, not to a later own message', async () => {
+    const { core, fake, cursor, sendOne } = setup()
+    await catchUp(core)
+    const t = cursor()!
+    core.advance(20 * 60_000)
+    await sendOne()
+    fake.receive({ from: person.address })
+    fake.inbox[fake.inbox.length - 1]!.createdAt = new Date(t + 3 * 60_000)
+    await catchUp(core)
+    expect(cursor()).toBe(t + 3 * 60_000)
   })
 
   it('skips nothing when a run is cut short by the page limit', async () => {

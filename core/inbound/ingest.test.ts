@@ -5,7 +5,7 @@ import type { FakeBackend } from '../backend/fake'
 import { listAudit } from '../audit/audit'
 import { createCaller, revokeCaller } from '../callers/callers'
 import { events, messages } from '../db/schema'
-import { AMBIGUOUS_RETRY_MS, attempt, enqueue, loadMessage, tick } from '../messages/queue'
+import { AMBIGUOUS_RETRY_MS, attempt, backoffAfter, enqueue, loadMessage, requeueAfterSendError, tick } from '../messages/queue'
 import type { BackendMessage } from '../types'
 import { guidFromInboundId, inboundMessageId } from '../events/ids'
 import { ingest, waitForEvent } from './ingest'
@@ -161,9 +161,10 @@ describe('ingest: messages from this account', () => {
     expect(rowOf(m.id)).toEqual(before)
   })
 
-  it('fails a sent message the backend reports an error for; leaves a queued one to the queue', async () => {
+  it('fails an expired sent message the backend reports an error for; leaves a queued one to the queue', async () => {
     const { core, fake, caller, q, rowOf, tempIdOf } = setup()
-    const sent = await attempt(core, q('one').id)
+    const sent = await attempt(core, q('one', 10_000).id)
+    core.advance(10_000)
     expect(ingest(core, fake.patch(sent.backendGuid!, { error: 22 }))).toBe('own:failed')
     expect(rowOf(sent.id)).toMatchObject({ status: 'failed', failureReason: 'send_error', lastError: 'backend error 22' })
     const failed = listAudit(core, { action: 'message.failed' })
@@ -176,6 +177,60 @@ describe('ingest: messages from this account', () => {
     expect(ingest(core, own('guid-err', { error: 22 }), { tempId: tempIdOf(waiting.id) })).toBe('own:unchanged')
     expect(rowOf(waiting.id)).toMatchObject({ status: 'queued', backendGuid: null })
     expect(listAudit(core, { action: 'message.failed' })).toHaveLength(1)
+  })
+
+  // Sends are accepted and retried until they expire: a send Messages later reports as failed goes back to the queue.
+  it('puts an unexpired sent message the backend reports an error for back in the queue', async () => {
+    const { core, fake, caller, q, rowOf } = setup()
+    const sent = await attempt(core, q('one').id)
+    const attempts = rowOf(sent.id).attempts
+    expect(ingest(core, fake.patch(sent.backendGuid!, { error: 22 }))).toBe('own:requeued')
+    const row = rowOf(sent.id)
+    expect(row).toMatchObject({ status: 'queued', backendGuid: null, sentAt: null, claimedAt: null, lastError: 'backend error 22', attempts, failureReason: null })
+    expect(row.nextAttemptAt).toBe(core.clock().getTime() + backoffAfter(attempts))
+    expect(row.nextAttemptAt).toBeGreaterThan(core.clock().getTime())
+    const requeued = listAudit(core, { action: 'message.requeued' })
+    expect(requeued).toHaveLength(1)
+    expect(requeued[0]).toMatchObject({ actor: { kind: 'system' }, result: 'error', reason: 'send_error', messageId: sent.id, to: person, detail: { callerId: caller.id } })
+    expect(requeued[0]!.text).toBeUndefined()
+    expect(JSON.stringify(requeued[0])).not.toContain('one')
+    expect(listAudit(core, { action: 'message.failed' })).toHaveLength(0)
+  })
+
+  it('fails a delivered message the backend reports an error for', async () => {
+    const { core, fake, q, rowOf } = setup()
+    const sent = await attempt(core, q('one').id)
+    ingest(core, fake.patch(sent.backendGuid!, { deliveredAt: core.clock() }))
+    expect(rowOf(sent.id).status).toBe('delivered')
+    expect(ingest(core, fake.patch(sent.backendGuid!, { error: 22 }))).toBe('own:failed')
+    expect(rowOf(sent.id)).toMatchObject({ status: 'failed', failureReason: 'send_error' })
+    expect(listAudit(core, { action: 'message.requeued' })).toHaveLength(0)
+  })
+
+  // The feed and the catch-up scan can both report the same failure; the second report must change nothing.
+  it('changes nothing when the same error is reported again after the message was put back in the queue', async () => {
+    const { core, fake, q, rowOf, tempIdOf } = setup()
+    const sent = await attempt(core, q('one').id)
+    const errored = fake.patch(sent.backendGuid!, { error: 22 })
+    expect(ingest(core, errored)).toBe('own:requeued')
+    const before = rowOf(sent.id)
+    const auditBefore = listAudit(core).length
+    expect(ingest(core, errored)).toBe('own:unknown')
+    expect(ingest(core, errored, { tempId: tempIdOf(sent.id) })).toBe('own:unchanged')
+    expect(rowOf(sent.id)).toEqual(before)
+    expect(listAudit(core)).toHaveLength(auditBefore)
+  })
+
+  // A report about an earlier attempt must not undo a later one.
+  it('does not requeue a message on a report about a GUID it no longer holds', async () => {
+    const { core, q, rowOf, tempIdOf } = setup()
+    const sent = await attempt(core, q('one').id)
+    const before = rowOf(sent.id)
+    expect(ingest(core, own('guid-older-attempt', { error: 22 }), { tempId: tempIdOf(sent.id) })).toBe('own:unchanged')
+    expect(rowOf(sent.id)).toEqual(before)
+    expect(requeueAfterSendError(core, sent.id, 'guid-older-attempt', 'backend error 22')).toBe(false)
+    expect(rowOf(sent.id)).toEqual(before)
+    expect(listAudit(core, { action: 'message.requeued' })).toHaveLength(0)
   })
 
   it('corrects a message failed as expired that did go out; leaves other failures alone', async () => {

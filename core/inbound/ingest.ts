@@ -2,11 +2,11 @@ import { and, eq, inArray } from 'drizzle-orm'
 import type { Core } from '../index'
 import { events, messages } from '../db/schema'
 import { recordAudit } from '../audit/audit'
-import { failAfterSend } from '../messages/queue'
+import { failAfterSend, requeueAfterSendError } from '../messages/queue'
 import type { BackendMessage } from '../types'
 
 export type IngestOutcome =
-  | 'own:sent' | 'own:delivered' | 'own:read' | 'own:failed' | 'own:corrected' | 'own:unchanged' | 'own:unknown'
+  | 'own:sent' | 'own:delivered' | 'own:read' | 'own:failed' | 'own:requeued' | 'own:corrected' | 'own:unchanged' | 'own:unknown'
   | 'event:message' | 'event:tapback'
   | 'duplicate' | 'ignored:association' | 'ignored:no-chat'
 
@@ -54,9 +54,14 @@ function ingestOwn(core: Core, m: BackendMessage, tempId: string | null | undefi
   if (row.backendGuid !== null && row.backendGuid !== m.guid) return unchanged
 
   // 1. An error from the backend. A queued or sending row belongs to the queue, which settles it by lookup.
+  // A 'sent' row that has not expired goes back to the queue to be sent again; an expired or delivered one fails.
   if (m.error !== 0) {
     if (row.status !== 'sent' && row.status !== 'delivered') return unchanged
-    return failAfterSend(core, row.id, 'send_error', `backend error ${m.error}`) ? { outcome: 'own:failed', recorded: false } : unchanged
+    const lastError = `backend error ${m.error}`
+    if (row.status === 'sent' && core.clock().getTime() < row.expiresAt) {
+      return requeueAfterSendError(core, row.id, m.guid, lastError) ? { outcome: 'own:requeued', recorded: false } : unchanged
+    }
+    return failAfterSend(core, row.id, 'send_error', lastError) ? { outcome: 'own:failed', recorded: false } : unchanged
   }
 
   let outcome: IngestOutcome = 'own:unchanged'

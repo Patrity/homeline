@@ -57,7 +57,9 @@ export async function catchUp(core: Core): Promise<{ scanned: number; recorded: 
 /** Returns false when the backend could not be read. */
 async function scan(core: Core, cursor: number, now: number, result: { scanned: number; recorded: number }): Promise<boolean> {
   let from = Math.max(cursor - CATCH_UP_OVERLAP_MS, now - CATCH_UP_MAX_LOOKBACK_MS)
-  let newest = cursor // newest createdAt ingested without error
+  // Newest createdAt of a message from someone else ingested without error. Own sends are dated when Homeline sent
+  // them, so they never move it: an inbound message dated earlier that turns up later must stay inside the overlap.
+  let newest = cursor
   let blockedAt = Infinity // earliest createdAt whose ingest threw
   let ok = true
 
@@ -72,7 +74,7 @@ async function scan(core: Core, cursor: number, now: number, result: { scanned: 
         try {
           const outcome = ingest(core, m)
           if (outcome.startsWith('event:')) result.recorded++
-          if (at > newest) newest = at
+          if (!m.isFromMe && at > newest) newest = at
         } catch (err) {
           logError('catch-up ingest', err)
           blockedAt = Math.min(blockedAt, at)

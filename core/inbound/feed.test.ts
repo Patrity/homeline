@@ -81,14 +81,14 @@ describe('handleFeedEvent', () => {
     expect(loadMessage(core, msg.id)!.status).toBe('delivered')
   })
 
-  it('fails a sent message on a send-error event with a guid whose held copy carries an error', async () => {
+  it('puts a sent message back in the queue on a send-error event with a guid whose held copy carries an error', async () => {
     const { core, fake, queue } = setup()
     const msg = await attempt(core, queue('outbound').id)
     fake.patch(msg.backendGuid!, { error: 22 })
     await handleFeedEvent(core, { type: 'send-error', guid: msg.backendGuid!, tempId: null })
     const row = loadMessage(core, msg.id)!
-    expect(row.status).toBe('failed')
-    expect(row.failureReason).toBe('send_error')
+    expect(row.status).toBe('queued')
+    expect(row.backendGuid).toBeNull()
   })
 
   it('changes nothing on a send-error event with only a temporary id', async () => {
