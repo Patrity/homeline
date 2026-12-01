@@ -14,7 +14,7 @@ import { freshCaller, recipientText, REVOKED_BODY, sendResponse, serialiseEvent,
 
 export type ToolOutcome =
   | { ok: true; data: Record<string, unknown> }
-  | { ok: false; code: string; message: string; retryAfterSeconds?: number }
+  | { ok: false; code: string; message: string; retryAfterSeconds?: number; /** Sent beside the error, as the REST answer's other fields are. */ extra?: Record<string, unknown> }
 
 export interface ToolContext {
   clientAddress: string | null
@@ -51,7 +51,8 @@ export async function sendMessageTool(core: Core, caller: Caller, input: SendMes
   })
   if (!result.ok) return refused(result)
   const response = sendResponse(result.message, result.replay)
-  if (response.status === 502) return refused(response.body.error)
+  // As the REST 502 does, the answer keeps the message: its id, and that it failed.
+  if (response.status === 502) return { ok: false, code: response.body.error.code, message: response.body.error.message, extra: { message: response.body.message } }
   return { ok: true, data: { message: response.body } }
 }
 

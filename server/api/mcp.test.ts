@@ -122,6 +122,17 @@ describe('the MCP endpoint', async () => {
     expect(json(listed)).toMatchObject({ error: { code: 'permission_denied' } })
   })
 
+  // A number out of range must reach the core, which refuses it by permission first and audits it, as the REST route
+  // does. The tool's own schema must not answer before that with an error nobody recorded.
+  it('lets the core judge a number out of range, so a key without the permission is told so', async () => {
+    const client = await connect(keys.nothing!)
+    const result = await call(client, 'read_messages', { chat: '+15555550100', limit: 51 })
+    expect(result.isError).toBe(true)
+    expect(json(result)).toMatchObject({ error: { code: 'permission_denied' } })
+    const inbox = await call(client, 'check_inbox', { wait: 26 })
+    expect(json(inbox)).toMatchObject({ error: { code: 'permission_denied' } })
+  })
+
   it('refuses a recipient off the key\'s list', async () => {
     const client = await connect(keys.poster!)
     const result = await call(client, 'send_message', { to: '+15555550199', text: 'hi' })

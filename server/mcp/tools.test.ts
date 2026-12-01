@@ -109,6 +109,20 @@ describe('send_message', () => {
     fake.script('final')
     const out = await sendMessageTool(core, make('agent', ['send']), { to: '+15555550100', text: 'will fail' }, ctx)
     expect(out).toMatchObject({ ok: false, code: 'send_failed' })
+    // As the REST 502 does, the refusal carries the message, so the agent knows its id and that it was not sent.
+    expect(out).toMatchObject({ extra: { message: { status: 'failed' } } })
+    expect((out as { extra: { message: { id: string } } }).extra.message.id).toMatch(/^msg_/)
+  })
+  // The core refuses and audits a number out of range; the tool's own schema must not get there first and leave no record.
+  it('leaves range checks to the core, which refuses and audits them as for REST', async () => {
+    const { core, ctx, make } = setup()
+    const blind = make('blind', ['send'])
+    const out = await readMessages(core, blind, { chat: '+15555550100', limit: 51 }, ctx)
+    expect(out).toMatchObject({ ok: false, code: 'permission_denied' })
+    expect(listAudit(core, { actorId: blind.id, action: 'chat.read' })[0]).toMatchObject({ result: 'refused', reason: 'permission_denied' })
+    const sender = make('sender', ['send'])
+    expect(await sendMessageTool(core, sender, { to: '+15555550100', text: 'x', expires_in: 90.5 }, ctx)).toMatchObject({ ok: false, code: 'invalid_expiry' })
+    expect(listAudit(core, { actorId: sender.id, action: 'message.send' })[0]).toMatchObject({ result: 'refused' })
   })
 })
 

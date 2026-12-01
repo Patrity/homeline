@@ -36,6 +36,8 @@ export default defineApiHandler(async (event, caller, core) => {
     if (!res.writableFinished) controller.abort()
   }
   res.on('close', onClose)
+  // The connection may have closed while the body was being read, before the listener existed.
+  if (res.destroyed && !res.writableFinished) controller.abort()
 
   const headers = new Headers()
   for (const name of FORWARDED_HEADERS) {
