@@ -14,8 +14,8 @@ export interface Core {
   clock: Clock
   backend: Backend
   health: Health
-  /** Per-instance state. `ticking`: the queue is running a tick. `eventWaiters`: called once, then removed, when an event is next recorded. */
-  state: { ticking: boolean; eventWaiters: Set<() => void> }
+  /** Per-instance state. `ticking`: the queue is running a tick. `eventWaiters`: called once, then removed, when an event is next recorded. `catchingUp`: a catch-up scan is running. `feedConnected`: the live feed is up. `lastFeedEventAt`: when the feed last delivered a message or update. */
+  state: { ticking: boolean; eventWaiters: Set<() => void>; catchingUp: boolean; feedConnected: boolean; lastFeedEventAt: Date | null }
 }
 
 /** Sets a database file, and its `-wal` and `-shm` files when they exist, to mode 0600. */
@@ -51,6 +51,6 @@ export function createCore(opts: { config: Config; db?: Db; clock?: Clock; backe
     clock,
     backend,
     health: createHealth(backend, clock),
-    state: { ticking: false, eventWaiters: new Set() },
+    state: { ticking: false, eventWaiters: new Set(), catchingUp: false, feedConnected: false, lastFeedEventAt: null },
   }
 }
