@@ -1,4 +1,5 @@
 import type { Core } from '../index'
+import { MIN_EXPIRY_SECONDS } from '../config'
 import { parseRecipient } from '../addresses'
 import { actorOf, recordAudit } from '../audit/audit'
 import { checkSend, usageToday } from '../callers/limits'
@@ -17,7 +18,6 @@ export type SendResult =
 
 type Ctx = { idempotencyKey?: string; clientAddress?: string | null }
 
-const MIN_EXPIRY_SECONDS = 10
 const MAX_KEY_LENGTH = 255
 /** How often the accept step is tried when another request holds the same Idempotency-Key at that moment. */
 const MAX_ACCEPT_PASSES = 3
@@ -152,14 +152,28 @@ export async function sendMessage(core: Core, caller: Caller, input: SendInput, 
   return refuse(core, caller, input, ctx, { ok: false, status: 409, code: 'idempotency_conflict', message: 'this Idempotency-Key is in use by another request; try again' }, recipientIfValid())
 }
 
-/** A caller's own message, or null. Records `message.read`. */
-export function getMessage(core: Core, caller: Caller, id: string, ctx: { clientAddress?: string | null } = {}): Message | null {
+export type GetResult =
+  | { ok: true; message: Message }
+  | { ok: false; status: 403; code: 'permission_denied'; message: string }
+  | { ok: false; status: 404; code: 'not_found'; message: string }
+
+/**
+ * A caller's own message. The caller needs the `send` or the `read` permission; without one it is refused before
+ * the message is looked for, so the answer says nothing about whether the message exists. Records `message.read`.
+ */
+export function getMessage(core: Core, caller: Caller, id: string, ctx: { clientAddress?: string | null } = {}): GetResult {
+  const actor = actorOf(caller)
+  if (!caller.permissions.has('send') && !caller.permissions.has('read')) {
+    recordAudit(core, { actor, action: 'message.read', result: 'refused', reason: 'permission_denied', clientAddress: ctx.clientAddress })
+    return { ok: false, status: 403, code: 'permission_denied', message: 'this caller has neither the send nor the read permission' }
+  }
   const found = loadMessage(core, id)
-  const own = found && found.callerId === caller.id ? found : null
-  recordAudit(core, own
-    ? { actor: actorOf(caller), action: 'message.read', result: 'ok', to: own.to, messageId: own.id, clientAddress: ctx.clientAddress }
-    : { actor: actorOf(caller), action: 'message.read', result: 'refused', reason: 'not_found', clientAddress: ctx.clientAddress })
-  return own
+  if (!found || found.callerId !== caller.id) {
+    recordAudit(core, { actor, action: 'message.read', result: 'refused', reason: 'not_found', clientAddress: ctx.clientAddress })
+    return { ok: false, status: 404, code: 'not_found', message: 'No such message.' }
+  }
+  recordAudit(core, { actor, action: 'message.read', result: 'ok', to: found.to, messageId: found.id, clientAddress: ctx.clientAddress })
+  return { ok: true, message: found }
 }
 
 /** Records `me.read`. */

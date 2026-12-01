@@ -73,6 +73,10 @@ function validate(state: Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUs
   integerIn('dailyCap', state.dailyCap, 1, 100000)
   integerIn('maxLength', state.maxLength, 1, 20000)
   if (state.prefix !== null && state.prefix.length > 64) throw new CallerError('invalid', 'prefix must be at most 64 characters')
+  // An invalid Date has no time to store: it would be written as "never expires".
+  if (state.expiresAt !== null && !(state.expiresAt instanceof Date && Number.isFinite(state.expiresAt.getTime()))) {
+    throw new CallerError('invalid', 'expiresAt must be a valid date')
+  }
   for (const p of state.permissions) {
     if (!PERMISSIONS.includes(p)) throw new CallerError('invalid', `unknown permission ${String(p)}`)
   }

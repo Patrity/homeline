@@ -18,6 +18,7 @@ const dataDir = join(parent, 'data')
 let db: Db
 let key: string
 let slowKey: string
+let noneKey: string
 
 function post(path: string, body: unknown, bearer: string, headers: Record<string, string> = {}): Promise<Response> {
   return fetch(path, {
@@ -46,6 +47,7 @@ describe('the messages and me routes', async () => {
     const core = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir }), db })
     key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] }).key
     slowKey = createCaller(core, { kind: 'key', name: 'slow', permissions: ['send'], recipients: [person], ratePerMinute: 1 }).key
+    noneKey = createCaller(core, { kind: 'key', name: 'none', recipients: [person] }).key
   })
 
   afterAll(() => {
@@ -105,6 +107,11 @@ describe('the messages and me routes', async () => {
     expect((await get(`/api/v1/messages/${sent.id}`, key)).status).toBe(200)
     expect((await get('/api/v1/messages/msg_nope', key)).status).toBe(404)
     expect(await (await get('/api/v1/me', key)).json()).toMatchObject({ name: 'alerts', permissions: ['send'], recipients: ['+15555550100'], limits: { daily_cap: 30 } })
+  })
+  it('refuses to show a message to a key with neither the send nor the read permission', async () => {
+    const res = await get('/api/v1/messages/msg_any', noneKey)
+    expect(res.status).toBe(403)
+    expect(await res.json()).toEqual({ error: { code: 'permission_denied', message: expect.any(String) } })
   })
   // Without its own handler, HEAD fell through to the page renderer and answered with HTML.
   it('answers HEAD /api/health with 200 and no body', async () => {

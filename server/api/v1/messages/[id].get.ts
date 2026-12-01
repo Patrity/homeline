@@ -3,10 +3,10 @@ import { defineApiHandler, errorBody, serialiseMessage } from '../../../utils/re
 
 export default defineApiHandler((event, caller, core) => {
   const id = getRouterParam(event, 'id') ?? ''
-  const message = getMessage(core, caller, id, { clientAddress: event.context.clientAddress ?? null })
-  if (!message) {
-    setResponseStatus(event, 404)
-    return errorBody('not_found', 'No such message.')
+  const result = getMessage(core, caller, id, { clientAddress: event.context.clientAddress ?? null })
+  if (!result.ok) {
+    setResponseStatus(event, result.status)
+    return errorBody(result.code, result.message)
   }
-  return serialiseMessage(message)
+  return serialiseMessage(result.message)
 })

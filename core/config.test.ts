@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ConfigError, configWarnings, loadConfig } from './config'
+import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig } from './config'
 
 describe('loadConfig', () => {
   it('applies the defaults', () => {
@@ -21,6 +21,14 @@ describe('loadConfig', () => {
   it('rejects a port that is not 1-65535 and an expiry default above the maximum', () => {
     expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_PORT: '70000' })).toThrow(ConfigError)
     expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_DEFAULT_EXPIRY_SECONDS: '90000' })).toThrow(ConfigError)
+  })
+  // A send refuses any expiry below MIN_EXPIRY_SECONDS, so a smaller default or maximum would refuse every send.
+  it('rejects a default or maximum expiry below the smallest expiry a send accepts', () => {
+    expect(MIN_EXPIRY_SECONDS).toBe(10)
+    expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_DEFAULT_EXPIRY_SECONDS: '9' })).toThrow(ConfigError)
+    expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_MAX_EXPIRY_SECONDS: '9', HOMELINE_DEFAULT_EXPIRY_SECONDS: '9' })).toThrow(/HOMELINE_MAX_EXPIRY_SECONDS/)
+    expect(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_DEFAULT_EXPIRY_SECONDS: '10', HOMELINE_MAX_EXPIRY_SECONDS: '10' }))
+      .toMatchObject({ defaultExpirySeconds: 10, maxExpirySeconds: 10 })
   })
   it('splits trusted proxies', () => {
     expect(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TRUSTED_PROXIES: '192.0.2.10, 192.0.2.11' }).trustedProxies)

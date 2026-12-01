@@ -72,6 +72,16 @@ describe('callers', () => {
     expect(() => createCaller(core, { kind: 'key', name: 'b', dailyCap: 0 })).toThrow()
     expect(() => createCaller(core, { kind: 'key', name: 'bad/name' })).toThrow()
   })
+  // An invalid date would be stored as "no expiry": a key meant to expire would live for ever.
+  it('refuses an expiry that is not a valid date, on create and on update', () => {
+    const core = createTestCore()
+    expect(() => createCaller(core, { kind: 'key', name: 'a', expiresAt: new Date('not a date') })).toThrow(/^invalid: /)
+    expect(listCallers(core)).toEqual([])
+    const { caller } = createCaller(core, { kind: 'key', name: 'b', expiresAt: new Date('2026-07-01T00:00:00Z') })
+    expect(() => updateCaller(core, caller.id, { expiresAt: new Date(Number.NaN) })).toThrow(/^invalid: /)
+    expect(getCaller(core, caller.id)?.expiresAt).toEqual(new Date('2026-07-01T00:00:00Z'))
+    expect(updateCaller(core, caller.id, { expiresAt: null }).expiresAt).toBeNull()
+  })
   it('refuses a name that looks like a caller id, and finds callers by name only', () => {
     // A name equal to another caller's id would make getCaller(idOrName) ambiguous.
     const core = createTestCore()

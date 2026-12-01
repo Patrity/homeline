@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createTestCore, person } from '../testing'
 import type { FakeBackend } from '../backend/fake'
-import { createCaller } from '../callers/callers'
+import { createCaller, updateCaller } from '../callers/callers'
 import { listAudit } from '../audit/audit'
 import { getMessage, sendMessage, whoami, type SendInput, type SendResult } from './send'
 import { idempotencyKeys, messages } from '../db/schema'
@@ -41,7 +41,7 @@ it('answers queued when BlueBubbles is down, and the message goes out later', as
   const r = await sendMessage(core, caller, { to: '+15555550100', text: 'hello' }, {})
   expect(r).toMatchObject({ ok: true, message: { status: 'queued' } })
   fake.setInfo({}); core.advance(30_001); await tick(core)
-  expect(getMessage(core, caller, accepted(r).id)?.status).toBe('sent')
+  expect(getMessage(core, caller, accepted(r).id)).toMatchObject({ ok: true, message: { status: 'sent' } })
 })
 // The message is committed before the first attempt runs. If that attempt throws, the caller must still be told
 // "accepted": a caller told "error" sends again, and the person gets two texts.
@@ -57,7 +57,7 @@ it('answers accepted when the first attempt throws, and logs the error by name o
   try {
     const r = await sendMessage(core, caller, { to: '+15555550100', text: 'hello' }, {})
     expect(r).toMatchObject({ ok: true, replay: false, message: { status: 'queued', text: 'hello', attempts: 0 } })
-    expect(getMessage(core, caller, accepted(r).id)).toMatchObject({ status: 'queued' })
+    expect(getMessage(core, caller, accepted(r).id)).toMatchObject({ ok: true, message: { status: 'queued' } })
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(unhandled).toEqual([])
     expect(logged.mock.calls).toEqual([['[homeline] first send attempt failed: Error (SQLITE_BUSY)']])
@@ -189,11 +189,24 @@ it('a caller sees only its own messages', async () => {
   const { core, caller } = setup()
   const other = createCaller(core, { kind: 'key', name: 'other', permissions: ['send'], recipients: [person] }).caller
   const r = await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, {})
-  expect(getMessage(core, other, accepted(r).id)).toBeNull()
-  expect(getMessage(core, caller, 'msg_doesnotexist')).toBeNull()
-  expect(listAudit(core, { action: 'message.read' }).map(e => e.result)).toEqual(['refused', 'refused'])
-  getMessage(core, caller, accepted(r).id)
+  expect(getMessage(core, other, accepted(r).id)).toMatchObject({ ok: false, status: 404, code: 'not_found' })
+  expect(getMessage(core, caller, 'msg_doesnotexist')).toMatchObject({ ok: false, status: 404, code: 'not_found' })
+  expect(listAudit(core, { action: 'message.read' }).map(e => [e.result, e.reason])).toEqual([['refused', 'not_found'], ['refused', 'not_found']])
+  expect(getMessage(core, caller, accepted(r).id)).toMatchObject({ ok: true, message: { id: accepted(r).id } })
   expect(listAudit(core, { action: 'message.read' })[0]).toMatchObject({ result: 'ok', messageId: accepted(r).id })
+})
+it('reading a message needs the send or the read permission', async () => {
+  const { core, caller } = setup()
+  const id = accepted(await sendMessage(core, caller, { to: '+15555550100', text: 'hi' }, {})).id
+  // The same caller with its permissions changed: the message is its own, and that is not enough.
+  const without = updateCaller(core, caller.id, { permissions: ['react', 'presence', 'events'] })
+  expect(getMessage(core, without, id, { clientAddress: '192.0.2.10' })).toMatchObject({ ok: false, status: 403, code: 'permission_denied' })
+  expect(listAudit(core, { action: 'message.read' })[0]).toMatchObject({ result: 'refused', reason: 'permission_denied', clientAddress: '192.0.2.10' })
+  // Nothing about the message is told to a caller that may not read: an unknown id answers the same.
+  expect(getMessage(core, without, 'msg_doesnotexist')).toMatchObject({ ok: false, status: 403, code: 'permission_denied' })
+  for (const permissions of [['send'], ['read']] as const) {
+    expect(getMessage(core, updateCaller(core, caller.id, { permissions: [...permissions] }), id)).toMatchObject({ ok: true, message: { id } })
+  }
 })
 it('whoami reports limits and usage', async () => {
   const { core, caller } = setup()

@@ -16,6 +16,9 @@ export interface Config {
   migrationsDir: string | null
 }
 
+/** The shortest expiry a send may have, in seconds. The configured default and maximum may not be below it. */
+export const MIN_EXPIRY_SECONDS = 10
+
 export class ConfigError extends Error {
   constructor(message: string) {
     super(message)
@@ -64,8 +67,8 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError('BLUEBUBBLES_PASSWORD is required when HOMELINE_BACKEND is "bluebubbles"')
   }
 
-  const maxExpirySeconds = integer(env, 'HOMELINE_MAX_EXPIRY_SECONDS', 86400, 1, 31_536_000)
-  const defaultExpirySeconds = integer(env, 'HOMELINE_DEFAULT_EXPIRY_SECONDS', 3600, 1, 31_536_000)
+  const maxExpirySeconds = integer(env, 'HOMELINE_MAX_EXPIRY_SECONDS', 86400, MIN_EXPIRY_SECONDS, 31_536_000)
+  const defaultExpirySeconds = integer(env, 'HOMELINE_DEFAULT_EXPIRY_SECONDS', 3600, MIN_EXPIRY_SECONDS, 31_536_000)
   if (defaultExpirySeconds > maxExpirySeconds) {
     throw new ConfigError('HOMELINE_DEFAULT_EXPIRY_SECONDS must not exceed HOMELINE_MAX_EXPIRY_SECONDS')
   }
