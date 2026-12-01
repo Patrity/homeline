@@ -18,7 +18,12 @@ export type SendOutcome =
 export interface Backend {
   /** Throws BackendUnavailable when the server cannot be reached or answers nonsense. */
   info(): Promise<BackendInfo>
+  /**
+   * Implementations must resolve within 30 seconds, well inside the queue's SENDING_STALE_MS (60 s): a send
+   * still pending when its row goes stale could be looked up, not found, and sent a second time.
+   * A timeout resolves as `ambiguous`.
+   */
   sendText(input: { to: Recipient; text: string; tempId: string }): Promise<SendOutcome>
-  /** GUID of a message this account sent to `to` with exactly `text` at or after `since`, or null. Throws BackendUnavailable. */
-  findOwnMessage(input: { to: Recipient; text: string; since: Date }): Promise<string | null>
+  /** GUID of a message this account sent to `to` with exactly `text` at or after `since`, whose GUID is not in `exclude`, or null. Throws BackendUnavailable. */
+  findOwnMessage(input: { to: Recipient; text: string; since: Date; exclude?: readonly string[] }): Promise<string | null>
 }

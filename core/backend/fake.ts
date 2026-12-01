@@ -63,12 +63,12 @@ export function createFakeBackend(clock: Clock): FakeBackend {
           return { kind: 'ambiguous', error: 'scripted ambiguous failure' }
       }
     },
-    async findOwnMessage({ to, text, since }) {
+    async findOwnMessage({ to, text, since, exclude = [] }) {
       if (lookupDown) throw new BackendUnavailable('fake lookup is down')
       const key = recipientKey(to)
       for (let i = sent.length - 1; i >= 0; i--) {
         const s = sent[i]
-        if (recipientKey(s.to) === key && s.text === text && s.at >= since) return s.guid
+        if (recipientKey(s.to) === key && s.text === text && s.at >= since && !exclude.includes(s.guid)) return s.guid
       }
       return null
     },

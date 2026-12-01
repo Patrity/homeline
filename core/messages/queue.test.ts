@@ -120,17 +120,66 @@ describe('send queue', () => {
     expect(loadMessage(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'caller_revoked' })
     expect(fake.sent).toHaveLength(0)
   })
-  // A lookup that returns the GUID of another message with the same text does not prove this one went out, so it must not be re-sent either.
-  it('does not re-send when the lookup only finds an earlier identical message', async () => {
+  // The lookup for an ambiguous send must not mistake an earlier message with the same text for this one.
+  it('resolves a lost reply to its own GUID when an identical text went just before', async () => {
     const { core, fake, q } = setup()
-    const earlier = q('same')
-    expect((await attempt(core, earlier.id)).status).toBe('sent')
+    const first = await attempt(core, q('same').id)
+    expect(first.status).toBe('sent')
+    fake.script('accepted-then-ambiguous')
+    const second = await attempt(core, q('same').id)
+    expect(second.status).toBe('sent')
+    expect(second.backendGuid).not.toBe(first.backendGuid)
+    expect(second.backendGuid).toBe(fake.sent[1].guid)
+    expect(fake.sent).toHaveLength(2)
+  })
+  it('re-sends an ambiguous send that did not go out, even when an identical text went just before', async () => {
+    const { core, fake, q } = setup()
+    const first = await attempt(core, q('same').id)
     fake.script('ambiguous')
     const m = q('same')
     expect((await attempt(core, m.id)).status).toBe('queued')
-    for (let i = 0; i < 3; i++) { core.advance(SENDING_STALE_MS + 1); await tick(core) }
-    expect(fake.sent.map(s => s.text)).toEqual(['same'])
-    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', backendGuid: null })
+    core.advance(5_000); await tick(core)
+    const second = loadMessage(core, m.id)
+    expect(second?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(2)
+    expect(second?.backendGuid).toBe(fake.sent[1].guid)
+    expect(second?.backendGuid).not.toBe(first.backendGuid)
+  })
+  // A send reported as failed may still have gone out; every re-send is preceded by a lookup.
+  it('looks before re-sending and records a message that did go out', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    expect((await attempt(core, m.id)).status).toBe('queued')
+    await fake.sendText({ to: person, text: 'hello', tempId: 'whatever' })
+    core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'sent', backendGuid: fake.sent[0].guid })
+    expect(fake.sent).toHaveLength(1)
+  })
+  it('does not re-send while the lookup before a re-send is failing', async () => {
+    const { core, fake, q } = setup()
+    fake.script('retryable')
+    const m = q('hello')
+    await attempt(core, m.id)
+    fake.setLookupDown(true)
+    for (let i = 0; i < 4; i++) { core.advance(300_000); await tick(core) }
+    expect(fake.sent).toHaveLength(0)
+    expect(loadMessage(core, m.id)).toMatchObject({ status: 'queued', attempts: 1 })
+    fake.setLookupDown(false); core.advance(5_000); await tick(core)
+    expect(loadMessage(core, m.id)?.status).toBe('sent')
+    expect(fake.sent).toHaveLength(1)
+  })
+  // The caller is checked again at the claim, so a revocation during the health check still stops the send.
+  it('does not send when the caller is revoked while the health check is pending', async () => {
+    const { core, fake, q, caller } = setup()
+    const info = fake.info
+    fake.info = async () => {
+      revokeCaller(core, caller.id)
+      return info()
+    }
+    const m = q('hello')
+    expect(await attempt(core, m.id)).toMatchObject({ status: 'failed', failureReason: 'caller_revoked' })
+    expect(fake.sent).toHaveLength(0)
   })
   it('a tick that overlaps a running tick does nothing', async () => {
     const { core, q } = setup()

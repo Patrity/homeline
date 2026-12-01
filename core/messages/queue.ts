@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { and, eq, getTableColumns, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
+import { and, eq, getTableColumns, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { messages } from '../db/schema'
 import { newId } from '../ids'
@@ -14,6 +14,8 @@ export const STEADY_RETRY_MS = 300_000
 export const SENDING_STALE_MS = 60_000
 /** How far before the first attempt a lookup searches, to allow for clock differences with the backend. */
 const LOOKUP_SLACK_MS = 5_000
+/** GUIDs of other messages to the recipient sent this long before the lookup window are excluded from it. */
+const EXCLUDE_WINDOW_MS = 60_000
 
 /** Delay before the next try after `attempts` sends have been made. 0 and 1 → 5_000, 2 → 15_000, 3 → 60_000, more → 300_000. */
 export function backoffAfter(attempts: number): number {
@@ -93,32 +95,68 @@ function hasEarlierUnfinished(core: Core, row: Row): boolean {
   return earlier !== undefined
 }
 
+/** True when `err` (possibly wrapped by drizzle) is a SQLite unique-constraint violation. */
+function isUniqueViolation(err: unknown): boolean {
+  for (let e: unknown = err; e instanceof Error; e = (e as Error & { cause?: unknown }).cause) {
+    if ((e as Error & { code?: unknown }).code === 'SQLITE_CONSTRAINT_UNIQUE') return true
+  }
+  return false
+}
+
+function lookupSince(row: MessageRow): number {
+  return (row.firstAttemptAt ?? row.acceptedAt) - LOOKUP_SLACK_MS
+}
+
+/**
+ * Asks the backend for this message. Excludes the GUIDs of the other messages to the same recipient sent
+ * recently, so an earlier message with the same text is never taken for this one. Throws when the lookup fails.
+ */
+async function lookUp(core: Core, row: MessageRow): Promise<string | null> {
+  const since = lookupSince(row)
+  const exclude = core.db.select({ guid: messages.backendGuid }).from(messages).where(and(
+    eq(messages.toKind, row.toKind),
+    eq(messages.toValue, row.toValue),
+    ne(messages.id, row.id),
+    isNotNull(messages.backendGuid),
+    gte(messages.sentAt, since - EXCLUDE_WINDOW_MS),
+  )).all().map(r => r.guid as string)
+  return core.backend.findOwnMessage({ to: recipientOf(row), text: row.text, since: new Date(since), exclude })
+}
+
+/** Marks a claimed row 'sent' with `guid`. Returns false, changing nothing, when another row already holds that GUID. */
+function recordSent(core: Core, row: MessageRow, claimedAt: number, guid: string, attempts: number): boolean {
+  try {
+    updateClaimed(core, row.id, claimedAt, { status: 'sent', backendGuid: guid, sentAt: now(core), attempts, lastError: null })
+    return true
+  } catch (err) {
+    if (isUniqueViolation(err)) return false
+    throw err
+  }
+}
+
+/** Leaves a claimed row 'sending' under a fresh claim, to be looked up again when it goes stale. Never sends. */
+function keepSending(core: Core, id: string, claimedAt: number, lastError: string): void {
+  updateClaimed(core, id, claimedAt, { claimedAt: now(core), lastError })
+}
+
 /**
  * Settles a 'sending' row whose send may or may not have reached the backend, by looking it up.
  * The caller holds the claim `claimedAt`. Never sends.
  */
 async function resolveAmbiguous(core: Core, row: MessageRow, claimedAt: number, error: string | null): Promise<void> {
-  const since = new Date((row.firstAttemptAt ?? row.acceptedAt) - LOOKUP_SLACK_MS)
   let guid: string | null
   try {
-    guid = await core.backend.findOwnMessage({ to: recipientOf(row), text: row.text, since })
+    guid = await lookUp(core, row)
   } catch (err) {
     // Unknown outcome stays unknown: keep the row 'sending' and look again when it goes stale.
-    updateClaimed(core, row.id, claimedAt, { claimedAt: now(core), lastError: `lookup_failed: ${describeError(err)}` })
+    keepSending(core, row.id, claimedAt, `lookup_failed: ${describeError(err)}`)
+    return
+  }
+  if (guid !== null) {
+    if (!recordSent(core, row, claimedAt, guid, row.attempts + 1)) keepSending(core, row.id, claimedAt, 'guid_conflict')
     return
   }
   const at = now(core)
-  if (guid !== null) {
-    const owner = core.db.select({ id: messages.id }).from(messages)
-      .where(and(eq(messages.backendGuid, guid), ne(messages.id, row.id))).get()
-    if (owner) {
-      // The lookup found a message already recorded for another row, so it does not say whether this one went out.
-      updateClaimed(core, row.id, claimedAt, { claimedAt: at, lastError: 'lookup_inconclusive' })
-      return
-    }
-    updateClaimed(core, row.id, claimedAt, { status: 'sent', backendGuid: guid, sentAt: at, attempts: row.attempts + 1, lastError: null })
-    return
-  }
   if (at >= row.expiresAt) {
     updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'expired', attempts: row.attempts + 1, lastError: error })
     return
@@ -142,55 +180,87 @@ async function resolveLeftSending(core: Core, row: MessageRow): Promise<void> {
   await resolveAmbiguous(core, row, claimedAt, row.lastError)
 }
 
-/** One attempt; `sendCalled` says whether `backend.sendText` was called. */
-async function attemptOnce(core: Core, messageId: string): Promise<{ message: Message; sendCalled: boolean }> {
-  const row = getRow(core, messageId)
-  if (!row) throw new Error(`message ${messageId} not found`)
-  const done = (sendCalled = false) => ({ message: mustLoad(core, messageId), sendCalled })
-  if (row.status !== 'queued') return done()
-
-  // 1. Expiry.
+/** Fails a queued row when it has expired or its caller may no longer send to its recipient. Returns whether it stopped the attempt. */
+function stopIfExpiredOrRefused(core: Core, row: MessageRow): boolean {
   if (now(core) >= row.expiresAt) {
     updateQueued(core, row.id, { status: 'failed', failureReason: 'expired' })
-    return done()
+    return true
   }
-  if (row.nextAttemptAt > now(core)) return done()
-
-  // 2. Order within a chat.
-  if (hasEarlierUnfinished(core, row)) return done()
-
-  // 3. The caller's limits as they stand now.
-  const to = recipientOf(row)
-  const refusal = recheckBeforeAttempt(core, row.callerId, to)
+  const refusal = recheckBeforeAttempt(core, row.callerId, recipientOf(row))
   if (refusal) {
     updateQueued(core, row.id, { status: 'failed', failureReason: refusal })
+    return true
+  }
+  return false
+}
+
+/** One attempt; `sendCalled` says whether `backend.sendText` was called. */
+async function attemptOnce(core: Core, messageId: string): Promise<{ message: Message; sendCalled: boolean }> {
+  const before = getRow(core, messageId)
+  if (!before) throw new Error(`message ${messageId} not found`)
+  const done = (sendCalled = false) => ({ message: mustLoad(core, messageId), sendCalled })
+  if (before.status !== 'queued') return done()
+
+  // 1. Expiry.
+  if (now(core) >= before.expiresAt) {
+    updateQueued(core, before.id, { status: 'failed', failureReason: 'expired' })
     return done()
   }
+  if (before.nextAttemptAt > now(core)) return done()
+
+  // 2. Order within a chat.
+  if (hasEarlierUnfinished(core, before)) return done()
+
+  // 3. The caller's limits as they stand now (so a revoked caller fails even while the backend is down).
+  if (stopIfExpiredOrRefused(core, before)) return done()
 
   // 4. Backend health; not ok means try later without spending an attempt.
   const health = await core.health.check()
   if (health.state !== 'ok') {
     const lastError = health.state === 'unsupported' ? 'backend_unsupported' : health.state === 'down' ? 'backend_down' : 'helper_disconnected'
-    updateQueued(core, row.id, { nextAttemptAt: now(core) + backoffAfter(row.attempts), lastError })
+    updateQueued(core, before.id, { nextAttemptAt: now(core) + backoffAfter(before.attempts), lastError })
     return done()
   }
 
-  // 5. Claim.
+  // 5. Synchronously, with no await until the claim is made: reload, re-check expiry and the caller, claim.
+  const row = getRow(core, messageId)
+  if (!row || row.status !== 'queued') return done()
+  if (stopIfExpiredOrRefused(core, row)) return done()
   const claimedAt = now(core)
-  const firstAttemptAt = row.firstAttemptAt ?? claimedAt
-  if (!updateQueued(core, row.id, { status: 'sending', claimedAt, firstAttemptAt })) return done()
+  const issuedBefore = row.firstAttemptAt !== null
+  const claimed: MessageRow = { ...row, firstAttemptAt: row.firstAttemptAt ?? claimedAt, claimedAt }
+  if (!updateQueued(core, row.id, { status: 'sending', claimedAt, firstAttemptAt: claimed.firstAttemptAt })) return done()
 
-  // 6. Send.
+  // 6. A message issued to the backend before may have gone out: look for it before sending again.
+  if (issuedBefore) {
+    let found: string | null
+    try {
+      found = await lookUp(core, claimed)
+    } catch {
+      updateClaimed(core, row.id, claimedAt, { status: 'queued', nextAttemptAt: now(core) + backoffAfter(row.attempts), lastError: 'lookup_failed' })
+      return done()
+    }
+    if (found !== null) {
+      if (!recordSent(core, claimed, claimedAt, found, row.attempts)) {
+        updateClaimed(core, row.id, claimedAt, { status: 'queued', nextAttemptAt: now(core) + backoffAfter(row.attempts), lastError: 'guid_conflict' })
+      }
+      return done()
+    }
+  }
+
+  // 7. Send.
   let outcome: SendOutcome
   try {
-    outcome = await core.backend.sendText({ to, text: row.text, tempId: row.tempId })
+    outcome = await core.backend.sendText({ to: recipientOf(row), text: row.text, tempId: row.tempId })
   } catch (err) {
     outcome = { kind: 'ambiguous', error: describeError(err) }
   }
+
+  // 8. Outcome.
   const at = now(core)
   switch (outcome.kind) {
     case 'accepted':
-      updateClaimed(core, row.id, claimedAt, { status: 'sent', backendGuid: outcome.guid, sentAt: at, attempts: row.attempts + 1, lastError: null })
+      if (!recordSent(core, claimed, claimedAt, outcome.guid, row.attempts + 1)) keepSending(core, row.id, claimedAt, 'guid_conflict')
       break
     case 'final':
       updateClaimed(core, row.id, claimedAt, { status: 'failed', failureReason: 'rejected', lastError: outcome.error, attempts: row.attempts + 1 })
@@ -204,7 +274,7 @@ async function attemptOnce(core: Core, messageId: string): Promise<{ message: Me
       })
       break
     case 'ambiguous':
-      await resolveAmbiguous(core, { ...row, firstAttemptAt }, claimedAt, outcome.error)
+      await resolveAmbiguous(core, claimed, claimedAt, outcome.error)
       break
   }
   return done(true)
