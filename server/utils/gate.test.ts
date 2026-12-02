@@ -871,10 +871,15 @@ describe('OAuth for MCP clients', () => {
       expect(headersOf(o)['www-authenticate']).toBe('Bearer')
       expect(failures.failed).toEqual([ADDRESS])
     })
-    it('counts an Authorization header that is not a bearer as a failed credential', () => {
-      rejected(run('POST', '/api/mcp', { authorization: 'Basic eDp5' }), 401, 'unauthenticated')
-      rejected(run('POST', '/api/mcp', { authorization: 'Bearer' }), 401, 'unauthenticated')
+    it('counts an Authorization header that is not a bearer as a failed credential, and answers it with the resource\'s challenge', () => {
+      for (const authorization of ['Basic eDp5', 'Bearer']) {
+        const o = run('POST', '/api/mcp', { authorization })
+        rejected(o, 401, 'unauthenticated')
+        expect(headersOf(o)['www-authenticate'], authorization).toBe(CHALLENGE)
+      }
       expect(failures.failed).toEqual([ADDRESS, ADDRESS])
+      // With OAuth off there is no resource metadata to name.
+      expect(headersOf(run('POST', '/api/mcp', { authorization: 'Basic eDp5' }, { on: false }))['www-authenticate']).toBe('Bearer')
     })
     it('still knows no other method or shape', () => {
       for (const [method, path] of [['PUT', '/api/mcp'], ['PATCH', '/api/mcp'], ['POST', '/api/mcp/x'], ['GET', '/api/mcps']] as const) {

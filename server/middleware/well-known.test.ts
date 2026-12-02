@@ -70,8 +70,11 @@ describe('OAuth at the gate and the metadata documents, through the server', asy
     const prm = await resource.json() as { resource: string; authorization_servers: string[]; scopes_supported: string[]; bearer_methods_supported: string[] }
     expect(prm.resource).toBe(`${BASE_URL}/api/mcp`)
     expect(prm.authorization_servers).toEqual([`${BASE_URL}/api/auth`])
-    expect(prm.scopes_supported).toEqual(['send', 'react', 'presence', 'read', 'events'])
+    // offline_access too, so a client that asks for the listed scopes gets a connection that renews itself.
+    expect(prm.scopes_supported).toEqual(['send', 'react', 'presence', 'read', 'events', 'offline_access'])
     expect(prm.bearer_methods_supported).toEqual(['header'])
+    // No proof-of-possession: Homeline takes bearer tokens only.
+    expect(Object.keys(prm).sort()).toEqual(['authorization_servers', 'bearer_methods_supported', 'resource', 'scopes_supported'])
     // The resource's metadata at the root path is the same document.
     expect(await (await fetch('/.well-known/oauth-protected-resource')).json()).toEqual(prm)
 
@@ -134,6 +137,18 @@ describe('OAuth at the gate and the metadata documents, through the server', asy
     expect((await fetch('/api/auth/.well-known/oauth-authorization-server')).status).toBe(404)
   })
 
+  // A client probing for a document Homeline does not serve must get a plain 404 it can read, not the web app's page.
+  it('answers any other path under /.well-known/ 404 with the JSON error body', async () => {
+    for (const path of ['/.well-known/openid-configuration', '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/api/v1',
+      '/.well-known/oauth-protected-resource/', '/.well-known/x?y=1', '/.well-known/']) {
+      const res = await fetch(path)
+      expect(res.status, path).toBe(404)
+      expect(res.headers.get('content-type'), path).toContain('application/json')
+      expect(res.headers.get('cache-control'), path).toBe('no-store')
+      expect(await res.json(), path).toEqual({ error: { code: 'not_found', message: 'No such route.' } })
+    }
+  })
+
   it('keeps registration and the library\'s own consent and continue routes closed', async () => {
     for (const path of ['/api/auth/oauth2/register', '/api/auth/oauth2/consent', '/api/auth/oauth2/continue', '/api/auth/oauth2/revoke', '/api/auth/oauth2/introspect']) {
       const res = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'origin': BASE_URL }, body: JSON.stringify({ redirect_uris: ['https://client.example.com/cb'] }) })
@@ -194,6 +209,12 @@ describe('OAuth at the gate and the metadata documents, through the server', asy
       const res = await fetch('/api/mcp', { method })
       expect(res.status, method).toBe(401)
       expect(res.headers.get('www-authenticate'), method).toBe(CHALLENGE)
+    }
+    // A malformed Authorization header is answered like a missing one, so the client can still find the metadata.
+    for (const authorization of ['Basic eDp5', 'Bearer', 'Token abc']) {
+      const res = await fetch('/api/mcp', { method: 'GET', headers: { authorization, 'x-forwarded-for': '192.0.2.77' } })
+      expect(res.status, authorization).toBe(401)
+      expect(res.headers.get('www-authenticate'), authorization).toBe(CHALLENGE)
     }
   })
 

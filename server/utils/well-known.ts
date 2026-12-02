@@ -43,10 +43,33 @@ export async function metadataAnswer(
     if (value !== null) headers.set(name, value)
   }
   const answer = await server.handler(new Request(new URL(req.path, server.baseUrl), { method: 'GET', headers: replaceForwardedFor(headers, req.client) }))
-  return req.path.startsWith(AUTHORIZATION_SERVER_PREFIX) ? await onlyWhatIsServed(answer) : answer
+  // Homeline's clients are public: they prove themselves with PKCE, not with a secret or a signed assertion.
+  return req.path.startsWith(AUTHORIZATION_SERVER_PREFIX)
+    ? await onlyFields(answer, SERVED_FIELDS, { token_endpoint_auth_methods_supported: ['none'] })
+    : await onlyFields(answer, RESOURCE_FIELDS, {}, withOfflineAccess)
 }
 
 const AUTHORIZATION_SERVER_PREFIX = '/.well-known/oauth-authorization-server'
+
+/**
+ * The fields of the protected-resource document that describe what Homeline serves. The library's own also names the
+ * proof-of-possession (DPoP) algorithms, which /api/mcp does not accept: a client that believed them would send
+ * `Authorization: DPoP`, which is refused.
+ */
+const RESOURCE_FIELDS = ['resource', 'authorization_servers', 'scopes_supported', 'bearer_methods_supported', 'resource_name', 'resource_documentation'] as const
+
+/**
+ * The resource document's scopes with `offline_access` added. The library leaves it out as a scope of the
+ * authorization server, not of the resource (@better-auth/mcp index.mjs:100-107 and 123). RFC 9728 section 2 lists
+ * in `scopes_supported` the scope values used in authorization requests for the resource, and a client that asks for
+ * exactly the listed scopes (as the MCP authorization specification suggests when the challenge names none) would
+ * otherwise get no refresh token, and a connection that ends after an hour. The authorization-server document lists
+ * it already, and the library accepts it beside the resource.
+ */
+function withOfflineAccess(document: Record<string, unknown>): void {
+  const scopes = document.scopes_supported
+  if (Array.isArray(scopes) && !scopes.includes('offline_access')) document.scopes_supported = [...scopes, 'offline_access']
+}
 
 /**
  * The fields of the authorization-server document that describe what Homeline serves. The library's own document also
@@ -69,8 +92,12 @@ const SERVED_FIELDS = [
   'authorization_response_iss_parameter_supported',
 ] as const
 
-/** The library's authorization-server document cut down to SERVED_FIELDS, with public clients as the only kind. */
-async function onlyWhatIsServed(answer: Response): Promise<Response> {
+/**
+ * A document of the library's cut down to `fields`, with `fixed` set over it and then `adjust` applied, so a field a
+ * later version of the library adds is not advertised by accident. An answer that is not a JSON object is passed on
+ * untouched.
+ */
+async function onlyFields(answer: Response, fields: readonly string[], fixed: Record<string, unknown>, adjust?: (document: Record<string, unknown>) => void): Promise<Response> {
   if (!answer.ok) return answer
   let document: unknown
   try {
@@ -82,11 +109,11 @@ async function onlyWhatIsServed(answer: Response): Promise<Response> {
   if (typeof document !== 'object' || document === null || Array.isArray(document)) return answer
   const from = document as Record<string, unknown>
   const served: Record<string, unknown> = {}
-  for (const name of SERVED_FIELDS) {
+  for (const name of fields) {
     if (from[name] !== undefined) served[name] = from[name]
   }
-  // Homeline's clients are public: they prove themselves with PKCE, not with a secret or a signed assertion.
-  served.token_endpoint_auth_methods_supported = ['none']
+  Object.assign(served, fixed)
+  adjust?.(served)
   const headers = new Headers(answer.headers)
   headers.delete('content-length')
   return Response.json(served, { status: answer.status, headers })

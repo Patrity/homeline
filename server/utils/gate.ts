@@ -324,7 +324,10 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
   const caller = token === undefined ? null : deps.authenticate(token)
   if (!caller) {
     deps.failures.fail(client)
-    return reject(401, 'unauthenticated', 'The key is not valid.', { 'www-authenticate': 'Bearer' })
+    // A header that is not a bearer at all, on /api/mcp with OAuth on, is answered like a missing one, naming the
+    // resource's metadata, so an OAuth client can still find where to connect.
+    const challenge = oauth && token === undefined ? bearerChallenge(oauth.resourceMetadata) : 'Bearer'
+    return reject(401, 'unauthenticated', 'The key is not valid.', { 'www-authenticate': challenge })
   }
 
   // 9. A request limit per caller. Only a request that got this far, with a valid key, is counted. Only the first refusal

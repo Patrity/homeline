@@ -113,9 +113,30 @@ describe('the authorization-server document', () => {
     })
   })
 
-  it('leaves the protected-resource document as the library gives it', async () => {
-    const answer = await ask('/.well-known/oauth-protected-resource/api/mcp') as Response
-    expect(await answer.json()).toEqual(library)
+  // The library's resource document also advertises proof-of-possession (DPoP), which Homeline does not accept.
+  it('keeps only the fields of the protected-resource document Homeline serves, and lists offline_access among its scopes', async () => {
+    const resource = {
+      resource: `${BASE}/api/mcp`,
+      authorization_servers: [`${BASE}/api/auth`],
+      bearer_methods_supported: ['header'],
+      dpop_signing_alg_values_supported: ['ES256'],
+      dpop_bound_access_tokens_required: false,
+      scopes_supported: ['send', 'read'],
+      resource_name: 'Homeline',
+      something_a_later_version_adds: true,
+    }
+    const prm = { baseUrl: BASE, handler: async () => Response.json(resource, { headers: { 'cache-control': 'public, max-age=15' } }) }
+    for (const path of ['/.well-known/oauth-protected-resource/api/mcp', '/.well-known/oauth-protected-resource']) {
+      const answer = await metadataAnswer({ method: 'GET', path, headers: new Headers(), client: null }, prm) as Response
+      expect(answer.headers.get('cache-control')).toBe('public, max-age=15')
+      expect(await answer.json()).toEqual({
+        resource: resource.resource,
+        authorization_servers: resource.authorization_servers,
+        bearer_methods_supported: ['header'],
+        scopes_supported: ['send', 'read', 'offline_access'],
+        resource_name: 'Homeline',
+      })
+    }
   })
 
   it('passes on an answer that is not a JSON object untouched', async () => {

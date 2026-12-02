@@ -5,13 +5,24 @@ import { useCore } from '../utils/core'
 import { errorBody, internalError } from '../utils/respond'
 import { metadataAnswer, metadataPath } from '../utils/well-known'
 
+/** Every path under it is a document for programs, never a page. */
+const WELL_KNOWN_PREFIX = '/.well-known/'
+
 /**
  * The OAuth discovery documents (see METADATA_PATHS), which live outside /api, so the gate does not see them. With
- * OAuth on, the auth instance answers a GET; with it off, 404. Every other path is left alone.
+ * OAuth on, the auth instance answers a GET; with it off, 404. Any other path under /.well-known/ is answered 404 with
+ * the JSON error body, so a client probing for a document gets an answer it can read rather than the web app's page.
+ * Every other path is left alone.
  */
 export default defineEventHandler(async (event) => {
-  const path = metadataPath(event.node.req.url ?? '/')
-  if (path === null) return
+  const url = event.node.req.url ?? '/'
+  const path = metadataPath(url)
+  if (path === null) {
+    if (!url.split('?')[0]!.startsWith(WELL_KNOWN_PREFIX)) return
+    setResponseStatus(event, 404)
+    setResponseHeader(event, 'cache-control', 'no-store')
+    return errorBody('not_found', 'No such route.')
+  }
   try {
     const core = await useCore().catch(() => null)
     if (!core) {
