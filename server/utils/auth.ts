@@ -196,6 +196,18 @@ function withoutCookie(cookie: string, name: string): string | null {
 type HookContext = Parameters<Parameters<typeof createAuthMiddleware>[0]>[0]
 
 /**
+ * Every `resource` an authorization request from outside names. The parameter may be repeated (RFC 8707 section 2),
+ * and a parsed query keeps only one of its values, so for a GET they are read from the request's own URL as well. A
+ * value that is not a string, or is empty, is kept as an empty string: a resource that is not /api/mcp.
+ */
+function requestedResources(ctx: HookContext, params: Record<string, unknown>, fromBody: boolean): string[] {
+  const parsed = params.resource
+  const values: unknown[] = parsed === undefined ? [] : Array.isArray(parsed) ? parsed : [parsed]
+  if (!fromBody && ctx.request) values.push(...new URL(ctx.request.url).searchParams.getAll('resource'))
+  return values.map(value => (typeof value === 'string' ? value : ''))
+}
+
+/**
  * The session the request's session cookie resolves to, or null. Read-only: unlike the library's own lookup it does
  * not refresh the session, set a cookie or remember the session on the request's context.
  */
@@ -283,6 +295,7 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
 
   const oauth = oauthEnabled(core.config)
   const listedClients = new Set(core.config.oauthClients)
+  const mcpResource = `${baseUrl}${MCP_PATH}`
   const logRefusedClient = createRefusedClientLog()
 
   /**
@@ -297,6 +310,14 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
    * - A request with `prompt=none` asks for a code without any page; Homeline always shows its consent page, so it is
    *   refused here with `interaction_required`, as an answer rather than a redirect: the library's check that a
    *   redirect URI is the client's own (`resolveTrustedRedirectUri`, authorize-BNRNu0Vn.mjs:8665) is not exported.
+   * - From outside, the resource is /api/mcp, the one resource tokens are issued for. A request that names none is
+   *   given it, in the query the library signs: the library keeps that query's `resource` with the code
+   *   (redirectWithAuthorizationCode, authorize-BNRNu0Vn.mjs:8931-8944) and, when the token request names none,
+   *   issues the token for it (checkVerificationValue, authorize-BNRNu0Vn.mjs:2289-2290), and a refresh token keeps it
+   *   (authorize-BNRNu0Vn.mjs:1917). Without it the token would have no audience and never work at /api/mcp. A request
+   *   that names any other resource, alone or beside /api/mcp, is refused with `invalid_target`, as an answer for the
+   *   same reason as above. The library would accept its own userinfo address as a resource (resolveResourcePolicy,
+   *   authorize-BNRNu0Vn.mjs:692-696 and 810), and a token for it would not work here either.
    */
   async function guardAuthorization(ctx: HookContext) {
     const fromOutside = (ctx as { authorizeSettings?: unknown }).authorizeSettings === undefined
@@ -319,13 +340,20 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
       throw new APIError('BAD_REQUEST', { error: 'interaction_required', error_description: 'This server shows its consent page for every authorization.' })
     }
     if (!fromOutside) return
+    const resources = requestedResources(ctx, params, fromBody)
+    if (resources.some(resource => resource !== mcpResource)) {
+      throw new APIError('BAD_REQUEST', { error: 'invalid_target', error_description: 'This server issues tokens only for its MCP endpoint.' })
+    }
     // A consent is removed as soon as its code is issued (see the after hook); one left by a failure in between is
     // removed here.
     await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
+    const changed: Record<string, unknown> = { ...params }
+    if (resources.length === 0) changed.resource = mcpResource
     // Anything but one string is left for the library to refuse.
-    if (prompt !== undefined && typeof prompt !== 'string') return
-    if (!tokens.includes('consent')) tokens.push('consent')
-    const changed = { ...params, prompt: tokens.join(' ') }
+    if (prompt === undefined || typeof prompt === 'string') {
+      if (!tokens.includes('consent')) tokens.push('consent')
+      changed.prompt = tokens.join(' ')
+    }
     return { context: fromBody ? { body: changed } : { query: changed } }
   }
 

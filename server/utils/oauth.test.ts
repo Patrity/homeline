@@ -88,15 +88,16 @@ function pkce() {
   return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') }
 }
 
-function authorizePath(params: { clientId?: string; challenge?: string; scope?: string; prompt?: string; state?: string } = {}): string {
+/** `resource`: the resources the request names, RESOURCE when not given; an empty list names none. */
+function authorizePath(params: { clientId?: string; challenge?: string; scope?: string; prompt?: string; state?: string; resource?: string[] } = {}): string {
   const query = new URLSearchParams({
     response_type: 'code',
     client_id: params.clientId ?? CLIENT,
     redirect_uri: REDIRECT,
     scope: params.scope ?? ALL_SCOPES,
     state: params.state ?? 'state-1',
-    resource: RESOURCE,
   })
+  for (const resource of params.resource ?? [RESOURCE]) query.append('resource', resource)
   if (params.challenge !== undefined) {
     query.set('code_challenge', params.challenge)
     query.set('code_challenge_method', 'S256')
@@ -148,8 +149,8 @@ function signedQueryOf(url: string): string {
  * Runs an authorization to the consent page as a browser would: authorize, the password step and the TOTP step,
  * each carrying the signed query. Returns the consent page's URL and the session cookie.
  */
-async function toConsentPage(auth: Auth, uri: string, address: string, challenge: string): Promise<{ consentUrl: string; session: string }> {
-  const authorized = await auth.handler(get(authorizePath({ challenge }), { address }))
+async function toConsentPage(auth: Auth, uri: string, address: string, challenge: string, resource?: string[]): Promise<{ consentUrl: string; session: string }> {
+  const authorized = await auth.handler(get(authorizePath({ challenge, ...(resource ? { resource } : {}) }), { address }))
   const login = await destination(authorized)
   expect(login).toMatch(/^\/oauth\/login\?/)
   const oauthQuery = signedQueryOf(login!)
@@ -173,11 +174,14 @@ async function consent(auth: Auth, session: string, consentUrl: string, scope: s
   return new URL(answer.url)
 }
 
-async function exchange(auth: Auth, code: string, verifier: string, address: string): Promise<Response> {
+/** `resource`: false to leave the parameter out, as a client that never names a resource does. */
+async function exchange(auth: Auth, code: string, verifier: string, address: string, resource: string | false = RESOURCE): Promise<Response> {
+  const form = new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: REDIRECT, client_id: CLIENT })
+  if (resource !== false) form.set('resource', resource)
   return auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': address },
-    body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: REDIRECT, client_id: CLIENT, resource: RESOURCE }),
+    body: form,
   }))
 }
 
@@ -710,6 +714,47 @@ describe('a full authorization', () => {
 
 // What a connected client can do with its refresh token, as the installed library does it (better-auth's
 // oauth-provider handleRefreshTokenGrant and createRefreshToken; the mcp plugin's 30-second reuse window).
+// The protocol lets a client leave `resource` out. A token issued without one would carry no audience and never work
+// at /api/mcp, so a request without one is for the one resource there is; a request for any other is refused.
+describe('the resource an authorization is for', () => {
+  it('is /api/mcp when the request names none: the code and the token after it are for /api/mcp, and so is a refreshed one', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.162'
+    const owner = await totpOwner(core, auth, address)
+    const { verifier, challenge } = pkce()
+    const { consentUrl, session } = await toConsentPage(auth, owner.uri, address, challenge, [])
+    expect(new URLSearchParams(signedQueryOf(consentUrl)).getAll('resource')).toEqual([RESOURCE])
+    const callback = await consent(auth, session, consentUrl, 'send offline_access')
+    const response = await exchange(auth, callback.searchParams.get('code')!, verifier, address, false)
+    expect(response.status).toBe(200)
+    const tokens = await response.json() as { access_token: string; refresh_token: string }
+    expect(claimsOf(tokens.access_token).aud).toBe(RESOURCE)
+    expect(await verifyAccessToken(core, tokens.access_token)).toMatchObject({ ok: true, clientId: CLIENT })
+    const renewed = await auth.handler(tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: CLIENT }, { address }))
+    expect(renewed.status).toBe(200)
+    expect(await verifyAccessToken(core, (await renewed.json() as { access_token: string }).access_token)).toMatchObject({ ok: true })
+  })
+
+  it('refuses a request for any other resource with invalid_target, before any page and without storing anything', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const { session } = await totpOwner(core, auth, '192.0.2.163')
+    const { challenge } = pkce()
+    const rows = count(core, 'verification')
+    const others = [[`${BASE_URL}/api/v1`], [`${ISSUER}/oauth2/userinfo`], ['https://other.example.com/api'], [RESOURCE, `${BASE_URL}/api/v1`], ['']]
+    for (const resource of others) {
+      for (const cookie of [undefined, session]) {
+        const response = await auth.handler(get(authorizePath({ challenge, resource }), { address: '192.0.2.163', ...(cookie ? { cookie } : {}) }))
+        expect(response.status, JSON.stringify(resource)).toBe(400)
+        expect(response.headers.get('location')).toBeNull()
+        expect(await response.json()).toMatchObject({ error: 'invalid_target' })
+      }
+    }
+    expect(count(core, 'verification')).toBe(rows)
+  })
+})
+
 describe('the refresh grant', () => {
   async function tokensFor(scope: string, address: string) {
     const core = oauthCore()
