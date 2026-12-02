@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { APIError } from 'better-auth/api'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { listAudit } from '../../core/audit/audit'
-import { createCaller, getCallerByOAuthClient, revokeCaller } from '../../core/callers/callers'
+import { createCaller, getCallerByOAuthClient, oauthTokensRevokedAt, revokeCaller, updateCaller } from '../../core/callers/callers'
+import { callers } from '../../core/db/schema'
 import { createTestCore, person, stranger } from '../../core/testing'
+import { callerForToken } from '../mcp/bearer'
 import { totp } from '../testing/totp'
-import { createAuth } from './auth'
+import { createAuth, verifyAccessToken } from './auth'
 import { ConsentError, decideAuthorization, describeAuthorization } from './oauth-consent'
 
 const BASE_URL = 'http://127.0.0.1:4747'
@@ -17,6 +20,8 @@ const OWNER = { kind: 'owner', id: 'usr_owner', name: EMAIL } as const
 const ADDRESS = '192.0.2.10'
 /** Each test signs in from an address of its own: the library's sign-in limit is kept in memory across instances. */
 let signInAddress = 0
+/** Where the authorization and token requests of the current test come from, for the same reason. */
+let requestAddress = ADDRESS
 
 type TestCore = ReturnType<typeof createTestCore>
 type Auth = ReturnType<typeof createAuth>
@@ -51,6 +56,7 @@ async function setup(): Promise<{ core: TestCore; auth: Auth; session: string }>
   await createAuth(core, { allowSignUp: true }).api.signUpEmail({ body: { name: 'Owner', email: EMAIL, password: PASSWORD } })
   const auth = createAuth(core, { fetchClientMetadata: documentFetch })
   const address = `198.51.100.${++signInAddress}`
+  requestAddress = `203.0.113.${signInAddress}`
   const first = cookiesOf(await auth.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD }, address)))
   const { totpURI } = await (await auth.handler(post('/two-factor/enable', { password: PASSWORD }, address, first))).json() as { totpURI: string }
   const verified = await auth.handler(post('/two-factor/verify-totp', { code: totp(totpURI) }, address, first))
@@ -66,7 +72,7 @@ async function pending(auth: Auth, session: string, scope = 'send read events of
     response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, scope, state, resource: RESOURCE,
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
   })
-  const response = await auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/authorize?${params}`, { headers: { 'accept': 'text/html', cookie: session, 'x-forwarded-for': ADDRESS } }))
+  const response = await auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/authorize?${params}`, { headers: { 'accept': 'text/html', cookie: session, 'x-forwarded-for': requestAddress } }))
   const location = response.headers.get('location')
   expect(location).toMatch(/^\/oauth\/consent\?/)
   return { query: location!.slice('/oauth/consent?'.length), verifier, state }
@@ -83,9 +89,26 @@ function count(core: TestCore, table: string): number {
 async function exchange(auth: Auth, code: string, verifier: string): Promise<Response> {
   return auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/token`, {
     method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': ADDRESS },
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': requestAddress },
     body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: REDIRECT, client_id: CLIENT, resource: RESOURCE }),
   }))
+}
+
+async function refresh(auth: Auth, refreshToken: string): Promise<Response> {
+  return auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': requestAddress },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT, resource: RESOURCE }),
+  }))
+}
+
+/** Approves a pending authorization and exchanges its code; returns the tokens. */
+async function connect(core: TestCore, auth: Auth, session: string, permissions: string[], scope = 'send read events offline_access') {
+  const { query, verifier } = await pending(auth, session, scope)
+  const { redirect } = await decideAuthorization(core, auth, { query, decision: 'allow', grant: { permissions, recipients: [person] } }, ctx(session))
+  const exchanged = await exchange(auth, new URL(redirect).searchParams.get('code')!, verifier)
+  expect(exchanged.status).toBe(200)
+  return await exchanged.json() as { access_token: string; refresh_token: string }
 }
 
 async function rejection(promise: Promise<unknown>): Promise<ConsentError | Error> {
@@ -124,8 +147,20 @@ describe('describeAuthorization', () => {
     const { query } = await pending(auth, session)
     expect((await describeAuthorization(core, auth, query)).existing).toEqual({
       caller_id: caller.id, name: 'client.example.com', permissions: ['send'], recipients: ['+15555550100'],
-      limits: { rate_per_minute: 5, daily_cap: 9, max_length: 1500 }, revoked: true,
+      limits: { rate_per_minute: 5, daily_cap: 9, max_length: 1500 }, revoked: true, expires_at: null, expired: false,
     })
+  })
+
+  // The consent page must be able to tell the owner that approving will bring back a connection that had run out.
+  it('reports the existing record\'s expiry and whether it has passed', async () => {
+    const { core, auth, session } = await setup()
+    const { caller } = (await decideAuthorization(core, auth, { query: (await pending(auth, session)).query, decision: 'allow', grant: { permissions: ['send'], recipients: [person] } }, ctx(session))).connection!
+    const nextMonth = new Date(core.clock().getTime() + 30 * 86_400_000)
+    updateCaller(core, caller.id, { expiresAt: nextMonth })
+    expect((await describeAuthorization(core, auth, (await pending(auth, session)).query)).existing).toMatchObject({ expires_at: nextMonth.toISOString(), expired: false })
+    const yesterday = new Date(core.clock().getTime() - 86_400_000)
+    core.db.update(callers).set({ expiresAt: yesterday.getTime() }).run()
+    expect((await describeAuthorization(core, auth, (await pending(auth, session)).query)).existing).toMatchObject({ expires_at: yesterday.toISOString(), expired: true })
   })
 
   it('refuses a tampered, unsigned, stale or malformed query with invalid_request', async () => {
@@ -243,6 +278,24 @@ describe('decideAuthorization', () => {
     expect(listAudit(core, { action: 'oauth.consent' })).toEqual([])
   })
 
+  // A failed denial must be recorded, and answered as a failed approval is, without the library's error text.
+  it('records a denial the library fails, and answers as an approval the library fails', async () => {
+    const { core, auth, session } = await setup()
+    const { query } = await pending(auth, session)
+    vi.spyOn(auth.api, 'oauth2Consent').mockRejectedValueOnce(new Error('the library failed'))
+    expect(await rejection(decideAuthorization(core, auth, { query, decision: 'deny' }, ctx(session)))).toMatchObject({ message: 'the library failed' })
+    vi.spyOn(auth.api, 'oauth2Consent').mockRejectedValueOnce(new APIError('BAD_REQUEST', { error: 'invalid_request', error_description: 'secret detail' }))
+    const refused = await rejection(decideAuthorization(core, auth, { query, decision: 'deny' }, ctx(session)))
+    expect(refused).toBeInstanceOf(ConsentError)
+    expect(refused).toMatchObject({ status: 400, code: 'invalid_request' })
+    expect(refused.message).not.toContain('secret detail')
+    vi.spyOn(auth.api, 'oauth2Consent').mockResolvedValueOnce({ redirect: true } as never)
+    await rejection(decideAuthorization(core, auth, { query, decision: 'deny' }, ctx(session)))
+    expect(listAudit(core, { action: 'oauth.deny' })).toEqual([0, 1, 2].map(() => expect.objectContaining({ actor: OWNER, result: 'error', reason: 'library_failed', detail: { clientId: CLIENT } })))
+    expect(JSON.stringify(listAudit(core, {}))).not.toContain('secret detail')
+    expect(count(core, 'callers')).toBe(0)
+  })
+
   it('leaves no caller behind when the library\'s consent step throws', async () => {
     const { core, auth, session } = await setup()
     const { query } = await pending(auth, session)
@@ -261,6 +314,110 @@ describe('decideAuthorization', () => {
     vi.spyOn(auth.api, 'oauth2Consent').mockRejectedValueOnce(new Error('the library failed'))
     await rejection(decideAuthorization(core, auth, { query, decision: 'allow', grant: { name: 'renamed', permissions: ['read'], recipients: [stranger], dailyCap: 2, maxLength: 3 } }, ctx(session)))
     expect(getCallerByOAuthClient(core, CLIENT)).toEqual(revoked)
+  })
+
+  // A connection whose expiry has passed would be approved and still refuse every token, with nothing to tell the owner.
+  it('clears a past expiry on a reconnect, keeps a future one, and says so in the audit entry', async () => {
+    const { core, auth, session } = await setup()
+    const first = await connect(core, auth, session, ['send'])
+    expect(first.access_token).toEqual(expect.any(String))
+    const id = getCallerByOAuthClient(core, CLIENT)!.id
+    core.db.update(callers).set({ expiresAt: core.clock().getTime() - 86_400_000 }).run()
+    await connect(core, auth, session, ['send'])
+    expect(getCallerByOAuthClient(core, CLIENT)).toMatchObject({ id, expiresAt: null, revokedAt: null })
+    expect(listAudit(core, { action: 'oauth.consent' })[0]).toMatchObject({ result: 'ok', detail: { reconnect: true, expiryCleared: true } })
+
+    const nextMonth = new Date(core.clock().getTime() + 30 * 86_400_000)
+    updateCaller(core, id, { expiresAt: nextMonth })
+    await connect(core, auth, session, ['send'])
+    expect(getCallerByOAuthClient(core, CLIENT)!.expiresAt).toEqual(nextMonth)
+    expect(listAudit(core, { action: 'oauth.consent' })[0]).toMatchObject({ result: 'ok', detail: { reconnect: true, expiryCleared: false } })
+  })
+
+  // Earlier refresh tokens carry the earlier grant's scopes. The record limits them, but a later edit that widens the
+  // record would make an old, wider refresh token fully usable again; a reconnect therefore starts without them.
+  it('ends the earlier refresh tokens on a reconnect: the old one is refused, the new one works and stays as narrow as granted', async () => {
+    const { core, auth, session } = await setup()
+    const wide = await connect(core, auth, session, ['send', 'read'])
+    const narrow = await connect(core, auth, session, ['send'])
+    const refused = await refresh(auth, wide.refresh_token)
+    expect(refused.status).toBe(400)
+    expect(await refused.json()).toMatchObject({ error: 'invalid_grant' })
+    const renewed = await refresh(auth, narrow.refresh_token)
+    expect(renewed.status).toBe(200)
+    const { access_token: latest } = await renewed.json() as { access_token: string }
+
+    const id = getCallerByOAuthClient(core, CLIENT)!.id
+    updateCaller(core, id, { permissions: ['send', 'read'] })
+    for (const token of [narrow.access_token, latest]) {
+      const found = await callerForToken(core, token, { verify: verifyAccessToken })
+      expect(found.ok).toBe(true)
+      expect([...(found as { ok: true; caller: { permissions: Set<string> } }).caller.permissions]).toEqual(['send'])
+    }
+  })
+
+  // The owner may end a connection in another tab while its approval waits on the library. Whatever the library then
+  // does, the ending stands.
+  describe('a disconnect made while the library\'s consent step is pending', () => {
+    it('stands when the step then fails: the reconnected caller stays revoked with the disconnect\'s cut-off', async () => {
+      const { core, auth, session } = await setup()
+      await connect(core, auth, session, ['send'])
+      const id = getCallerByOAuthClient(core, CLIENT)!.id
+      const { query } = await pending(auth, session)
+      vi.spyOn(auth.api, 'oauth2Consent').mockImplementationOnce(async () => {
+        core.advance(5_000)
+        revokeCaller(core, id)
+        throw new Error('the library failed')
+      })
+      await rejection(decideAuthorization(core, auth, { query, decision: 'allow', grant: { name: 'renamed', permissions: ['read'], recipients: [stranger] } }, ctx(session)))
+      const after = getCallerByOAuthClient(core, CLIENT)!
+      expect(after.revokedAt).not.toBeNull()
+      expect(oauthTokensRevokedAt(core, id)).toBe(core.clock().getTime())
+      // The later change wins: the row is left as the disconnect wrote it.
+      expect(after).toMatchObject({ name: 'renamed', recipients: [stranger] })
+    })
+
+    it('stands when the step then fails on a first connection: the revoked caller is not deleted', async () => {
+      const { core, auth, session } = await setup()
+      const { query } = await pending(auth, session)
+      vi.spyOn(auth.api, 'oauth2Consent').mockImplementationOnce(async () => {
+        revokeCaller(core, getCallerByOAuthClient(core, CLIENT)!.id)
+        throw new Error('the library failed')
+      })
+      await rejection(decideAuthorization(core, auth, { query, decision: 'allow', grant: { permissions: ['send'], recipients: [person] } }, ctx(session)))
+      const after = getCallerByOAuthClient(core, CLIENT)!
+      expect(after.revokedAt).not.toBeNull()
+      expect(oauthTokensRevokedAt(core, after.id)).not.toBeNull()
+    })
+
+    it('stands when the step then succeeds: the code it issued is withdrawn and no connection is made', async () => {
+      const { core, auth, session } = await setup()
+      await connect(core, auth, session, ['send'])
+      const id = getCallerByOAuthClient(core, CLIENT)!.id
+      const { query, verifier } = await pending(auth, session)
+      const library = auth.api.oauth2Consent
+      let issued: string | null = null
+      vi.spyOn(auth.api, 'oauth2Consent').mockImplementationOnce(async (input: never) => {
+        core.advance(5_000)
+        revokeCaller(core, id)
+        const answer = await (library as (input: never) => Promise<{ url: string }>)(input)
+        issued = new URL(answer.url).searchParams.get('code')
+        return answer as never
+      })
+      const error = await rejection(decideAuthorization(core, auth, { query, decision: 'allow', grant: { permissions: ['send'], recipients: [person] } }, ctx(session)))
+      expect(error).toMatchObject({ status: 409, code: 'disconnected' })
+      expect(issued).toEqual(expect.any(String))
+      expect(getCallerByOAuthClient(core, CLIENT)!.revokedAt).not.toBeNull()
+      expect(oauthTokensRevokedAt(core, id)).toBe(core.clock().getTime())
+      // The code the library issued after the disconnect mints nothing.
+      const exchanged = await exchange(auth, issued!, verifier)
+      expect(exchanged.status).toBe(400)
+      expect(await exchanged.json()).toMatchObject({ error: 'invalid_grant' })
+      expect(count(core, 'oauth_refresh_token')).toBe(0)
+      expect(count(core, 'oauth_consent')).toBe(0)
+      expect(listAudit(core, { action: 'oauth.consent' })[0]).toMatchObject({ result: 'error', reason: 'disconnected' })
+      expect(JSON.stringify(listAudit(core, {}))).not.toContain(issued!)
+    })
   })
 
   it('undoes the caller when the library answers without a code', async () => {

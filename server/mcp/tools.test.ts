@@ -308,3 +308,38 @@ describe('check_inbox', () => {
     })
   })
 })
+
+// An access token narrower than its connection's record (here: a token carrying only `read`, a record holding all five
+// permissions) must not reach the backend through a tool it lacks. The server test of the same case cannot read the
+// fake's calls, which live in the server process; here they can be.
+describe('a caller narrower than its record, as an access token makes it', () => {
+  it('runs the tools the token carries, and the refused ones make no call to the backend at all', async () => {
+    const { core, fake, ctx, inbound } = setup()
+    const record = createCaller(core, {
+      kind: 'oauth', oauthClientId: 'https://client.example.com/metadata.json', name: 'narrow',
+      permissions: ['send', 'react', 'presence', 'read', 'events'], recipients: [person],
+    }).caller
+    const narrowed: Caller = { ...record, permissions: new Set(['read']) }
+    const m = inbound('hello')
+    // Every backend method, watched from here on.
+    const backend = fake as unknown as Record<string, unknown>
+    const spies = Object.keys(backend).filter(name => typeof backend[name] === 'function').map(name => vi.spyOn(backend as Record<string, (...args: unknown[]) => unknown>, name))
+    const backendCalls = () => spies.reduce((n, spy) => n + spy.mock.calls.length, 0)
+
+    expect(data(await whoami(core, narrowed, {}, ctx))).toMatchObject({ name: 'narrow', permissions: ['read'] })
+    expect((await listChatsTool(core, narrowed, {}, ctx)).ok).toBe(true)
+    expect((await readMessages(core, narrowed, { chat: '+15555550100' }, ctx)).ok).toBe(true)
+
+    // The watch sees the backend: reading the thread went to it.
+    expect(backendCalls()).toBeGreaterThan(0)
+    for (const spy of spies) spy.mockClear()
+    expect(await sendMessageTool(core, narrowed, { to: '+15555550100', text: 'Must not go.' }, ctx)).toMatchObject({ ok: false, code: 'permission_denied' })
+    expect(await react(core, narrowed, { message_id: inboundMessageId(m.guid), tapback: 'like' }, ctx)).toMatchObject({ ok: false, code: 'permission_denied' })
+    expect(await checkInbox(core, narrowed, {}, ctx)).toMatchObject({ ok: false, code: 'permission_denied' })
+    expect(backendCalls()).toBe(0)
+    expect(fake.sent).toEqual([])
+    expect(fake.tapbacks).toEqual([])
+    expect(fake.typing).toEqual([])
+    expect(fake.reads).toEqual([])
+  })
+})

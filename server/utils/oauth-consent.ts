@@ -2,7 +2,7 @@ import { verifyOAuthQueryParams } from '@better-auth/oauth-provider'
 import { isAPIError } from 'better-auth/api'
 import { eq } from 'drizzle-orm'
 import { recordAudit, type Actor } from '../../core/audit/audit'
-import { approveConnection, CallerError, getCallerByOAuthClient } from '../../core/callers/callers'
+import { approveConnection, CallerError, getCallerByOAuthClient, withdrawClientGrants } from '../../core/callers/callers'
 import { oauthClient } from '../../core/db/schema'
 import type { Core } from '../../core/index'
 import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission, type Recipient } from '../../core/types'
@@ -106,8 +106,11 @@ function stringList(value: unknown): string[] {
   return Array.isArray(list) ? list.filter((item): item is string => typeof item === 'string') : []
 }
 
-/** A connection as the consent page shows it, so the owner sees the current grant. */
-function existingRecord(caller: Caller) {
+/**
+ * A connection as the consent page shows it, so the owner sees the current grant, and whether it had run out (an
+ * approval clears an expiry that has passed).
+ */
+function existingRecord(caller: Caller, now: number) {
   return {
     caller_id: caller.id,
     name: caller.name,
@@ -115,6 +118,8 @@ function existingRecord(caller: Caller) {
     recipients: caller.recipients.map(recipientText),
     limits: { rate_per_minute: caller.ratePerMinute, daily_cap: caller.dailyCap, max_length: caller.maxLength },
     revoked: caller.revokedAt !== null,
+    expires_at: caller.expiresAt === null ? null : caller.expiresAt.toISOString(),
+    expired: caller.expiresAt !== null && caller.expiresAt.getTime() <= now,
   }
 }
 
@@ -138,7 +143,7 @@ export async function describeAuthorization(core: Core, auth: Auth, query: unkno
       redirect_hosts: [...new Set(redirects.map(hostOf).filter((h): h is string => h !== null))],
     },
     requested: pending.requested,
-    existing: existing === null ? null : existingRecord(existing),
+    existing: existing === null ? null : existingRecord(existing, core.clock().getTime()),
   }
 }
 
@@ -174,8 +179,11 @@ function audited(clientId: string): string {
  *      issues the code; Homeline's after hook on the library's consent route then removes the stored consent, so the
  *      next authorization shows the consent page again.
  *   If step 2 throws, or answers without a code, step 1 is undone: no caller is left behind, or the earlier record
- *   comes back as it was. Audited as `oauth.consent`, with the client id, what was granted and whether it was a
- *   reconnect; a refusal and a failure are audited too.
+ *   comes back as it was, unless the record was changed meanwhile (a disconnect in another tab), which then stands.
+ *   If the connection was ended while step 2 was pending and step 2 issued a code, the code is withdrawn and the
+ *   answer is 409 `disconnected`. Audited as `oauth.consent`, with the client id, what was granted, whether it was a
+ *   reconnect and whether a past expiry was cleared; a refusal and a failure are audited too. A denial the library
+ *   fails is audited as `oauth.deny` with result `error`.
  *
  * Returns the URL to send the browser to, and the connection when a code was issued.
  */
@@ -198,11 +206,29 @@ export async function decideAuthorization(
   }
   const clientId = audited(pending.clientId)
 
+  /**
+   * A failure of the library's step, after it is recorded: a refusal of the request itself (its own check of the
+   * query or the scopes) is the owner's bad request, answered without the library's text; anything else is rethrown,
+   * for the route's bare 500.
+   */
+  const libraryFailed = (error: unknown): never => {
+    if (isAPIError(error) && error.statusCode < 500) throw new ConsentError(400, 'invalid_request', INVALID_QUERY)
+    throw error
+  }
+
   if (request.decision === 'deny') {
-    const answer = await auth.api.oauth2Consent({ headers: by.headers, body: { accept: false, oauth_query: pending.signed } }) as { url?: unknown }
-    if (typeof answer.url !== 'string') throw new Error('the library answered the denial without a URL')
+    let url: string
+    try {
+      const answer = await auth.api.oauth2Consent({ headers: by.headers, body: { accept: false, oauth_query: pending.signed } }) as { url?: unknown }
+      if (typeof answer.url !== 'string') throw new Error('the library answered the denial without a URL')
+      url = answer.url
+    }
+    catch (error) {
+      audit('oauth.deny', 'error', { reason: 'library_failed', detail: { clientId } })
+      return libraryFailed(error)
+    }
     audit('oauth.deny', 'ok', { detail: { clientId } })
-    return { redirect: answer.url, connection: null }
+    return { redirect: url, connection: null }
   }
 
   const grant = request.grant
@@ -245,9 +271,16 @@ export async function decideAuthorization(
   catch (error) {
     approved.undo()
     audit('oauth.consent', 'error', { reason: 'library_failed', detail: { clientId } })
-    // The library refused the request itself (its own check of the query or the scopes): the owner's request was bad.
-    if (isAPIError(error) && error.statusCode < 500) throw new ConsentError(400, 'invalid_request', INVALID_QUERY)
-    throw error
+    return libraryFailed(error)
+  }
+
+  if (approved.endedSince()) {
+    // The owner ended the connection while the library's step was pending, after Homeline's record was written; the
+    // ending wins. Whatever the library issued since (a code, which would mint tokens dated after the ending's
+    // cut-off) is withdrawn, and the browser is not sent on with it. The record stays as the ending left it.
+    withdrawClientGrants(core, pending.clientId)
+    audit('oauth.consent', 'error', { reason: 'disconnected', detail: { clientId } })
+    throw new ConsentError(409, 'disconnected', 'The connection was ended while it was being approved. Start again from the client.')
   }
 
   if (!carriesCode(url, core.config.baseUrl)) {
@@ -257,12 +290,13 @@ export async function decideAuthorization(
     return { redirect: url, connection: null }
   }
 
-  const { caller, reconnect } = approved
+  const { caller, reconnect, expiryCleared } = approved
   audit('oauth.consent', 'ok', {
     detail: {
       clientId,
       callerId: caller.id,
       reconnect,
+      expiryCleared,
       permissions,
       offlineAccess: pending.offlineAccess,
       recipientCount: caller.recipients.length,

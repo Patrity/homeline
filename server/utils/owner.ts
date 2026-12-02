@@ -175,7 +175,7 @@ export function parseCallerFields(body: Record<string, unknown>, opts: { name: b
 }
 
 /** The status and body for a failed create, update or revoke, with the owner's audit entry for the refusal. */
-export function callerFailure(event: H3Event, core: Core, owner: OwnerSession, action: 'caller.create' | 'caller.update' | 'caller.revoke', error: unknown, callerId?: string) {
+export function callerFailure(event: H3Event, core: Core, owner: OwnerSession, action: 'caller.create' | 'caller.update' | 'caller.revoke' | 'oauth.revoke', error: unknown, callerId?: string) {
   if (!(error instanceof CallerError)) throw error
   recordAudit(core, {
     actor: ownerActor(owner), action, result: 'refused', reason: error.code,

@@ -519,8 +519,14 @@ describe('the owner routes', async () => {
         expect(res.status).toBe(400)
         expect((await res.json() as { error: { code: string } }).error.code).toBe('invalid_request')
       }
+      const callersBefore = db.$client.prepare('select count(*) as n from callers').get()
+      const connectionBefore = getCaller(core, connectionId)
       const wider = await consent({ query: signedQuery(consentUrl), decision: 'allow', permissions: ['send', 'react'] })
       expect(wider.status).toBe(400)
+      expect((await wider.json() as { error: { code: string } }).error.code).toBe('invalid')
+      expect(db.$client.prepare('select count(*) as n from callers').get()).toEqual(callersBefore)
+      expect(getCaller(core, connectionId)).toEqual(connectionBefore)
+      expect(db.$client.prepare('select count(*) as n from oauth_consent where client_id = ?').get(CLIENT.id)).toEqual({ n: 0 })
       for (const body of [{ query: signedQuery(consentUrl), decision: 'maybe' }, { query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], anyone: true }, { query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], recipients: ['zzz'] }]) {
         expect((await consent(body)).status).toBe(400)
       }
@@ -551,7 +557,7 @@ describe('the owner routes', async () => {
       const described = await describeQuery(signedQuery(consentUrl))
       expect((await described.json() as { existing: unknown }).existing).toEqual({
         caller_id: connectionId, name: 'client.example.com', permissions: ['send'], recipients: ['+15555550100'],
-        limits: { rate_per_minute: 5, daily_cap: 50, max_length: 1500 }, revoked: true,
+        limits: { rate_per_minute: 5, daily_cap: 50, max_length: 1500 }, revoked: true, expires_at: null, expired: false,
       })
       // Access tokens carry their issue time in whole seconds: the new one must come from a later second than the ending.
       await new Promise(resolve => setTimeout(resolve, 1100))
@@ -584,10 +590,62 @@ describe('the owner routes', async () => {
         expect(entry.actor).toMatchObject({ kind: 'owner', name: EMAIL })
         expect(entry.clientAddress).toEqual(expect.any(String))
       }
-      expect(entries.find(e => e.action === 'oauth.revoke')!.detail).toMatchObject({ callerId: connectionId, clientId: CLIENT.id })
+      expect(entries.find(e => e.action === 'oauth.revoke' && e.result === 'ok')!.detail).toMatchObject({ callerId: connectionId, clientId: CLIENT.id })
       expect(entries.filter(e => e.action === 'oauth.consent' && e.result === 'ok').map(e => e.detail?.reconnect)).toEqual([true, false])
       const dump = JSON.stringify(db.$client.prepare('select * from audit').all())
       for (const secret of [accessToken, refreshToken, 'sig=', 'code_verifier']) expect(dump).not.toContain(secret)
+    })
+
+    /** Authorizes, approves `send` for one person through the consent route, and exchanges the code; returns the access token. */
+    const reconnect = async (state: string) => {
+      const { verifier, challenge } = pkce()
+      const consentUrl = await authorizeSignedIn(challenge, state)
+      const approved = await consent({ query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], recipients: ['+15555550100'] })
+      expect(approved.status).toBe(200)
+      const callback = new URL((await approved.json() as { redirect: string }).redirect)
+      const exchanged = await token({ grant_type: 'authorization_code', code: callback.searchParams.get('code')!, code_verifier: verifier, redirect_uri: CLIENT.redirectUri, client_id: CLIENT.id, resource: resource() })
+      expect(exchanged.status).toBe(200)
+      return (await exchanged.json() as { access_token: string }).access_token
+    }
+
+    // An approval brings a connection back for use: one whose expiry has passed would otherwise refuse every token.
+    it('reconnecting a connection that expired yesterday clears the expiry, and the new token works', async () => {
+      const yesterday = Date.now() - 86_400_000
+      db.$client.prepare('update callers set expires_at = ? where id = ?').run(yesterday, connectionId)
+      expect((await tool(accessToken, 'whoami')).status).toBe(401)
+      const described = await describeQuery(signedQuery(await authorizeSignedIn(pkce().challenge, 'look')))
+      expect((await described.json() as { existing: unknown }).existing).toMatchObject({ caller_id: connectionId, expires_at: new Date(yesterday).toISOString(), expired: true, revoked: false })
+
+      const fresh = await reconnect('expired')
+      expect(getCaller(core, connectionId)).toMatchObject({ id: connectionId, expiresAt: null, revokedAt: null })
+      expect(await toolJson(await tool(fresh, 'whoami'))).toMatchObject({ name: 'client.example.com', expires_at: null })
+      expect(listAudit(core, { action: 'oauth.consent' })[0]).toMatchObject({ result: 'ok', detail: { reconnect: true, expiryCleared: true } })
+    })
+
+    it('reconnecting a connection that expires next month keeps the expiry', async () => {
+      const nextMonth = new Date(Date.now() + 30 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+      expect((await owner('PATCH', `/api/owner/callers/${connectionId}`, { expires_at: nextMonth })).status).toBe(200)
+      const described = await describeQuery(signedQuery(await authorizeSignedIn(pkce().challenge, 'look')))
+      expect((await described.json() as { existing: unknown }).existing).toMatchObject({ expires_at: new Date(nextMonth).toISOString(), expired: false })
+
+      const fresh = await reconnect('later')
+      expect(getCaller(core, connectionId)!.expiresAt).toEqual(new Date(nextMonth))
+      expect((await tool(fresh, 'whoami')).status).toBe(200)
+      expect(listAudit(core, { action: 'oauth.consent' })[0]).toMatchObject({ result: 'ok', detail: { reconnect: true, expiryCleared: false } })
+    })
+
+    it('records a refused disconnect as oauth.revoke, for an unknown id and for a key', async () => {
+      const before = listAudit(core, { action: 'oauth.revoke' }).length
+      for (const id of ['clr_nothere', createdId]) {
+        const res = await owner('POST', `/api/owner/callers/${id}/disconnect`)
+        expect(res.status).toBe(404)
+        expect(await res.json()).toEqual({ error: { code: 'not_found', message: 'no such connection' } })
+      }
+      const entries = listAudit(core, { action: 'oauth.revoke' })
+      expect(entries).toHaveLength(before + 2)
+      expect(entries.slice(0, 2).map(e => [e.result, e.reason, e.actor.kind, e.detail?.callerId])).toEqual([
+        ['refused', 'not_found', 'owner', createdId], ['refused', 'not_found', 'owner', 'clr_nothere'],
+      ])
     })
 
     // A route that is on the gate's list but has no handler would be answered by the app's HTML page, or by the
