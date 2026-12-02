@@ -6,6 +6,8 @@ export interface CallerView {
   /** For a connection, the client's id (the URL of its metadata document) and that URL's host; null for a key. */
   client_id: string | null
   client_host: string | null
+  /** For a connection, whether its client is on the server's client list now (it cannot be used when not); null for a key. */
+  client_listed: boolean | null
   permissions: string[]
   anyone: boolean
   recipients: string[]

@@ -463,8 +463,8 @@ describe('the owner routes', async () => {
 
     it('lists the connection among the callers, with its client', async () => {
       const { callers } = await (await owner('GET', '/api/owner/callers')).json() as { callers: Record<string, unknown>[] }
-      expect(callers.find(c => c.id === connectionId)).toMatchObject({ kind: 'oauth', client_id: CLIENT.id, client_host: 'client.example.com', anyone: false, revoked_at: null })
-      expect(callers.find(c => c.id === createdId)).toMatchObject({ kind: 'key', client_id: null, client_host: null })
+      expect(callers.find(c => c.id === connectionId)).toMatchObject({ kind: 'oauth', client_id: CLIENT.id, client_host: 'client.example.com', client_listed: true, anyone: false, revoked_at: null })
+      expect(callers.find(c => c.id === createdId)).toMatchObject({ kind: 'key', client_id: null, client_host: null, client_listed: null })
     })
 
     // The record and the token's scopes must both allow a permission: one added to the record is not usable until the

@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Socket } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { Core } from '../../core/index'
+import { loadConfig } from '../../core/config'
+import { createCore, type Core } from '../../core/index'
 import { createTestCore } from '../../core/testing'
 import { totp } from '../testing/totp'
 import { createAuth, getAuth, oauthResource, TEST_CLIENT_METADATA_VARIABLE, testClientMetadataFetch, verifyAccessToken } from './auth'
@@ -807,6 +808,23 @@ describe('with OAuth off', () => {
     }
     expect(oauthResource(core)).toBeNull()
     expect(await verifyAccessToken(core, 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.')).toBeNull()
+  })
+  // Switching OAuth off ends every connection at once, though the tokens already issued have not expired: with it off
+  // there is no resource to verify a token for, and the gate passes no token to the route at all.
+  it('verifies no token, not even one issued a moment ago while it was on', async () => {
+    const secret = randomBytes(32).toString('base64')
+    const core = oauthCore(secret)
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.89'
+    const owner = await totpOwner(core, auth, address)
+    const { verifier, challenge } = pkce()
+    const { consentUrl, session } = await toConsentPage(auth, owner.uri, address, challenge)
+    const callback = await consent(auth, session, consentUrl, 'send')
+    const tokens = await (await exchange(auth, callback.searchParams.get('code')!, verifier, address)).json() as { access_token: string }
+    expect(await verifyAccessToken(core, tokens.access_token)).not.toBeNull()
+    // The same database and secret, with no client listed.
+    const off = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: BASE_URL, HOMELINE_AUTH_SECRET: secret }), db: core.db, clock: core.clock, backend: core.backend })
+    expect(await verifyAccessToken(off, tokens.access_token)).toBeNull()
   })
 })
 

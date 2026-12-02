@@ -11,12 +11,14 @@ import { errorBody, internalError } from '../utils/respond'
 
 const PERMISSIONS: readonly Permission[] = [...SENDING_PERMISSIONS, ...READING_PERMISSIONS]
 
-export type TokenRefusal = 'invalid_token' | 'no_connection' | 'revoked' | 'expired'
+export type TokenRefusal = 'invalid_token' | 'not_listed' | 'no_connection' | 'revoked' | 'expired'
 
 /**
  * The caller an access token acts as. The token proves only which client it was issued to and which scopes it
  * carries; Homeline's record for that client is the authority, read afresh on every call:
  * - a token that fails verification is refused before any caller is looked up;
+ * - the client must be on the configured list (HOMELINE_OAUTH_CLIENTS) now: a client taken off it stops at once, though
+ *   its connection and the tokens it holds are untouched, and works again when it is put back;
  * - the client must have a connection (a caller of kind `oauth` for its client id) that is neither revoked nor expired;
  * - a token issued at or before the connection was last ended is refused as revoked, even after the owner approves the
  *   client again (an ended connection starts clean). `iat` is in whole seconds, so a token issued in the same second as
@@ -32,6 +34,7 @@ export async function callerForToken(
 ): Promise<{ ok: true; caller: Caller } | { ok: false; reason: TokenRefusal }> {
   const verified = await deps.verify(core, token)
   if (verified === null) return { ok: false, reason: 'invalid_token' }
+  if (!core.config.oauthClients.includes(verified.clientId)) return { ok: false, reason: 'not_listed' }
   const record = getCallerByOAuthClient(core, verified.clientId)
   if (record === null) return { ok: false, reason: 'no_connection' }
   if (record.revokedAt !== null) return { ok: false, reason: 'revoked' }

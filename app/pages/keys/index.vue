@@ -52,6 +52,7 @@ onMounted(load)
               <template v-if="c.kind === 'oauth'">
                 <span class="badge kind">connection</span>
                 <br><span class="hint">{{ c.client_host }}</span>
+                <span v-if="c.client_listed === false" class="badge warn">not on the client list</span>
               </template>
             </td>
             <td>{{ c.permissions.length ? c.permissions.join(', ') : 'nothing' }}</td>

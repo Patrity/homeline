@@ -46,7 +46,8 @@ export function ownerActor(owner: OwnerSession): Actor {
 /**
  * A caller as the owner's API shows it. `all` is every caller, for the callers that share an event feed with this one.
  * For an OAuth connection, `client_id` is the client's id (the URL of its metadata document) and `client_host` its
- * host, which is what identifies the client; both are null for a key.
+ * host, which is what identifies the client; both are null for a key. `client_listed` says whether that client is on the
+ * configured list (HOMELINE_OAUTH_CLIENTS) now: a connection whose client is not cannot be used. Null for a key.
  */
 export function serialiseCaller(core: Core, caller: Caller, all: readonly Caller[]) {
   const usage = usageToday(core, caller)
@@ -56,6 +57,7 @@ export function serialiseCaller(core: Core, caller: Caller, all: readonly Caller
     kind: caller.kind,
     client_id: caller.oauthClientId,
     client_host: caller.oauthClientId === null ? null : hostOf(caller.oauthClientId),
+    client_listed: caller.oauthClientId === null ? null : core.config.oauthClients.includes(caller.oauthClientId),
     permissions: [...caller.permissions],
     anyone: caller.anyone,
     recipients: caller.recipients.map(recipientText),

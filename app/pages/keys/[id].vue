@@ -113,7 +113,10 @@ async function revoke() {
           <dt>Kind</dt>
           <dd>connection (an application you approved)</dd>
           <dt>Application</dt>
-          <dd>{{ caller.client_host }}</dd>
+          <dd>
+            {{ caller.client_host }}
+            <span v-if="caller.client_listed === false" class="badge warn">not on the client list</span>
+          </dd>
           <dt>Application id</dt>
           <dd class="mono">{{ caller.client_id }}</dd>
         </template>
