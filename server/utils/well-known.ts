@@ -42,5 +42,52 @@ export async function metadataAnswer(
     const value = req.headers.get(name)
     if (value !== null) headers.set(name, value)
   }
-  return await server.handler(new Request(new URL(req.path, server.baseUrl), { method: 'GET', headers: replaceForwardedFor(headers, req.client) }))
+  const answer = await server.handler(new Request(new URL(req.path, server.baseUrl), { method: 'GET', headers: replaceForwardedFor(headers, req.client) }))
+  return req.path.startsWith(AUTHORIZATION_SERVER_PREFIX) ? await onlyWhatIsServed(answer) : answer
+}
+
+const AUTHORIZATION_SERVER_PREFIX = '/.well-known/oauth-authorization-server'
+
+/**
+ * The fields of the authorization-server document that describe what Homeline serves. The library's own document also
+ * names its introspection, revocation and logout endpoints, client authentication with secrets and keys, and
+ * proof-of-possession (DPoP): all closed here. A client that believed them would call routes that answer 404, or send
+ * `Authorization: DPoP`, which is not a bearer credential and would count against its own address. Anything not on
+ * this list is left out, so a field a later version of the library adds is not advertised by accident.
+ */
+const SERVED_FIELDS = [
+  'issuer',
+  'authorization_endpoint',
+  'token_endpoint',
+  'jwks_uri',
+  'scopes_supported',
+  'response_types_supported',
+  'response_modes_supported',
+  'grant_types_supported',
+  'code_challenge_methods_supported',
+  'client_id_metadata_document_supported',
+  'authorization_response_iss_parameter_supported',
+] as const
+
+/** The library's authorization-server document cut down to SERVED_FIELDS, with public clients as the only kind. */
+async function onlyWhatIsServed(answer: Response): Promise<Response> {
+  if (!answer.ok) return answer
+  let document: unknown
+  try {
+    document = await answer.clone().json()
+  }
+  catch {
+    return answer
+  }
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) return answer
+  const from = document as Record<string, unknown>
+  const served: Record<string, unknown> = {}
+  for (const name of SERVED_FIELDS) {
+    if (from[name] !== undefined) served[name] = from[name]
+  }
+  // Homeline's clients are public: they prove themselves with PKCE, not with a secret or a signed assertion.
+  served.token_endpoint_auth_methods_supported = ['none']
+  const headers = new Headers(answer.headers)
+  headers.delete('content-length')
+  return Response.json(served, { status: answer.status, headers })
 }

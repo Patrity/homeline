@@ -1,11 +1,12 @@
 import type { Core } from '../../../core/index'
-import { getAuth, replaceForwardedFor } from '../../utils/auth'
+import { getAuth, libraryHeaders } from '../../utils/auth'
 import { useCore } from '../../utils/core'
 import { errorBody, internalError } from '../../utils/respond'
 
 /**
  * better-auth's routes under /api/auth. The request is rebuilt against the configured base URL, with
- * X-Forwarded-For replaced by the client address the gate derived, so better-auth never sees a client's own value.
+ * X-Forwarded-For replaced by the client address the gate derived, so better-auth never sees a client's own value,
+ * and without a DPoP header (see libraryHeaders).
  * better-auth answers refusals itself and throws anything unexpected (`onAPIError.throw`), which becomes a bare 500
  * logged by name and code only: the error can quote a failed query's parameters.
  */
@@ -28,7 +29,7 @@ export default defineEventHandler(async (event) => {
     const body = method === 'GET' || method === 'HEAD' ? undefined : await readRawBody(event, false)
     const request = new Request(new URL(event.path, core.config.baseUrl), {
       method,
-      headers: replaceForwardedFor(new Headers(event.headers), event.context.clientAddress ?? null),
+      headers: libraryHeaders(new Headers(event.headers), event.context.clientAddress ?? null),
       body: body ? new Uint8Array(body) : undefined,
     })
     return await auth.handler(request)

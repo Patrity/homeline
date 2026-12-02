@@ -77,3 +77,51 @@ describe('metadataAnswer', () => {
     expect(seen[1]!.headers.has('cookie')).toBe(false)
   })
 })
+
+// The library's own document also advertises endpoints and methods Homeline keeps closed.
+describe('the authorization-server document', () => {
+  const library = {
+    issuer: `${BASE}/api/auth`,
+    authorization_endpoint: `${BASE}/api/auth/oauth2/authorize`,
+    token_endpoint: `${BASE}/api/auth/oauth2/token`,
+    jwks_uri: `${BASE}/api/auth/jwks`,
+    introspection_endpoint: `${BASE}/api/auth/oauth2/introspect`,
+    revocation_endpoint: `${BASE}/api/auth/oauth2/revoke`,
+    registration_endpoint: `${BASE}/api/auth/oauth2/register`,
+    dpop_signing_alg_values_supported: ['ES256'],
+    backchannel_logout_supported: true,
+    token_endpoint_auth_methods_supported: ['client_secret_basic', 'private_key_jwt', 'none'],
+    token_endpoint_auth_signing_alg_values_supported: ['ES256'],
+    something_a_later_version_adds: true,
+    scopes_supported: ['send'],
+  }
+  const server = { baseUrl: BASE, handler: async () => Response.json(library, { headers: { 'cache-control': 'public, max-age=15' } }) }
+  const ask = (path: string) => metadataAnswer({ method: 'GET', path, headers: new Headers(), client: null }, server)
+
+  it('keeps only the fields Homeline serves and says clients are public', async () => {
+    const answer = await ask('/.well-known/oauth-authorization-server/api/auth') as Response
+    expect(answer.status).toBe(200)
+    expect(answer.headers.get('content-type')).toContain('application/json')
+    expect(answer.headers.get('cache-control')).toBe('public, max-age=15')
+    expect(await answer.json()).toEqual({
+      issuer: library.issuer,
+      authorization_endpoint: library.authorization_endpoint,
+      token_endpoint: library.token_endpoint,
+      jwks_uri: library.jwks_uri,
+      token_endpoint_auth_methods_supported: ['none'],
+      scopes_supported: ['send'],
+    })
+  })
+
+  it('leaves the protected-resource document as the library gives it', async () => {
+    const answer = await ask('/.well-known/oauth-protected-resource/api/mcp') as Response
+    expect(await answer.json()).toEqual(library)
+  })
+
+  it('passes on an answer that is not a JSON object untouched', async () => {
+    const broken = { baseUrl: BASE, handler: async () => new Response('nope', { status: 500 }) }
+    const answer = await metadataAnswer({ method: 'GET', path: '/.well-known/oauth-authorization-server/api/auth', headers: new Headers(), client: null }, broken) as Response
+    expect(answer.status).toBe(500)
+    expect(await answer.text()).toBe('nope')
+  })
+})

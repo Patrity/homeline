@@ -102,6 +102,18 @@ export function replaceForwardedFor(headers: Headers, clientAddress: string | nu
 }
 
 /**
+ * The headers of a request handed to better-auth's routes: `replaceForwardedFor`, and no `DPoP` header. Homeline
+ * issues plain bearer tokens; with the header present the library would bind the token to the client's key and call
+ * it a DPoP token, which /api/mcp does not accept. Without it the library answers as a server that does not support
+ * proof-of-possession, which is what Homeline is.
+ */
+export function libraryHeaders(headers: Headers, clientAddress: string | null): Headers {
+  const copy = replaceForwardedFor(headers, clientAddress)
+  copy.delete('dpop')
+  return copy
+}
+
+/**
  * better-auth's log lines, without what it passes after the message (an error object, whose message and properties
  * can quote a query's parameters: a session token, a password hash) and with only the first line of the message.
  */

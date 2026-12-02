@@ -88,10 +88,25 @@ describe('OAuth at the gate and the metadata documents, through the server', asy
     expect(asm.client_id_metadata_document_supported).toBe(true)
     expect(asm.code_challenge_methods_supported).toEqual(['S256'])
     expect(asm.grant_types_supported).toEqual(['authorization_code', 'refresh_token'])
-    // The library always names its introspection and revocation endpoints in the document; they stay closed.
-    for (const name of ['introspection_endpoint', 'revocation_endpoint']) {
-      expect((await fetch(pathOf(asm[name] as string), form({ token: 'x' }))).status, name).toBe(404)
-    }
+    // The document names only what Homeline serves: no introspection, revocation or logout endpoint, no proof-of-possession
+    // (DPoP), and public clients only. A client that used anything else would fail, or lock its own address out.
+    expect(Object.keys(asm).sort()).toEqual([
+      'authorization_endpoint',
+      'authorization_response_iss_parameter_supported',
+      'client_id_metadata_document_supported',
+      'code_challenge_methods_supported',
+      'grant_types_supported',
+      'issuer',
+      'jwks_uri',
+      'response_modes_supported',
+      'response_types_supported',
+      'scopes_supported',
+      'token_endpoint',
+      'token_endpoint_auth_methods_supported',
+    ])
+    expect(asm.token_endpoint_auth_methods_supported).toEqual(['none'])
+    expect(asm.response_types_supported).toEqual(['code'])
+    expect(asm.scopes_supported).toEqual(['send', 'react', 'presence', 'read', 'events', 'offline_access'])
 
     // The keys the document names are served.
     const jwks = await fetch(pathOf(asm.jwks_uri as string))

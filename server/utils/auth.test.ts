@@ -8,7 +8,7 @@ import { listAudit } from '../../core/audit/audit'
 import * as schema from '../../core/db/schema'
 import { createTestCore } from '../../core/testing'
 import { totp } from '../testing/totp'
-import { createAuth, getAuth, ownerSession, replaceForwardedFor } from './auth'
+import { createAuth, getAuth, libraryHeaders, ownerSession, replaceForwardedFor } from './auth'
 import { logUnexpected } from './respond'
 
 const BASE_URL = 'http://127.0.0.1:4747'
@@ -235,6 +235,16 @@ describe('the auth instance', () => {
     expect(replaced.get('cookie')).toBe('a=b')
     expect(replaceForwardedFor(headers, null).has('x-forwarded-for')).toBe(false)
     expect(headers.get('x-forwarded-for')).toBe('198.51.100.1, 198.51.100.2')
+  })
+
+  // With a DPoP header the library would issue a key-bound token and call it a DPoP token; Homeline serves bearer tokens only.
+  it('hands the library no DPoP header, and still the derived client address only', () => {
+    const headers = new Headers({ 'dpop': 'a.proof.jwt', 'x-forwarded-for': '203.0.113.9', 'content-type': 'application/x-www-form-urlencoded' })
+    const handed = libraryHeaders(headers, '192.0.2.10')
+    expect(handed.has('dpop')).toBe(false)
+    expect(handed.get('x-forwarded-for')).toBe('192.0.2.10')
+    expect(handed.get('content-type')).toBe('application/x-www-form-urlencoded')
+    expect(headers.get('dpop')).toBe('a.proof.jwt')
   })
 
   // A cookie named __Host- is accepted by a browser only with Secure, Path=/ and no Domain: a sibling subdomain cannot set it.
