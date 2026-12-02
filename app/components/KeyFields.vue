@@ -1,8 +1,10 @@
 <script setup lang="ts">
 const form = defineModel<KeyForm>({ required: true })
-defineProps<{ disabled?: boolean }>()
+// `connection`: the form of an OAuth connection, which can never be set to anyone.
+const props = defineProps<{ disabled?: boolean; connection?: boolean }>()
 
 const both = computed(() => anyoneWithBoth(form.value))
+const what = computed(() => (props.connection ? 'connection' : 'key'))
 </script>
 
 <template>
@@ -12,12 +14,16 @@ const both = computed(() => anyoneWithBoth(form.value))
       <input v-model="form.permissions" type="checkbox" :value="p.name">
       <span><strong>{{ p.name }}</strong>: {{ p.text }}</span>
     </label>
-    <p v-if="form.permissions.length === 0" class="hint">A key with no permission can do nothing.</p>
+    <p v-if="form.permissions.length === 0" class="hint">A {{ what }} with no permission can do nothing.</p>
+    <p v-if="connection" class="hint">
+      A permission you add here takes effect only after the application connects again (the permissions it was given
+      travel with its access). One you remove stops at once.
+    </p>
   </fieldset>
 
   <fieldset class="stack" :disabled="disabled">
     <legend>Who it may talk to</legend>
-    <label class="check">
+    <label v-if="!connection" class="check">
       <input v-model="form.anyone" type="checkbox">
       <span>Anyone</span>
     </label>
@@ -55,12 +61,13 @@ const both = computed(() => anyoneWithBoth(form.value))
     <div class="field">
       <label for="prefix">Text prefix (optional)</label>
       <input id="prefix" v-model="form.prefix" type="text" maxlength="64" autocomplete="off">
-      <p class="hint">Put in front of every text this key sends, so you can tell where it came from.</p>
+      <p class="hint">Put in front of every text this {{ what }} sends, so you can tell where it came from.</p>
     </div>
     <div class="field">
       <label for="expires">Expires (optional, your local time)</label>
       <input id="expires" v-model="form.expires" type="datetime-local">
-      <p class="hint">Leave empty for a key that does not expire. You can revoke a key at any time.</p>
+      <p v-if="connection" class="hint">Leave empty for a connection that does not expire. You can disconnect it at any time.</p>
+      <p v-else class="hint">Leave empty for a key that does not expire. You can revoke a key at any time.</p>
     </div>
   </fieldset>
 </template>

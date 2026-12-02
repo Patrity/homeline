@@ -47,7 +47,13 @@ onMounted(load)
         </thead>
         <tbody>
           <tr v-for="c in callers" :key="c.id" :class="{ inactive: keyState(c) !== 'active' }">
-            <td><NuxtLink :to="`/keys/${encodeURIComponent(c.id)}`">{{ c.name }}</NuxtLink></td>
+            <td>
+              <NuxtLink :to="`/keys/${encodeURIComponent(c.id)}`">{{ c.name }}</NuxtLink>
+              <template v-if="c.kind === 'oauth'">
+                <span class="badge kind">connection</span>
+                <br><span class="hint">{{ c.client_host }}</span>
+              </template>
+            </td>
             <td>{{ c.permissions.length ? c.permissions.join(', ') : 'nothing' }}</td>
             <td>
               <span v-if="c.anyone" class="badge warn">anyone</span>
@@ -57,7 +63,7 @@ onMounted(load)
             <td class="num">{{ c.usage.messages_today }} / {{ c.limits.daily_cap }}<span v-if="c.usage.tapbacks_today"> ({{ c.usage.tapbacks_today }} tapbacks)</span></td>
             <td class="nowrap">{{ when(c.last_used_at) }}</td>
             <td>
-              {{ keyState(c) }}
+              {{ stateText(c) }}
               <span v-if="c.shares_events_with.length" class="badge warn" :title="`Also receive these events: ${c.shares_events_with.join(', ')}`">
                 ! shares events with {{ c.shares_events_with.join(', ') }}
               </span>
@@ -66,6 +72,9 @@ onMounted(load)
         </tbody>
       </table>
     </div>
+    <p v-if="callers?.some(c => c.kind === 'oauth')" class="hint">
+      A connection is an application you approved through its own sign-in (OAuth), shown with the address it came from.
+    </p>
     <p v-if="callers?.some(c => c.shares_events_with.length)" class="hint">
       "Shares events" means another key with the events permission can see the same chat, so both receive every
       inbound message in it.

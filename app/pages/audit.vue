@@ -19,6 +19,7 @@ const ACTIONS = [
   'reaction.add', 'reaction.remove', 'presence.typing', 'presence.read', 'request.limited', 'retention.prune',
   'owner.sign_in', 'owner.totp', 'owner.totp_start', 'owner.totp_enrol', 'owner.password_change', 'owner.sign_out', 'owner.create',
   'owner.reset', 'owner.callers_read', 'owner.audit_read', 'owner.status_read', 'passthrough',
+  'oauth.consent', 'oauth.deny', 'oauth.revoke',
 ]
 const PAGE = 50
 

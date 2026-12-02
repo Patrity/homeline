@@ -11,6 +11,7 @@ const loaded = ref(false)
 const confirmRevoke = ref(false)
 
 const revoked = computed(() => caller.value?.revoked_at != null)
+const connection = computed(() => caller.value?.kind === 'oauth')
 const state = computed(() => (caller.value ? keyState(caller.value) : 'active'))
 
 function show(c: CallerView) {
@@ -25,7 +26,7 @@ async function load() {
     const { callers } = await ownerCall<{ callers: CallerView[] }>('GET', '/callers')
     const found = callers.find(c => c.id === id.value)
     if (found) show(found)
-    else error.value = 'There is no key with this id.'
+    else error.value = 'There is no key or connection with this id.'
   }
   catch (e) {
     error.value = (e as Error).message
@@ -77,14 +78,18 @@ async function save() {
   }
 }
 
+/** Revokes a key, or disconnects a connection (which also ends the tokens the application holds). */
 async function revoke() {
   error.value = ''
   notice.value = ''
   busy.value = true
   try {
-    show((await ownerCall<{ caller: CallerView }>('POST', `/callers/${encodeURIComponent(id.value)}/revoke`)).caller)
+    const action = connection.value ? 'disconnect' : 'revoke'
+    show((await ownerCall<{ caller: CallerView }>('POST', `/callers/${encodeURIComponent(id.value)}/${action}`)).caller)
     confirmRevoke.value = false
-    notice.value = 'The key is revoked. Anything that uses it is refused from now on.'
+    notice.value = connection.value
+      ? 'The connection is ended. The application is refused from now on, and its tokens no longer work.'
+      : 'The key is revoked. Anything that uses it is refused from now on.'
   }
   catch (e) {
     error.value = (e as Error).message
@@ -104,8 +109,16 @@ async function revoke() {
     <template v-if="caller">
       <h1>{{ caller.name }}</h1>
       <dl class="facts">
+        <template v-if="connection">
+          <dt>Kind</dt>
+          <dd>connection (an application you approved)</dd>
+          <dt>Application</dt>
+          <dd>{{ caller.client_host }}</dd>
+          <dt>Application id</dt>
+          <dd class="mono">{{ caller.client_id }}</dd>
+        </template>
         <dt>State</dt>
-        <dd>{{ state === 'revoked' ? `revoked ${when(caller.revoked_at)}` : state === 'expired' ? `expired ${when(caller.expires_at)}` : 'active' }}</dd>
+        <dd>{{ state === 'revoked' ? `${stateText(caller)} ${when(caller.revoked_at)}` : state === 'expired' ? `expired ${when(caller.expires_at)}` : 'active' }}</dd>
         <dt>Created</dt>
         <dd>{{ when(caller.created_at) }}</dd>
         <dt>Last used</dt>
@@ -117,11 +130,22 @@ async function revoke() {
           <dd class="warning-text">{{ caller.shares_events_with.join(', ') }}: they receive the same inbound messages.</dd>
         </template>
       </dl>
-      <p v-if="revoked" class="hint">A revoked key cannot be changed or used again. Create a new key instead.</p>
-      <p v-else-if="state === 'expired'" class="hint">This key has expired and is refused. Set a later expiry, or remove it, and save to use it again.</p>
+      <template v-if="connection">
+        <p v-if="revoked" class="hint">
+          This connection is ended and cannot be changed here. The application can come back only by asking to connect
+          again from its side, which you then approve.
+        </p>
+        <p v-else-if="state === 'expired'" class="hint">
+          This connection has expired and is refused. Set a later expiry, or remove it, and save to use it again.
+        </p>
+      </template>
+      <template v-else>
+        <p v-if="revoked" class="hint">A revoked key cannot be changed or used again. Create a new key instead.</p>
+        <p v-else-if="state === 'expired'" class="hint">This key has expired and is refused. Set a later expiry, or remove it, and save to use it again.</p>
+      </template>
 
       <form class="stack" @submit.prevent="save">
-        <KeyFields v-model="form" :disabled="revoked" />
+        <KeyFields v-model="form" :disabled="revoked" :connection="connection" />
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <p v-if="notice" role="status">{{ notice }}</p>
         <div v-if="!revoked" class="actions">
@@ -130,7 +154,22 @@ async function revoke() {
         </div>
       </form>
 
-      <section v-if="!revoked" class="danger stack">
+      <section v-if="!revoked && connection" class="danger stack">
+        <h2>Disconnect</h2>
+        <p>
+          Disconnecting ends this connection at once: the application's tokens stop working and it is refused. It can
+          ask to connect again, and nothing is allowed until you approve that.
+        </p>
+        <div v-if="!confirmRevoke">
+          <button type="button" class="danger-button" @click="confirmRevoke = true">Disconnect</button>
+        </div>
+        <div v-else class="actions">
+          <span>Disconnect {{ caller.name }}?</span>
+          <button type="button" class="danger-button" :disabled="busy" @click="revoke">Yes, disconnect it</button>
+          <button type="button" class="secondary" @click="confirmRevoke = false">Cancel</button>
+        </div>
+      </section>
+      <section v-else-if="!revoked" class="danger stack">
         <h2>Revoke</h2>
         <p>Revoking ends this key for good. Anything that uses it is refused at once.</p>
         <div v-if="!confirmRevoke">

@@ -44,6 +44,9 @@ function makeAuthClient() {
     baseURL: window.location.origin,
     basePath: '/api/auth',
     plugins: [twoFactorClient()],
+    // The default plugin follows a `{ redirect, url }` answer by itself (the sign-in steps of an OAuth authorization
+    // answer one); the pages navigate on their own, once.
+    disableDefaultFetchPlugins: true,
     // The session hook is never used ("who am I" is GET /api/owner/me); this keeps it from refetching if it ever is.
     sessionOptions: { refetchOnWindowFocus: false },
     fetchOptions: {
@@ -103,10 +106,11 @@ function errorOf(body: unknown): { code: string | null; message: string | null }
 /**
  * One request to the owner's API: JSON in and out, same origin. A refusal is thrown as an OwnerError with the
  * server's message. A 401 clears what the page knows and goes to sign-in, once; nothing is retried. (The server neither
- * counts nor expires a stale cookie: signing in again replaces it.) A 403 totp_required goes to the setup page; a 503 web_app_disabled
+ * counts nor expires a stale cookie: signing in again replaces it.) `opts.signIn` is the sign-in page to go to instead
+ * of /login (the consent page sends the owner to the OAuth sign-in page, with its query). A 403 totp_required goes to the setup page; a 503 web_app_disabled
  * marks the web app as off, and the layout says so.
  */
-export async function ownerCall<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<T> {
+export async function ownerCall<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown, opts: { signIn?: string } = {}): Promise<T> {
   const state = useOwnerState()
   let response: Response
   try {
@@ -127,7 +131,7 @@ export async function ownerCall<T>(method: 'GET' | 'POST' | 'PATCH', path: strin
     state.me.value = null
     if (!leaving) {
       leaving = true
-      await navigateTo('/login')
+      await navigateTo(opts.signIn ?? '/login')
     }
     throw new OwnerError('Sign in again.', 401, code)
   }

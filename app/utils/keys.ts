@@ -1,8 +1,11 @@
-/** A key as `GET /api/owner/callers` answers it. */
+/** A key or an OAuth connection, as `GET /api/owner/callers` answers it. */
 export interface CallerView {
   id: string
   name: string
   kind: 'key' | 'oauth'
+  /** For a connection, the client's id (the URL of its metadata document) and that URL's host; null for a key. */
+  client_id: string | null
+  client_host: string | null
   permissions: string[]
   anyone: boolean
   recipients: string[]
@@ -37,6 +40,11 @@ export interface KeyForm {
   maxLength: number
   prefix: string
   expires: string
+}
+
+/** Whether a permission lets a caller read messages (read, events). */
+export function isReading(permission: string): boolean {
+  return READING.has(permission)
 }
 
 export function emptyKeyForm(): KeyForm {
@@ -98,6 +106,12 @@ export function keyState(c: Pick<CallerView, 'revoked_at' | 'expires_at'>): 'rev
   if (c.revoked_at) return 'revoked'
   if (c.expires_at && new Date(c.expires_at).getTime() <= Date.now()) return 'expired'
   return 'active'
+}
+
+/** The state as words: a revoked connection is "disconnected". */
+export function stateText(c: Pick<CallerView, 'kind' | 'revoked_at' | 'expires_at'>): string {
+  const state = keyState(c)
+  return state === 'revoked' && c.kind === 'oauth' ? 'disconnected' : state
 }
 
 /** A time for people: the browser's locale and zone, or a dash. */

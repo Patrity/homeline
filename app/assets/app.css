@@ -168,3 +168,10 @@ tr.text-row td { background: var(--panel); }
 .codes { display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr)); gap: 4px 16px; padding: 12px 16px; margin: 0; list-style: none; background: var(--panel); border-radius: 8px; user-select: all; }
 .table-wrap + .hint, .table-wrap + .actions { margin-top: 8px; }
 .table-wrap table { min-width: 44rem; }
+
+/* The consent page: the client's host is what the owner should trust, so it leads, large and plain. */
+.client-host { font-size: 1.6rem; font-weight: 700; line-height: 1.25; margin: 4px 0 8px; overflow-wrap: anywhere; }
+.client-claim { overflow-wrap: anywhere; }
+.badge.kind { background: var(--panel); color: var(--fg); border: 1px solid var(--line); }
+.consent .hint.claim { margin-bottom: 12px; }
+.consent .stack > * + .hint { margin-top: 8px; }

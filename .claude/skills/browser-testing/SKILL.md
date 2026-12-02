@@ -1,6 +1,6 @@
 ---
 name: browser-testing
-description: Use when you need to check Homeline's owner pages (sign-in, TOTP setup, keys, audit, status, account) in a real browser, against the dev server or the built server, with the fake backend.
+description: Use when you need to check Homeline's owner pages (sign-in, TOTP setup, keys, audit, status, account, and the OAuth sign-in and consent pages) in a real browser, against the dev server or the built server, with the fake backend.
 ---
 
 # Checking the owner pages in a browser
@@ -86,7 +86,36 @@ To see which origins a page contacted, `goto` it and run `playwright-cli eval "J
 11. Every page at 375 px (including the setup page) and in dark mode. No console errors. No request to any other origin.
 12. With `curl`: the three headers on `/` (`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`); an owner route with the session cookie and `Origin: https://evil.example` answers 403 `bad_origin`; `POST /api/auth/sign-up/email` answers 404.
 
-## 5. Gotchas
+## 5. The OAuth sign-in and consent pages
+
+`/oauth/login` and `/oauth/consent` are reached only from an authorization request, never from the header. To exercise them, run the **built server** as above with OAuth on for one local client, and supply that client's metadata document without the network (the fake backend only):
+
+```bash
+export HOMELINE_OAUTH_CLIENTS=https://client.example.com/metadata.json
+export HOMELINE_TEST_CLIENT_METADATA='[{"client_id":"https://client.example.com/metadata.json","client_name":"Example client","redirect_uris":["http://127.0.0.1:47999/callback"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}]'
+```
+
+The base URL may be plain `http:` only on a loopback host. Enrol TOTP for the seed owner first (section 4, step 3); an owner without it is stopped at the password step.
+
+Play the client with a throwaway script in the scratch directory (not in the repository). It needs three things, the way `server/testing/oauth-connection.ts` does them:
+
+1. **Print an authorize URL** with a fresh PKCE verifier and state (keep both in a file): `<base>/api/auth/oauth2/authorize?response_type=code&client_id=…&redirect_uri=…&scope=send read offline_access&state=…&resource=<base>/api/mcp&code_challenge=…&code_challenge_method=S256`. Open it with `playwright-cli goto`.
+2. **Exchange a code**: `POST <base>/api/auth/oauth2/token`, form-encoded, `grant_type=authorization_code`, the code, the verifier, the same `redirect_uri`, `client_id` and `resource`.
+3. **Call a tool**: `POST <base>/api/mcp` with `Authorization: Bearer <access token>`, `Accept: application/json, text/event-stream` and a JSON-RPC `tools/call` for `whoami`. A refresh is the token route with `grant_type=refresh_token`.
+
+What to look at: no session → `/oauth/login`, password and code → `/oauth/consent`; a first connection has only `send` ticked and no recipients; Allow and Deny send the browser to the client's redirect (with `code` and `state`, or with `error=access_denied`); a second authorization while signed in goes straight to the consent page and says "already connected"; ticking `read` with `send` shows the warning; Disconnect on the connection's page makes the token 401 and the next consent page says "disconnected"; Audit filters by `oauth.consent`, `oauth.deny` and `oauth.revoke`.
+
+Gotchas:
+
+- **Nothing listens at the redirect, so the browser shows Chromium's error page, and `location.href` then reads `chrome-error://chromewebdata/`**, not the callback. Run a tiny loopback listener on the redirect's port that appends each request's URL to a file, and read the code from there. Chromium also asks it for `/favicon.ico`, and an error page left open reloads itself once the port answers, so take the last line that holds `/callback`.
+- **A sign-in link to test "already signed in"**: `curl -s -o /dev/null -w '%{redirect_url}' -H 'accept: text/html' '<authorize URL>'` gives the `/oauth/login?…` address without a session. Opened in the signed-in browser, the page goes straight on to the consent page.
+- **A second, signed-out browser** is `playwright-cli -s=anon open <url>`; use it to check that `/oauth/consent` without a session lands on `/oauth/login` with the same query.
+- **An expired or tampered link**: change `state` in a sign-in URL (refused at the password step) or `exp` (the page says so at once); change `scope` in a consent URL (describe refuses it).
+- **A reconnect in the same second as a disconnect** gets a token that is refused (it fails closed); wait a second between the two.
+- **The `disconnected` answer** comes only from a disconnect during the approval itself. To see how the page shows it, answer the consent route with `page.route` in `run-code`: `async page => { await page.route('**/api/owner/oauth/consent', r => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: { code: 'disconnected', message: 'x' } }) })) }`.
+- **The library limits sign-in attempts per address too**, so a page full of wrong passwords on `/oauth/login` shows "Too many attempts. Try again in N seconds."
+
+## 6. Gotchas
 
 - **Sign-in is limited to 5 attempts a minute** per address on each of the sign-in, code and change-password routes. After a few wrong tries, wait 60 seconds. Restarting the server clears it.
 - **A TOTP code can be used more than once** within its 30-second step (and the step either side of it): the library does not remember used codes. A backup code works once.
@@ -100,6 +129,6 @@ To see which origins a page contacted, `goto` it and run `playwright-cli eval "J
 - **Stopping `pnpm dev` with `pkill -f "nuxt dev"` can leave a child `nuxt.mjs dev` listening.** Check `lsof -iTCP:<port> -sTCP:LISTEN` and kill what is left.
 - **Keep the pseudo-terminal's carriage returns out** of passwords you capture from `owner create` (see above).
 
-## 6. Clean up
+## 7. Clean up
 
 Close the browser (`playwright-cli close`), stop the server (and check nothing still listens on the port), and delete the throwaway data directory, the scratch directory's `.playwright-cli/`, and any keys, secrets, backup codes and screenshots you saved there. Never add screenshots or the data directory to the repository.
