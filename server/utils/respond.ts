@@ -30,17 +30,16 @@ export function internalError(event: H3Event, err: unknown): ErrorBody {
 
 /**
  * An authenticated API route. The gate has already checked the key; this refuses a request that somehow
- * arrived without a caller, waits for the core, and turns anything unexpected into a bare 500. `challenge`, when
- * given, is the WWW-Authenticate value of that refusal, read from the core when it is available.
+ * arrived without a caller, waits for the core, and turns anything unexpected into a bare 500. (The /api/mcp
+ * routes, which also take an access token, use defineMcpHandler in server/mcp/bearer.ts.)
  */
-export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>, options: { challenge?(core: Core): string } = {}) {
+export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>) {
   return defineEventHandler(async (event): Promise<T | ErrorBody> => {
     try {
       const caller = event.context.caller
       if (!caller) {
-        const core = options.challenge ? await useCore().catch(() => null) : null
         setResponseStatus(event, 401)
-        setResponseHeader(event, 'www-authenticate', core && options.challenge ? options.challenge(core) : 'Bearer')
+        setResponseHeader(event, 'www-authenticate', 'Bearer')
         return errorBody('unauthenticated', 'An Authorization header with a Bearer key is required.')
       }
       let core: Core
@@ -190,12 +189,16 @@ export async function readJsonObject(event: H3Event): Promise<{ ok: true; value:
  * The caller as stored now, or null when it is gone, revoked or expired. A route that has awaited anything since
  * authentication (reading a body) calls this before handing the caller to a core function that trusts it. A refusal
  * is audited here, since the core function never runs.
+ *
+ * Its permissions are those stored now that `caller` also held: a caller can be narrower than its record (an access
+ * token grants only the record's permissions that are among its scopes), and reloading may take a permission away but
+ * never gives one back.
  */
 export function freshCaller(core: Core, caller: Caller, action: AuditInput['action'], clientAddress: string | null): Caller | null {
   const fresh = getCaller(core, caller.id)
   const usable = fresh !== null && fresh.id === caller.id && fresh.revokedAt === null
     && (fresh.expiresAt === null || fresh.expiresAt.getTime() > core.clock().getTime())
-  if (usable) return fresh
+  if (usable) return { ...fresh, permissions: new Set([...fresh.permissions].filter(p => caller.permissions.has(p))) }
   recordAudit(core, { actor: actorOf(caller), action, result: 'refused', reason: 'permission_denied', clientAddress })
   return null
 }

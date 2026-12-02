@@ -111,3 +111,6 @@ export function createFailureLimiter(clock: Clock): FailureLimiter {
     },
   }
 }
+
+/** The one failure limiter for the process: the gate counts bad keys on it, and /api/mcp counts bad access tokens on it. */
+export const failureLimiter = createFailureLimiter(() => new Date())

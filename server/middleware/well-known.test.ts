@@ -181,12 +181,13 @@ describe('OAuth at the gate and the metadata documents, through the server', asy
     expect(statuses).toContain(429)
   })
 
-  // Until the route verifies access tokens, a bearer that is not a key is refused there with the challenge.
+  // A bearer that is not a key is verified as an access token by the route; one that fails is refused with the
+  // challenge, saying the token is invalid.
   it('refuses a bearer that is not a key on /api/mcp with the challenge, for every method', async () => {
     for (const method of ['POST', 'GET', 'DELETE']) {
       const res = await fetch('/api/mcp', { method, headers: { 'authorization': `Bearer ${NOT_A_KEY}`, 'content-type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) })
       expect(res.status, method).toBe(401)
-      expect(res.headers.get('www-authenticate'), method).toBe(CHALLENGE)
+      expect(res.headers.get('www-authenticate'), method).toBe(`Bearer error="invalid_token", resource_metadata="${RESOURCE_METADATA}"`)
       expect(await res.json()).toMatchObject({ error: { code: 'unauthenticated' } })
     }
     for (const method of ['GET', 'DELETE']) {

@@ -1,3 +1,7 @@
+import { actorOf, recordAudit } from '../../core/audit/audit'
+import type { Core } from '../../core/index'
+import type { Caller } from '../../core/types'
+
 export const REQUESTS_PER_MINUTE = 120
 export const MAX_OPEN_WAITS = 2
 const WINDOW_MS = 60_000
@@ -61,3 +65,8 @@ export function createRequestLimiter(opts: { perMinute?: number; maxWaits?: numb
 
 /** The one limiter for the process: the gate counts requests on it and the events route holds long-polls on it. */
 export const requestLimiter = createRequestLimiter()
+
+/** The audit entry for the first request of a window that a caller's request limit refused. */
+export function recordRequestLimited(core: Core, caller: Caller, clientAddress: string | null): void {
+  recordAudit(core, { actor: actorOf(caller), action: 'request.limited', result: 'refused', reason: 'too_many_requests', clientAddress })
+}

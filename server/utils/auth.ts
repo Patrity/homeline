@@ -581,12 +581,46 @@ export async function verifyAccessToken(core: Core, token: string): Promise<{ cl
   return { clientId: azp, scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [] }
 }
 
+/** The variable the test seam below reads. */
+export const TEST_CLIENT_METADATA_VARIABLE = 'HOMELINE_TEST_CLIENT_METADATA'
+
+/**
+ * A test seam for the server tests, which run the built server and so cannot hand it a fetch function: with the fake
+ * backend only, HOMELINE_TEST_CLIENT_METADATA may hold a JSON array of client metadata documents, and a document is
+ * then served from it, by its `client_id`, in place of fetching it over the network. Anything else asked for fails as
+ * an unreachable address would, so the server still never reaches the network for a document.
+ *
+ * It cannot change a real deployment: with the BlueBubbles backend the variable is never read, and a server with the
+ * fake backend sends no message to anyone. Only the operator sets the environment, and a document served this way
+ * still passes the client list and the library's own validation like a fetched one. Undefined when it does not apply.
+ */
+export function testClientMetadataFetch(core: Core, env: Record<string, string | undefined> = process.env): ClientMetadataResourceFetch | undefined {
+  if (core.config.backend !== 'fake') return undefined
+  const raw = env[TEST_CLIENT_METADATA_VARIABLE]
+  if (raw === undefined || raw === '') return undefined
+  const parsed: unknown = JSON.parse(raw)
+  if (!Array.isArray(parsed)) throw new Error(`${TEST_CLIENT_METADATA_VARIABLE} must be a JSON array of client metadata documents`)
+  const documents = new Map<string, unknown>()
+  for (const document of parsed) {
+    const id = (document as { client_id?: unknown } | null)?.client_id
+    if (typeof id !== 'string') throw new Error(`each document in ${TEST_CLIENT_METADATA_VARIABLE} needs a client_id`)
+    documents.set(id, document)
+  }
+  return async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+    const document = documents.get(url)
+    if (document === undefined) throw new TypeError('fetch failed')
+    return new Response(JSON.stringify(document), { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'max-age=300' } })
+  }
+}
+
 /** The one auth instance for this core (so, for the process), or null when the web app is not configured. */
 export function getAuth(core: Core): Auth | null {
   if (!webAppEnabled(core.config)) return null
   let auth = instances.get(core)
   if (!auth) {
-    auth = createAuth(core)
+    const fetchClientMetadata = testClientMetadataFetch(core)
+    auth = createAuth(core, fetchClientMetadata ? { fetchClientMetadata } : {})
     instances.set(core, auth)
   }
   return auth

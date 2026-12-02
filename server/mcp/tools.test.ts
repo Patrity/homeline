@@ -201,6 +201,16 @@ describe('react', () => {
     expect(await react(core, make('poster', ['send']), { message_id: inboundMessageId(m.guid), tapback: 'like' }, ctx)).toMatchObject({ ok: false, code: 'permission_denied' })
     expect(fake.tapbacks).toEqual([])
   })
+  // A caller narrower than its stored record (an access token whose scopes leave out `react`) stays narrow when the
+  // tool reloads the record: the reload may take a permission away, never give one back.
+  it('refuses a caller whose permissions were narrowed below its record, and sends no tapback', async () => {
+    const { core, fake, ctx, make, inbound } = setup()
+    const record = make('reactor', ['react', 'send'])
+    const narrowed: Caller = { ...record, permissions: new Set(['send']) }
+    const m = inbound('hello')
+    expect(await react(core, narrowed, { message_id: inboundMessageId(m.guid), tapback: 'like' }, ctx)).toMatchObject({ ok: false, code: 'permission_denied' })
+    expect(fake.tapbacks).toEqual([])
+  })
   it('refuses a message in a chat off the list as not found, as the REST route does, and sends no tapback', async () => {
     const { core, fake, ctx, make, inbound } = setup()
     const m = inbound('hello', stranger.address)

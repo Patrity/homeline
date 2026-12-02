@@ -1,13 +1,12 @@
-import { actorOf, recordAudit } from '../../core/audit/audit'
 import { authenticateKey } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import type { Caller } from '../../core/types'
 import { getAuth, oauthResourceMetadata, ownerSession, replaceForwardedFor } from '../utils/auth'
 import { clientAddress } from '../utils/client-address'
 import { useCore } from '../utils/core'
-import { createFailureLimiter } from '../utils/failures'
+import { failureLimiter } from '../utils/failures'
 import { gateWithSession, GateUnavailable, isApiBound, type OwnerSession, type WebApp } from '../utils/gate'
-import { requestLimiter } from '../utils/requests'
+import { recordRequestLimited, requestLimiter } from '../utils/requests'
 import { internalError, logUnexpected } from '../utils/respond'
 
 declare module 'h3' {
@@ -25,8 +24,6 @@ declare module 'h3' {
     bearer?: string
   }
 }
-
-const failures = createFailureLimiter(() => new Date())
 
 /**
  * The web app as the gate needs it, or null when it is off. The session cookie's name is read from the auth
@@ -75,11 +72,11 @@ export default defineEventHandler(async (event) => {
         return ownerSession(core, replaceForwardedFor(event.headers, client))
       },
       oauth: resourceMetadata === null ? null : { resourceMetadata },
-      failures,
+      failures: failureLimiter,
       requests: requestLimiter,
       now: Date.now(),
       onLimited(caller) {
-        if (core) recordAudit(core, { actor: actorOf(caller), action: 'request.limited', result: 'refused', reason: 'too_many_requests', clientAddress: client })
+        if (core) recordRequestLimited(core, caller, client)
       },
       onError: err => logUnexpected(event, err),
     })

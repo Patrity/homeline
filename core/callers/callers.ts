@@ -265,6 +265,22 @@ export function getCallerByName(core: Core, name: string): Caller | null {
   return load(core, eq(callers.name, name))
 }
 
+/**
+ * The OAuth connection for a client id, or null when there is none. Only a caller of kind `oauth` is a connection.
+ * Revoked and expired records are returned as stored: the caller decides what they mean.
+ */
+export function getCallerByOAuthClient(core: Core, clientId: string): Caller | null {
+  const caller = load(core, eq(callers.oauthClientId, clientId))
+  return caller !== null && caller.kind === 'oauth' ? caller : null
+}
+
+/** Records that a caller was just used, as a key's authentication does; returns the time recorded. */
+export function markCallerUsed(core: Core, id: string): Date {
+  const now = core.clock()
+  core.db.update(callers).set({ lastUsedAt: now.getTime() }).where(eq(callers.id, id)).run()
+  return now
+}
+
 export function listCallers(core: Core): Caller[] {
   return core.db.select({ id: callers.id }).from(callers).orderBy(callers.createdAt, callers.id).all()
     .map(r => load(core, eq(callers.id, r.id))!)

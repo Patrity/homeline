@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { Socket } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Core } from '../../core/index'
 import { createTestCore } from '../../core/testing'
 import { totp } from '../testing/totp'
-import { createAuth, getAuth, oauthResource, verifyAccessToken } from './auth'
+import { createAuth, getAuth, oauthResource, TEST_CLIENT_METADATA_VARIABLE, testClientMetadataFetch, verifyAccessToken } from './auth'
 
 const BASE_URL = 'http://127.0.0.1:4747'
 const RESOURCE = `${BASE_URL}/api/mcp`
@@ -806,5 +807,40 @@ describe('with OAuth off', () => {
     }
     expect(oauthResource(core)).toBeNull()
     expect(await verifyAccessToken(core, 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.')).toBeNull()
+  })
+})
+
+// The server tests run the built server, which cannot be handed a fetch function; this seam gives it the documents.
+describe('the test seam for metadata documents', () => {
+  const env = { [TEST_CLIENT_METADATA_VARIABLE]: JSON.stringify([METADATA_DOCUMENT]) }
+
+  it('is never read with the BlueBubbles backend', () => {
+    const real = { config: { backend: 'bluebubbles' } } as Core
+    expect(testClientMetadataFetch(real, env)).toBeUndefined()
+  })
+
+  it('is off with the fake backend unless the variable is set', () => {
+    expect(testClientMetadataFetch(oauthCore(), {})).toBeUndefined()
+    expect(testClientMetadataFetch(oauthCore(), { [TEST_CLIENT_METADATA_VARIABLE]: '' })).toBeUndefined()
+  })
+
+  it('serves a listed document by its client id and fails for anything else, without the network', async () => {
+    const fetch = testClientMetadataFetch(oauthCore(), env)!
+    const served = await fetch(CLIENT)
+    expect(served.status).toBe(200)
+    expect(await served.json()).toEqual(METADATA_DOCUMENT)
+    await expect(Promise.resolve(fetch('https://other.example.com/metadata.json'))).rejects.toThrow('fetch failed')
+  })
+
+  it('lets the library resolve the client from it, so an authorization reaches the login page', async () => {
+    const core = oauthCore()
+    const auth = createAuth(core, { fetchClientMetadata: testClientMetadataFetch(core, env)! })
+    const authorized = await auth.handler(get(authorizePath({ challenge: pkce().challenge }), { address: '192.0.2.150' }))
+    expect(await destination(authorized)).toMatch(/^\/oauth\/login\?/)
+  })
+
+  it('refuses a variable that is not a list of documents with client ids', () => {
+    expect(() => testClientMetadataFetch(oauthCore(), { [TEST_CLIENT_METADATA_VARIABLE]: '{}' })).toThrow(TEST_CLIENT_METADATA_VARIABLE)
+    expect(() => testClientMetadataFetch(oauthCore(), { [TEST_CLIENT_METADATA_VARIABLE]: '[{}]' })).toThrow(TEST_CLIENT_METADATA_VARIABLE)
   })
 })

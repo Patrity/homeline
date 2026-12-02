@@ -1,8 +1,8 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server'
+import { defineMcpHandler } from '../mcp/bearer'
 import { createMcpServer } from '../mcp/server'
-import { mcpChallenge } from '../utils/auth'
 import { requestLimiter } from '../utils/requests'
-import { defineApiHandler, logUnexpected } from '../utils/respond'
+import { logUnexpected } from '../utils/respond'
 
 /** The headers the transport reads. The key and any cookie stay out of the SDK. */
 const FORWARDED_HEADERS = ['accept', 'content-type', 'mcp-protocol-version']
@@ -14,11 +14,10 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 
 /**
  * MCP over Streamable HTTP, stateless, with JSON answers: no session, no event stream. Each request gets its own
- * server and transport for the caller the gate authenticated, and both are closed once the answer is ready. A request
- * with no caller (no key, or a bearer the gate passed on as an access token, not verified here yet) is refused 401 with
- * the challenge that names the resource's metadata when OAuth is on.
+ * server and transport for the caller: the key's, or the connection an access token acts as (see defineMcpHandler).
+ * Both are closed once the answer is ready.
  */
-export default defineApiHandler(async (event, caller, core) => {
+export default defineMcpHandler(async (event, caller, core) => {
   // The gate has capped the size and required JSON. The body is read here so a batch can be refused: one HTTP request
   // is one call, as the request limit counts it.
   const raw = await readRawBody(event, 'utf8')
@@ -65,4 +64,4 @@ export default defineApiHandler(async (event, caller, core) => {
     await transport.close().catch(() => {})
     await server.close().catch(() => {})
   }
-}, { challenge: mcpChallenge })
+})

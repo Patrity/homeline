@@ -897,5 +897,8 @@ describe('OAuth for MCP clients', () => {
   it('builds the challenge from the resource metadata URL', () => {
     expect(bearerChallenge(null)).toBe('Bearer')
     expect(bearerChallenge(OAUTH.resourceMetadata)).toBe(CHALLENGE)
+    // A refused access token: the error first, then where to find the resource's metadata (RFC 6750 section 3).
+    expect(bearerChallenge(OAUTH.resourceMetadata, { invalidToken: true })).toBe(`Bearer error="invalid_token", resource_metadata="${OAUTH.resourceMetadata}"`)
+    expect(bearerChallenge(null, { invalidToken: true })).toBe('Bearer error="invalid_token"')
   })
 })

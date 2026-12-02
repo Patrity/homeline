@@ -1,0 +1,125 @@
+import type { H3Event } from 'h3'
+import { getCallerByOAuthClient, markCallerUsed } from '../../core/callers/callers'
+import type { Core } from '../../core/index'
+import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission } from '../../core/types'
+import { mcpChallenge, oauthResourceMetadata, verifyAccessToken } from '../utils/auth'
+import { useCore } from '../utils/core'
+import { failureLimiter } from '../utils/failures'
+import { bearerChallenge, jsonBodyRefusal, lockoutRefusal, requestLimitRefusal, UNKNOWN_CLIENT, type GateOutcome } from '../utils/gate'
+import { recordRequestLimited, requestLimiter } from '../utils/requests'
+import { errorBody, internalError } from '../utils/respond'
+
+const PERMISSIONS: readonly Permission[] = [...SENDING_PERMISSIONS, ...READING_PERMISSIONS]
+
+export type TokenRefusal = 'invalid_token' | 'no_connection' | 'revoked' | 'expired'
+
+/**
+ * The caller an access token acts as. The token proves only which client it was issued to and which scopes it
+ * carries; Homeline's record for that client is the authority, read afresh on every call:
+ * - a token that fails verification is refused before any caller is looked up;
+ * - the client must have a connection (a caller of kind `oauth` for its client id) that is neither revoked nor expired;
+ * - the permissions are the record's that are also among the token's scopes (`offline_access` is not a permission);
+ *   everything else (name, recipients, limits, prefix, expiry) is the record's.
+ * A caller that is returned is marked as used, as a key's authentication marks it.
+ */
+export async function callerForToken(
+  core: Core,
+  token: string,
+  deps: { verify: typeof verifyAccessToken },
+): Promise<{ ok: true; caller: Caller } | { ok: false; reason: TokenRefusal }> {
+  const verified = await deps.verify(core, token)
+  if (verified === null) return { ok: false, reason: 'invalid_token' }
+  const record = getCallerByOAuthClient(core, verified.clientId)
+  if (record === null) return { ok: false, reason: 'no_connection' }
+  if (record.revokedAt !== null) return { ok: false, reason: 'revoked' }
+  if (record.expiresAt !== null && record.expiresAt.getTime() <= core.clock().getTime()) return { ok: false, reason: 'expired' }
+  const scopes = new Set(verified.scopes)
+  const permissions = new Set(PERMISSIONS.filter(p => record.permissions.has(p) && scopes.has(p)))
+  return { ok: true, caller: { ...record, permissions, lastUsedAt: markCallerUsed(core, record.id) } }
+}
+
+type Refusal = { status: number; headers: Record<string, string>; body: ReturnType<typeof errorBody> }
+
+function refusal(outcome: Extract<GateOutcome, { action: 'reject' }>): Refusal {
+  return { status: outcome.status, headers: outcome.headers ?? {}, body: errorBody(outcome.code, outcome.message) }
+}
+
+/**
+ * What the gate does for a key, done here for an access token, whose verification is asynchronous. In order: the
+ * address is not locked out (the gate checked it before passing the token on; checked again so that requests already
+ * in flight cannot add guesses); the token names a usable connection, or the request is a failed credential for the
+ * address, answered 401 alike whatever the reason; the caller's request limit; for POST, the JSON rule.
+ */
+async function acceptAccessToken(event: H3Event, core: Core, token: string): Promise<{ ok: true; caller: Caller } | { ok: false; refusal: Refusal }> {
+  const client = event.context.clientAddress ?? null
+  const locked = lockoutRefusal(failureLimiter, client)
+  if (locked?.action === 'reject') return { ok: false, refusal: refusal(locked) }
+
+  const found = await callerForToken(core, token, { verify: verifyAccessToken })
+  if (!found.ok) {
+    failureLimiter.fail(client ?? UNKNOWN_CLIENT)
+    return {
+      ok: false,
+      refusal: {
+        status: 401,
+        headers: { 'www-authenticate': bearerChallenge(oauthResourceMetadata(core), { invalidToken: true }) },
+        body: errorBody('unauthenticated', 'The access token is not valid.'),
+      },
+    }
+  }
+
+  const limited = requestLimitRefusal(found.caller, {
+    requests: requestLimiter,
+    now: Date.now(),
+    onLimited: caller => recordRequestLimited(core, caller, client),
+  })
+  if (limited?.action === 'reject') return { ok: false, refusal: refusal(limited) }
+
+  const notJson = jsonBodyRefusal(event.method, event.headers)
+  if (notJson?.action === 'reject') return { ok: false, refusal: refusal(notJson) }
+
+  return { ok: true, caller: found.caller }
+}
+
+/**
+ * An /api/mcp route. A request reaches it from the gate with a key's caller, or, with OAuth on, with a bearer that is
+ * not a key (`event.context.bearer`), which is verified here as an access token and becomes a caller exactly as a key
+ * would: from then on the route, the tools, the long-poll slots and the audit entries cannot tell them apart. As
+ * defineApiHandler does for the other routes, it waits for the core and turns anything unexpected into a bare 500.
+ */
+export function defineMcpHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>) {
+  return defineEventHandler(async (event): Promise<T | ReturnType<typeof errorBody>> => {
+    try {
+      const core = await useCore().catch(() => null)
+      let caller = event.context.caller
+      if (caller === undefined) {
+        const token = event.context.bearer
+        if (token === undefined) {
+          // The gate answers a request with no credential itself; this is only a guard.
+          const oauth = core !== null && oauthResourceMetadata(core) !== null
+          setResponseStatus(event, 401)
+          setResponseHeader(event, 'www-authenticate', core === null ? 'Bearer' : mcpChallenge(core))
+          return errorBody('unauthenticated', `An Authorization header with a Bearer key${oauth ? ' or access token' : ''} is required.`)
+        }
+        if (core !== null) {
+          const accepted = await acceptAccessToken(event, core, token)
+          if (!accepted.ok) {
+            setResponseStatus(event, accepted.refusal.status)
+            setResponseHeaders(event, accepted.refusal.headers)
+            return accepted.refusal.body
+          }
+          caller = accepted.caller
+          event.context.caller = caller
+        }
+      }
+      if (core === null || caller === undefined) {
+        setResponseStatus(event, 503)
+        return errorBody('unavailable', 'Homeline is not available.')
+      }
+      return await handler(event, caller, core)
+    }
+    catch (err) {
+      return internalError(event, err)
+    }
+  })
+}

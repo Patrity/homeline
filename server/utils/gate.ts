@@ -89,7 +89,6 @@ const CHAT_POST_PATH = /^\/api\/v1\/chats\/[^/]+\/(?:typing|read)$/
 const REACTIONS_PATH = /^\/api\/v1\/messages\/[^/]+\/reactions$/
 const REACTION_PATH = /^\/api\/v1\/messages\/[^/]+\/reactions\/[^/]+$/
 const BEARER = /^bearer\s+(\S+)$/i
-const UNKNOWN_CLIENT = 'unknown'
 
 function reject(status: number, code: string, message: string, headers?: Record<string, string>): GateOutcome {
   return { action: 'reject', status, code, message, ...(headers ? { headers } : {}) }
@@ -155,9 +154,44 @@ export function isListedWebAppRoute(method: string, path: string, oauth = false)
     || (oauth && OAUTH_ROUTES.some(r => r.method === m && r.path === path))
 }
 
-/** The WWW-Authenticate value of a 401 on /api/mcp: with OAuth on it names the protected-resource metadata (RFC 9728 section 5.1). */
-export function bearerChallenge(resourceMetadata: string | null): string {
-  return resourceMetadata === null ? 'Bearer' : `Bearer resource_metadata="${resourceMetadata}"`
+/**
+ * The WWW-Authenticate value of a 401 on /api/mcp: with OAuth on it names the protected-resource metadata (RFC 9728
+ * section 5.1). `invalidToken` adds `error="invalid_token"` (RFC 6750 section 3.1), for an access token that was refused.
+ */
+export function bearerChallenge(resourceMetadata: string | null, opts: { invalidToken?: boolean } = {}): string {
+  const params = [
+    ...(opts.invalidToken ? ['error="invalid_token"'] : []),
+    ...(resourceMetadata === null ? [] : [`resource_metadata="${resourceMetadata}"`]),
+  ]
+  return params.length === 0 ? 'Bearer' : `Bearer ${params.join(', ')}`
+}
+
+/** The address failures are counted against when the request has no socket peer. */
+export const UNKNOWN_CLIENT = 'unknown'
+
+/** The refusal of an address locked out by failed credentials, or null when it is not locked out. Counts nothing. */
+export function lockoutRefusal(failures: FailureLimiter, client: string | null): GateOutcome | null {
+  const allowed = failures.check(client ?? UNKNOWN_CLIENT)
+  return allowed.ok ? null : reject(429, 'rate_limited', 'Too many failed credentials from this address.', { 'retry-after': String(allowed.retryAfterSeconds) })
+}
+
+/**
+ * Counts one request for an authenticated caller: the refusal once it is over its limit, or null. Only the first
+ * refusal of a window is reported to `onLimited`, so a caller that keeps going cannot grow the audit log.
+ */
+export function requestLimitRefusal(caller: Caller, deps: Pick<GateDeps, 'requests' | 'now' | 'onLimited'>): GateOutcome | null {
+  const taken = deps.requests.take(caller.id, deps.now)
+  if (taken.ok) return null
+  if (taken.first) deps.onLimited(caller)
+  return reject(429, 'too_many_requests', 'Too many requests from this key; try again later.', { 'retry-after': String(taken.retryAfterSeconds) })
+}
+
+/** The refusal of a POST whose body, announced by Content-Length, is not JSON; or null. */
+export function jsonBodyRefusal(method: string, headers: Headers): GateOutcome | null {
+  const length = headers.get('content-length')
+  if (method.toUpperCase() !== 'POST' || length === null || Number(length) === 0) return null
+  const type = (headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+  return type === 'application/json' ? null : reject(415, 'invalid', 'The request body must be application/json.')
 }
 
 /** True when the Cookie header carries a cookie named `name`, whatever its value; names are trimmed, as better-auth reads them. */
@@ -274,10 +308,8 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 
   // 6. An address locked out by failed credentials is refused without being counted again.
   const client = req.client ?? UNKNOWN_CLIENT
-  const allowed = deps.failures.check(client)
-  if (!allowed.ok) {
-    return reject(429, 'rate_limited', 'Too many failed credentials from this address.', { 'retry-after': String(allowed.retryAfterSeconds) })
-  }
+  const locked = lockoutRefusal(deps.failures, client)
+  if (locked) return locked
 
   // 7. The credential itself.
   const token = BEARER.exec(authorization.trim())?.[1]
@@ -294,17 +326,12 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 
   // 8. A request limit per caller. Only a request that got this far, with a valid key, is counted. Only the first refusal
   // of a window is reported, so a caller that keeps going cannot grow the audit log.
-  const taken = deps.requests.take(caller.id, deps.now)
-  if (!taken.ok) {
-    if (taken.first) deps.onLimited(caller)
-    return reject(429, 'too_many_requests', 'Too many requests from this key; try again later.', { 'retry-after': String(taken.retryAfterSeconds) })
-  }
+  const limited = requestLimitRefusal(caller, deps)
+  if (limited) return limited
 
   // 9. A POST body must be JSON.
-  if (method === 'POST' && length !== null && Number(length) > 0) {
-    const type = (req.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
-    if (type !== 'application/json') return reject(415, 'invalid', 'The request body must be application/json.')
-  }
+  const notJson = jsonBodyRefusal(method, req.headers)
+  if (notJson) return notJson
 
   // 10.
   return { action: 'pass', caller }
@@ -320,10 +347,7 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
   if (webApp === null) return reject(503, 'web_app_disabled', 'The web app is off: set HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET to turn it on.')
 
   const client = req.client ?? UNKNOWN_CLIENT
-  const lockedOut = (): GateOutcome | null => {
-    const allowed = deps.failures.check(client)
-    return allowed.ok ? null : reject(429, 'rate_limited', 'Too many failed credentials from this address.', { 'retry-after': String(allowed.retryAfterSeconds) })
-  }
+  const lockedOut = (): GateOutcome | null => lockoutRefusal(deps.failures, client)
 
   // 3. The sign-in routes and the OAuth routes: better-auth applies its own limit and origin check. The token route takes
   // a form-encoded body (RFC 6749 section 4.1.3) and nothing else.
