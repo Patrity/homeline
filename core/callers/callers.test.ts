@@ -4,7 +4,7 @@ import type { FakeBackend } from '../backend/fake'
 import { readEvents } from '../events/read'
 import { ingest } from '../inbound/ingest'
 import { createTestCore, person, stranger } from '../testing'
-import { approveConnection, authenticateKey, createCaller, getCaller, getCallerByName, getCallerByOAuthClient, listCallers, oauthTokensRevokedAt, revokeCaller, updateCaller } from './callers'
+import { approveConnection, authenticateKey, createCaller, endEveryConnection, getCaller, getCallerByName, getCallerByOAuthClient, listCallers, oauthTokensRevokedAt, revokeCaller, updateCaller } from './callers'
 import { hashKey, KEY_PREFIX } from './keys'
 
 describe('callers', () => {
@@ -302,6 +302,35 @@ describe('OAuth connections', () => {
     const first = approveConnection(core, CLIENT, { name: 'ok', permissions: ['send'], recipients: [] }).caller
     expect(() => approveConnection(core, CLIENT, { name: 'client.example.com', permissions: ['read'], recipients: [] })).toThrow(/name_taken/)
     expect(getCallerByOAuthClient(core, CLIENT)).toEqual(first)
+  })
+
+  // The owner command's reset: every connection ends at once, and nothing that is not a grant or a credential goes.
+  it('ends every connection: revokes each, cuts off its tokens, deletes every grant and the signing keys, and leaves keys, client rows and other verification rows', () => {
+    const core = createTestCore()
+    const live = approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] }).caller
+    const ended = approveConnection(core, OTHER, { name: 'other', permissions: ['send'], recipients: [person] }).caller
+    const earlier = revokeCaller(core, ended.id).revokedAt
+    const key = createCaller(core, { kind: 'key', name: 'alerts', permissions: ['send'], recipients: [person] })
+    libraryRows(core, CLIENT, 'a')
+    libraryRows(core, OTHER, 'b')
+    const db = core.db.$client
+    const now = core.clock().getTime()
+    db.prepare('insert into jwks (id, public_key, private_key, created_at) values (?, ?, ?, ?)').run('key_1', '{}', '{}', now)
+    db.prepare('insert into oauth_client_assertion (id, expires_at) values (?, ?)').run('jti_1', now + 60_000)
+    db.prepare('insert into verification (id, identifier, value, expires_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)').run('dpop_1', 'dpop-proof:abc', 'abc', now + 60_000, now, now)
+    db.prepare('insert into verification (id, identifier, value, expires_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)').run('tf_1', 'challenge', 'usr_1', now + 60_000, now, now)
+    core.advance(5_000)
+
+    expect(endEveryConnection(core)).toEqual({ connections: 2, accessTokens: 2, refreshTokens: 2, consents: 2, codes: 2, dpopProofs: 1, clientAssertions: 1, signingKeys: 1 })
+    expect(getCaller(core, live.id)!.revokedAt).toEqual(core.clock())
+    expect(getCaller(core, ended.id)!.revokedAt).toEqual(earlier)
+    for (const id of [live.id, ended.id]) expect(oauthTokensRevokedAt(core, id)).toBe(core.clock().getTime())
+    for (const table of ['oauth_refresh_token', 'oauth_access_token', 'oauth_consent', 'jwks', 'oauth_client_assertion']) {
+      expect(db.prepare(`select count(*) as n from ${table}`).get(), table).toEqual({ n: 0 })
+    }
+    expect(db.prepare('select id from verification').all()).toEqual([{ id: 'tf_1' }])
+    expect(db.prepare('select count(*) as n from oauth_client').get()).toEqual({ n: 2 })
+    expect(authenticateKey(core, key.key)?.id).toBe(key.caller.id)
   })
 
   it('revoking a connection deletes its refresh tokens, access-token rows, stored consent and unexchanged codes, and no other client\'s, in one entry', () => {

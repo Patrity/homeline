@@ -1,7 +1,7 @@
-import { eq, or, sql } from 'drizzle-orm'
+import { and, eq, isNull, or, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recordAudit, type Actor } from '../audit/audit'
-import { callerRecipients, callers, oauthAccessToken, oauthConsent, oauthRefreshToken, verification } from '../db/schema'
+import { callerRecipients, callers, jwks, oauthAccessToken, oauthClientAssertion, oauthConsent, oauthRefreshToken, verification } from '../db/schema'
 import { endOfLog } from '../events/log'
 import { newId } from '../ids'
 import { normaliseAddress, recipientKey } from '../addresses'
@@ -305,6 +305,48 @@ export function revokeCaller(core: Core, id: string, by?: ChangedBy): Caller {
     })
   }
   return load(core, eq(callers.id, id))!
+}
+
+/** What endEveryConnection ended and deleted, by kind, for the audit entry. */
+export interface EndedConnections {
+  connections: number
+  accessTokens: number
+  refreshTokens: number
+  consents: number
+  codes: number
+  dpopProofs: number
+  clientAssertions: number
+  signingKeys: number
+}
+
+/**
+ * Ends every OAuth connection and deletes everything the authorization server holds that is, or can mint, a grant or
+ * a credential, in one transaction, for the owner command's reset:
+ * - every caller of kind `oauth` is revoked (a revocation time already set is kept) and its token cut-off set to now,
+ *   so no access token issued before works again, even after a reconnect;
+ * - every access-token row (deleted first: they reference refresh tokens), refresh token, stored consent, unexchanged
+ *   authorization code (a `verification` row whose JSON is of type `authorization_code`), DPoP proof record (a
+ *   `verification` row named `dpop-proof:`) and client assertion record, of every client;
+ * - the signing key set (`jwks`). Its private keys are encrypted with HOMELINE_AUTH_SECRET; with them gone the library
+ *   makes a new key with the secret in use when it next signs, and a token signed with an old key no longer verifies.
+ * Client rows (`oauth_client`, which the library rebuilds from the metadata documents), the resource and its links,
+ * keys of kind `key`, messages, events and audit entries are not touched. Other `verification` rows (a sign-in's
+ * second-factor challenge) are not either.
+ */
+export function endEveryConnection(core: Core): EndedConnections {
+  return core.db.transaction(() => {
+    const now = core.clock().getTime()
+    const connections = core.db.update(callers).set({ oauthTokensRevokedAt: now }).where(eq(callers.kind, 'oauth')).run().changes
+    core.db.update(callers).set({ revokedAt: now }).where(and(eq(callers.kind, 'oauth'), isNull(callers.revokedAt))).run()
+    const accessTokens = core.db.delete(oauthAccessToken).run().changes
+    const refreshTokens = core.db.delete(oauthRefreshToken).run().changes
+    const consents = core.db.delete(oauthConsent).run().changes
+    const codes = core.db.delete(verification).where(sql`case when json_valid(${verification.value}) then json_extract(${verification.value}, '$.type') = 'authorization_code' else 0 end`).run().changes
+    const dpopProofs = core.db.delete(verification).where(sql`${verification.identifier} like 'dpop-proof:%'`).run().changes
+    const clientAssertions = core.db.delete(oauthClientAssertion).run().changes
+    const signingKeys = core.db.delete(jwks).run().changes
+    return { connections, accessTokens, refreshTokens, consents, codes, dpopProofs, clientAssertions, signingKeys }
+  })
 }
 
 /** When an OAuth connection was last ended (see revokeCaller), in milliseconds, or null when it never was or the caller is a key. */

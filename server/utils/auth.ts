@@ -630,6 +630,22 @@ export async function verifyAccessToken(core: Core, token: string): Promise<Veri
   }
 }
 
+/** The start of the library's message when a signing key cannot be decrypted (better-auth plugins/jwt/sign.mjs:66-70). */
+const UNDECRYPTABLE_KEY_MESSAGE = 'Failed to decrypt private key.'
+
+/**
+ * Whether an error is the library's failure to decrypt its signing key: the key set was made under another
+ * HOMELINE_AUTH_SECRET. It is thrown on every signing, so every new token fails (a code exchange, a refresh) while
+ * tokens already issued keep verifying with the public keys, which are stored in the clear. Recognised by the
+ * library's own error class name and fixed message, which quote nothing from a request.
+ */
+export function signingKeyUnreadable(error: unknown): boolean {
+  return error instanceof Error && error.name === 'BetterAuthError' && error.message.startsWith(UNDECRYPTABLE_KEY_MESSAGE)
+}
+
+/** The one line logged for signingKeyUnreadable, telling the operator what to do. */
+export const SIGNING_KEY_UNREADABLE_LOG = '[homeline] auth error: the OAuth signing keys were made with another HOMELINE_AUTH_SECRET and cannot be read, so no new access token can be issued. Run "pnpm owner reset" (or "node bin/homeline-owner.mjs reset"), then create: it ends every application connection and removes the keys, and the applications connect again.'
+
 /** The variable the test seam below reads. */
 export const TEST_CLIENT_METADATA_VARIABLE = 'HOMELINE_TEST_CLIENT_METADATA'
 

@@ -5,7 +5,7 @@ import { loadConfig } from '../../core/config'
 import { createCore, type Core } from '../../core/index'
 import { createTestCore } from '../../core/testing'
 import { totp } from '../testing/totp'
-import { createAuth, getAuth, oauthResource, TEST_CLIENT_METADATA_VARIABLE, testClientMetadataFetch, verifyAccessToken } from './auth'
+import { createAuth, getAuth, oauthResource, signingKeyUnreadable, TEST_CLIENT_METADATA_VARIABLE, testClientMetadataFetch, verifyAccessToken } from './auth'
 
 const BASE_URL = 'http://127.0.0.1:4747'
 const RESOURCE = `${BASE_URL}/api/mcp`
@@ -770,6 +770,50 @@ describe('the resource an authorization is for', () => {
       }
     }
     expect(count(core, 'verification')).toBe(rows)
+  })
+})
+
+// What a changed HOMELINE_AUTH_SECRET does to connections, pinned so the documentation cannot drift: the public keys
+// are stored in the clear and the private keys encrypted with the secret, so tokens already issued keep verifying
+// until they expire, while every new token (a refresh, a code exchange) fails until `owner reset` removes the keys.
+describe('a changed auth secret, without a reset', () => {
+  it('keeps issued access tokens working until they expire, fails every new token, and is recognised as such', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.170'
+    const owner = await totpOwner(core, auth, address)
+    const first = pkce()
+    const flow = await toConsentPage(auth, owner.uri, address, first.challenge)
+    const callback = await consent(auth, flow.session, flow.consentUrl, 'send offline_access')
+    const tokens = await (await exchange(auth, callback.searchParams.get('code')!, first.verifier, address)).json() as { access_token: string; refresh_token: string }
+    // A second code, issued before the change and not yet exchanged.
+    const second = pkce()
+    const pendingFlow = await toConsentPage(auth, owner.uri, address, second.challenge)
+    const unexchanged = (await consent(auth, pendingFlow.session, pendingFlow.consentUrl, 'send')).searchParams.get('code')!
+
+    const changed = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: BASE_URL, HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64'), HOMELINE_OAUTH_CLIENTS: CLIENT }), db: core.db, clock: core.clock, backend: core.backend })
+    const after = createAuth(changed, { fetchClientMetadata: documentFetch().fetch })
+    expect(await verifyAccessToken(changed, tokens.access_token)).toMatchObject({ ok: true, clientId: CLIENT })
+
+    const failures: unknown[] = []
+    for (const request of [
+      tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: CLIENT, resource: RESOURCE }, { address }),
+      tokenRequest({ grant_type: 'authorization_code', code: unexchanged, code_verifier: second.verifier, redirect_uri: REDIRECT, client_id: CLIENT, resource: RESOURCE }, { address }),
+    ]) {
+      const printed = await printedDuring(async () => {
+        await after.handler(request).then(() => failures.push('answered'), error => failures.push(error))
+      })
+      // The library prints nothing of its own about it: the route that catches it writes the one line.
+      expect(printed).toEqual([])
+    }
+    expect(failures).toHaveLength(2)
+    for (const failure of failures) expect(signingKeyUnreadable(failure)).toBe(true)
+    expect(signingKeyUnreadable(new Error('Failed to decrypt private key'))).toBe(false)
+    expect(signingKeyUnreadable(new TypeError('x'))).toBe(false)
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 3601 * 1000)
+    expect(await verifyAccessToken(changed, tokens.access_token)).toEqual(INVALID)
   })
 })
 

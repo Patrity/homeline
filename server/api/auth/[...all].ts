@@ -1,5 +1,5 @@
 import type { Core } from '../../../core/index'
-import { getAuth, libraryHeaders } from '../../utils/auth'
+import { getAuth, libraryHeaders, SIGNING_KEY_UNREADABLE_LOG, signingKeyUnreadable } from '../../utils/auth'
 import { useCore } from '../../utils/core'
 import { errorBody, internalError } from '../../utils/respond'
 
@@ -8,7 +8,9 @@ import { errorBody, internalError } from '../../utils/respond'
  * X-Forwarded-For replaced by the client address the gate derived, so better-auth never sees a client's own value,
  * and without a DPoP header (see libraryHeaders).
  * better-auth answers refusals itself and throws anything unexpected (`onAPIError.throw`), which becomes a bare 500
- * logged by name and code only: the error can quote a failed query's parameters.
+ * logged by name and code only: the error can quote a failed query's parameters. A signing key that cannot be
+ * decrypted (HOMELINE_AUTH_SECRET was changed) is logged as one line telling the operator what to do, and answered
+ * the same bare 500.
  */
 export default defineEventHandler(async (event) => {
   try {
@@ -35,6 +37,11 @@ export default defineEventHandler(async (event) => {
     return await auth.handler(request)
   }
   catch (err) {
+    if (signingKeyUnreadable(err)) {
+      console.error(SIGNING_KEY_UNREADABLE_LOG)
+      setResponseStatus(event, 500)
+      return errorBody('internal', 'Internal error')
+    }
     return internalError(event, err)
   }
 })

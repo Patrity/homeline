@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
 import { eq } from 'drizzle-orm'
 import { recordAudit } from '../core/audit/audit'
+import { endEveryConnection, type EndedConnections } from '../core/callers/callers'
 import { ConfigError, loadConfig, webAppEnabled } from '../core/config'
 import { account, session, twoFactor, user, verification } from '../core/db/schema'
 import { createCore, type Core } from '../core/index'
@@ -26,7 +27,8 @@ const USAGE = 64
 const USAGE_TEXT = [
   'Usage: pnpm owner <command>',
   '  create <email>   create the owner account; the password is shown once',
-  '  reset            delete the owner account (lost password or authenticator), then run create again',
+  '  reset            delete the owner account and end every application connection (lost password or',
+  '                   authenticator, or a changed HOMELINE_AUTH_SECRET), then run create again',
   '  show             say whether an owner exists, its email and whether TOTP is enrolled',
 ]
 
@@ -107,15 +109,26 @@ async function reset(core: Core, io: Io): Promise<number> {
     io.err('There is no owner account to reset.')
     return REFUSED
   }
-  const typed = (await io.confirm(`This deletes the owner account and its sessions. Type the owner's email (${owner.email}) to confirm: `)).trim()
+  const typed = (await io.confirm(`This deletes the owner account and its sessions, and ends every application connection. Type the owner's email (${owner.email}) to confirm: `)).trim()
   if (typed.toLowerCase() !== owner.email.toLowerCase()) {
     io.err('That does not match. Nothing was deleted.')
     return REFUSED
   }
-  deleteOwner(core, owner.id, owner.email, () => {
-    recordAudit(core, { actor: { kind: 'system' }, action: 'owner.reset', result: 'ok', detail: { email: owner.email } })
+  // One transaction: the connections end, the owner goes, and the audit entry is written, or none of it happens. The
+  // connections end first, before deleting the owner removes the library's rows that point at it.
+  let ended: EndedConnections | undefined
+  core.db.transaction(() => {
+    ended = endEveryConnection(core)
+    deleteOwner(core, owner.id, owner.email, () => {
+      recordAudit(core, { actor: { kind: 'system' }, action: 'owner.reset', result: 'ok', detail: { email: owner.email, ...ended } })
+    })
   })
-  io.out('The owner account was deleted. Keys and all other data are untouched. Run create to make a new owner.')
+  io.out('The owner account was deleted. Run create to make a new owner.')
+  const connections = ended!.connections
+  io.out(connections === 1
+    ? 'The one application connection was ended, with its tokens and the signing keys: the application must connect again.'
+    : `${connections} application connections were ended, with their tokens and the signing keys: each application must connect again.`)
+  io.out('Keys and all other data are untouched.')
   return OK
 }
 
