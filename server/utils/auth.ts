@@ -1,10 +1,15 @@
 import { and, eq, ne } from 'drizzle-orm'
+import { cimd } from '@better-auth/cimd'
+import { fetchClientMetadataResource } from '@better-auth/cimd/node'
 import { drizzleAdapter } from '@better-auth/drizzle-adapter'
+import { mcp, requireMcpAuth } from '@better-auth/mcp'
+import type { ClientMetadataResourceFetch } from '@better-auth/oauth-provider'
 import { betterAuth } from 'better-auth'
 import { APIError, createAuthMiddleware, isAPIError } from 'better-auth/api'
+import { jwt } from 'better-auth/plugins/jwt'
 import { twoFactor } from 'better-auth/plugins/two-factor'
 import { recordAudit, type Actor, type AuditInput } from '../../core/audit/audit'
-import { webAppEnabled } from '../../core/config'
+import { oauthEnabled, webAppEnabled } from '../../core/config'
 import * as schema from '../../core/db/schema'
 import type { Core } from '../../core/index'
 
@@ -46,6 +51,25 @@ const HOST_COOKIE_PREFIX = '__Host-homeline'
 /** The longest part of a better-auth log message that is printed. */
 const MAX_LOG_MESSAGE = 200
 
+/** The path of the MCP endpoint, the one resource OAuth access tokens are issued for. */
+const MCP_PATH = '/api/mcp'
+/** The scopes a client may ask for: the five permissions, and offline_access for a refresh token. */
+const OAUTH_SCOPES = ['send', 'react', 'presence', 'read', 'events', 'offline_access']
+/** How long an access token lasts: an hour. Revoking the caller stops it at once anyway (Homeline's record is checked on every call). */
+const ACCESS_TOKEN_SECONDS = 3600
+/** How long a refresh token lasts: 30 days. */
+const REFRESH_TOKEN_SECONDS = 30 * 86_400
+/** The longest access token verified; anything longer is refused without being parsed. */
+const MAX_ACCESS_TOKEN_LENGTH = 4096
+/** The characters of a signed token (base64url parts joined by dots, and base64 for good measure); anything else is refused unread. */
+const TOKEN_CHARACTERS = /^[\w.~+/=-]+$/
+/** The start of the log line for a refused client. */
+const REFUSED_CLIENT_LOG = 'OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: '
+/** The most characters of a refused client's URL that are logged. */
+const MAX_LOGGED_CLIENT_URL = 200
+/** How many different refused client URLs one instance (so one process) logs; after that none is, until a restart. */
+const MAX_LOGGED_REFUSED_CLIENTS = 100
+
 type SessionUser = { id: string; email: string }
 
 /**
@@ -79,10 +103,43 @@ export function replaceForwardedFor(headers: Headers, clientAddress: string | nu
  * can quote a query's parameters: a session token, a password hash) and with only the first line of the message.
  */
 function logAuth(level: string, message: string): void {
-  const line = `[homeline] auth ${level}: ${String(message).split('\n')[0]!.slice(0, MAX_LOG_MESSAGE)}`
+  printAuthLine(level, String(message).split('\n')[0]!.slice(0, MAX_LOG_MESSAGE))
+}
+
+/** One line of the auth log, at `level`; `text` must already be a single line that quotes nothing secret. */
+function printAuthLine(level: string, text: string): void {
+  const line = `[homeline] auth ${level}: ${text}`
   if (level === 'error') console.error(line)
   else if (level === 'warn') console.warn(line)
   else console.log(line)
+}
+
+/** C0 and C1 control characters, and the Unicode line and paragraph separators: anything that could break a log line. */
+function isControl(char: string): boolean {
+  const code = char.codePointAt(0)!
+  return code < 0x20 || (code >= 0x7F && code <= 0x9F) || code === 0x2028 || code === 0x2029
+}
+
+/**
+ * Logs a client id that is not on the configured list, so the owner can learn a new client's id and add it: once per
+ * different URL, cut to 200 characters with control characters removed (it is whatever a stranger sent). After
+ * MAX_LOGGED_REFUSED_CLIENTS different URLs it says so once and logs no more, so the log and the memory it takes stay
+ * bounded.
+ */
+function createRefusedClientLog(): (clientId: string) => void {
+  const logged = new Set<string>()
+  let full = false
+  return (clientId) => {
+    const shown = [...clientId].filter(char => !isControl(char)).slice(0, MAX_LOGGED_CLIENT_URL).join('')
+    if (logged.has(shown) || full) return
+    if (logged.size >= MAX_LOGGED_REFUSED_CLIENTS) {
+      full = true
+      printAuthLine('warn', `${REFUSED_CLIENT_LOG}more than ${MAX_LOGGED_REFUSED_CLIENTS} different clients; no more are logged until Homeline restarts`)
+      return
+    }
+    logged.add(shown)
+    printAuthLine('warn', `${REFUSED_CLIENT_LOG}${shown}`)
+  }
 }
 
 /** A Cookie header without the cookie named `name`, or null when the header has no such cookie. */
@@ -130,17 +187,104 @@ async function attributionOf(ctx: HookContext): Promise<Attribution | null> {
   return null
 }
 
+/** The library's authorization route, and its consent route, as the hooks see their paths. */
+const AUTHORIZE_PATH = '/oauth2/authorize'
+const CONSENT_PATH = '/oauth2/consent'
+
+/**
+ * The OAuth plugins, for an instance with OAuth on. `jwt` signs the access tokens; `mcp` is the authorization server
+ * (better-auth's oauth-provider) for the one resource, /api/mcp; `cimd` lets a client be known by the URL of its
+ * metadata document, and only by a URL on the configured list.
+ */
+function oauthPlugins(baseUrl: string, clients: readonly string[], fetchClientMetadata: ClientMetadataResourceFetch) {
+  const listed = new Set(clients)
+  return [
+    // A session lookup must never hand out a second credential: no `set-auth-jwt` header on get-session.
+    jwt({ disableSettingJwtHeader: true }),
+    mcp({
+      resource: `${baseUrl}${MCP_PATH}`,
+      loginPage: '/oauth/login',
+      consentPage: '/oauth/consent',
+      scopes: OAUTH_SCOPES,
+      grantTypes: ['authorization_code', 'refresh_token'],
+      accessTokenExpiresIn: ACCESS_TOKEN_SECONDS,
+      refreshTokenExpiresIn: REFRESH_TOKEN_SECONDS,
+      // Both are off by default; set here so that no later default can turn registration on.
+      allowDynamicClientRegistration: false,
+      allowUnauthenticatedClientRegistration: false,
+    }),
+    cimd({
+      // Resolves the name once, refuses any address that is not public, pins it, and never follows a redirect.
+      fetchClientMetadataResource: fetchClientMetadata,
+      // Asked before any fetch: a URL not on the list is never fetched, so it never becomes a client row either.
+      isMetadataDocumentUrlAllowed: url => listed.has(url),
+    }),
+  ] as const
+}
+
 /**
  * The better-auth instance for the owner's web app, over Homeline's database. Sign-up is closed unless
  * `allowSignUp` is set, which only the owner-creation command does; that instance is never served over HTTP.
+ * With OAuth on (see oauthEnabled) it is also the authorization server for MCP clients on the configured list;
+ * `fetchClientMetadata` replaces the network fetch of their metadata documents, for tests.
  */
-export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
+export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetchClientMetadata?: ClientMetadataResourceFetch }) {
   const { baseUrl, authSecret } = core.config
   if (baseUrl === null || authSecret === null) throw new Error('The web app is not configured: HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET are both required')
 
   // Whom each audited request is attributed to, read before the endpoint runs (sign-out deletes the session, a verify
   // consumes the challenge); keyed by the request, which both hooks see.
   const attributed = new WeakMap<object, Attribution>()
+
+  const oauth = oauthEnabled(core.config)
+  const listedClients = new Set(core.config.oauthClients)
+  const logRefusedClient = createRefusedClientLog()
+
+  /**
+   * Runs before every pass through the library's authorization route: the request from outside, and each time the
+   * library re-enters it after a sign-in, from its consent route or its continue route. Those re-entries carry
+   * `authorizeSettings` (oauth-provider authorize-BNRNu0Vn.mjs:7558-7567); a request from outside does not.
+   * - A client not on the list is refused here, before the library looks it up: nothing is fetched or stored.
+   * - A session whose owner has not enrolled TOTP is refused, so the password alone never authorizes a client.
+   * - From outside, every request is made to ask for consent (`prompt=consent`, kept in the signed query the login
+   *   page passes on), so the library goes to the consent page whatever consent it has stored and whatever the client
+   *   asked; only its own consent route takes `consent` out of the prompt before it issues the code. A request with
+   *   `prompt=none` is left as it is: with no stored consent the library answers it with `consent_required`.
+   */
+  async function guardAuthorization(ctx: HookContext) {
+    const fromOutside = (ctx as { authorizeSettings?: unknown }).authorizeSettings === undefined
+    // From outside, a POST carries the parameters in its form body (authorize-BNRNu0Vn.mjs:8517-8519).
+    const fromBody = fromOutside && (ctx.request?.method ?? ctx.method) === 'POST'
+    const params = ((fromBody ? ctx.body : ctx.query) ?? {}) as Record<string, unknown>
+    const clientId = params.client_id
+    if (typeof clientId !== 'string' || !listedClients.has(clientId)) {
+      if (typeof clientId === 'string') logRefusedClient(clientId)
+      throw new APIError('BAD_REQUEST', { error: 'invalid_client', error_description: 'This client is not one this server accepts.' })
+    }
+    const found = ctx.context.session ?? await resolvedSession(ctx)
+    if (found && (found.user as { twoFactorEnabled?: boolean | null }).twoFactorEnabled !== true) {
+      throw new APIError('FORBIDDEN', { code: 'TOTP_REQUIRED', error: 'access_denied', message: 'Set up the authenticator code in the web app before connecting a client.' })
+    }
+    if (!fromOutside) return
+    // A consent is removed as soon as its code is issued (see the after hook); one left by a failure in between is
+    // removed here, so that even prompt=none finds none.
+    await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
+    const prompt = params.prompt
+    // Anything but one string is left for the library to refuse.
+    if (prompt !== undefined && typeof prompt !== 'string') return
+    const tokens = (prompt ?? '').split(' ').filter(Boolean)
+    if (tokens.includes('none')) return
+    if (!tokens.includes('consent')) tokens.push('consent')
+    const changed = { ...params, prompt: tokens.join(' ') }
+    return { context: fromBody ? { body: changed } : { query: changed } }
+  }
+
+  const twoFactorPlugin = twoFactor({ issuer: 'Homeline' })
+  // Typed as the full list either way, so the instance's type (its user fields, its api) does not depend on the
+  // setting; with OAuth off the OAuth plugins are simply not there, and nor are their endpoints.
+  const plugins = (oauth
+    ? [twoFactorPlugin, ...oauthPlugins(baseUrl, core.config.oauthClients, overrides?.fetchClientMetadata ?? fetchClientMetadataResource)]
+    : [twoFactorPlugin]) as [typeof twoFactorPlugin, ...ReturnType<typeof oauthPlugins>]
 
   const attemptLimit = { window: RATE_WINDOW_SECONDS, max: ATTEMPTS_PER_WINDOW }
 
@@ -156,7 +300,7 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
       minPasswordLength: 12,
       maxPasswordLength: 128,
     },
-    plugins: [twoFactor({ issuer: 'Homeline' })],
+    plugins,
     advanced: {
       // Every cookie the library sets is named by `cookiePrefix` (better-auth cookies/index.mjs, createCookieGetter). On
       // https the prefix is `__Host-`, which a browser accepts only with Secure, Path=/ and no Domain, so a sibling
@@ -190,6 +334,7 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
     telemetry: { enabled: false },
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
+        if (oauth && ctx.path === AUTHORIZE_PATH) return await guardAuthorization(ctx)
         if (ctx.request && ctx.path in AUDITED && ctx.path !== '/sign-in/email') {
           const attribution = await attributionOf(ctx)
           if (attribution) attributed.set(ctx.request, attribution)
@@ -219,6 +364,13 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean }) {
         }
       }),
       after: createAuthMiddleware(async (ctx) => {
+        // The consent route has issued its code (or refused): the consent it stored must not let a later authorization
+        // skip the consent page, so it is removed. The body's signed query was checked by the library before it ran.
+        if (oauth && ctx.path === CONSENT_PATH) {
+          const clientId = new URLSearchParams(String((ctx.body as { oauth_query?: unknown } | undefined)?.oauth_query ?? '')).get('client_id')
+          if (clientId) await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
+          return
+        }
         let action = AUDITED[ctx.path]
         if (!action) return
         const returned = ctx.context.returned
@@ -276,6 +428,40 @@ function refusalReason(error: { body?: { code?: unknown }; statusCode: number })
 export type Auth = ReturnType<typeof createAuth>
 
 const instances = new WeakMap<Core, Auth>()
+
+/** The resource OAuth access tokens are issued for, `<base URL>/api/mcp`, or null when OAuth is off. */
+export function oauthResource(core: Core): string | null {
+  return oauthEnabled(core.config) ? `${core.config.baseUrl}${MCP_PATH}` : null
+}
+
+/**
+ * What a valid access token grants: the client it was issued to and its scopes. The library's own verification checks
+ * the signature against this instance's keys (read in-process, never over the network), the issuer, the audience
+ * (the MCP resource), the expiry and the `azp` claim. Null for any token that fails, and when OAuth is off; it does
+ * not throw for a bad token. Whether the client's Homeline caller still allows the call is for the caller to check.
+ */
+export async function verifyAccessToken(core: Core, token: string): Promise<{ clientId: string; scopes: string[] } | null> {
+  const resource = oauthResource(core)
+  const auth = getAuth(core)
+  if (resource === null || auth === null || token.length > MAX_ACCESS_TOKEN_LENGTH || !TOKEN_CHARACTERS.test(token)) return null
+  const verified: { claims?: { azp?: unknown; scope?: unknown } } = {}
+  try {
+    const verify = requireMcpAuth(auth, async (_request, claims) => {
+      verified.claims = claims as { azp?: unknown; scope?: unknown }
+      return new Response(null, { status: 204 })
+    }, { resource })
+    const answer = await verify(new Request(resource, { method: 'POST', headers: { authorization: `Bearer ${token}` } }))
+    if (answer.status !== 204) return null
+  }
+  catch (error) {
+    // Not a bad token (those are answered with a challenge) but a failure to verify at all; named, never quoted.
+    printAuthLine('error', `access token verification failed: ${error instanceof Error ? error.name : 'unknown error'}`)
+    return null
+  }
+  const { azp, scope } = verified.claims ?? {}
+  if (typeof azp !== 'string' || azp === '') return null
+  return { clientId: azp, scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [] }
+}
 
 /** The one auth instance for this core (so, for the process), or null when the web app is not configured. */
 export function getAuth(core: Core): Auth | null {

@@ -22,6 +22,8 @@ export interface Caller {
   lastUsedAt: Date | null
   /** The highest event `seq` this caller has acknowledged. */
   eventsCursor: number
+  /** For kind `oauth`: the OAuth client id (its metadata document URL) this caller is the connection of; null for a key. */
+  oauthClientId: string | null
 }
 
 export type MessageStatus = 'queued' | 'sent' | 'delivered' | 'failed'

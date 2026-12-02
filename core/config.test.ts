@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig, webAppEnabled } from './config'
+import { ConfigError, MIN_EXPIRY_SECONDS, configWarnings, loadConfig, oauthEnabled, webAppEnabled } from './config'
 
 describe('loadConfig', () => {
   it('applies the defaults', () => {
@@ -8,7 +8,7 @@ describe('loadConfig', () => {
     expect(c).toMatchObject({
       host: '127.0.0.1', port: 4747, baseUrl: null, authSecret: null, dataDir: resolve('data'), backend: 'bluebubbles',
       blueBubblesUrl: 'http://127.0.0.1:1234', trustedProxies: [],
-      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, eventsRetentionDays: 30, auditRetentionDays: 90, testRecipient: null, migrationsDir: null,
+      defaultExpirySeconds: 3600, maxExpirySeconds: 86400, eventsRetentionDays: 30, auditRetentionDays: 90, testRecipient: null, migrationsDir: null, oauthClients: [],
     })
   })
   // A relative data directory read against whatever the current directory happens to be must at least be stated in full.
@@ -104,6 +104,61 @@ describe('web app settings', () => {
     expect(warnings('http://127.0.0.1:4747')).toEqual([])
     expect(warnings('http://localhost:4747')).toEqual([])
     expect(warnings('https://homeline.example.com')).toEqual([])
+  })
+})
+
+describe('OAuth client list', () => {
+  const web = { HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_AUTH_SECRET: 'a'.repeat(32) }
+  const listed = 'https://client.example.com/metadata.json'
+
+  it('defaults to an empty list, treating blank as unset', () => {
+    expect(loadConfig(web).oauthClients).toEqual([])
+    expect(loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: '  ' }).oauthClients).toEqual([])
+  })
+  it('splits the list on commas and trims each entry', () => {
+    expect(loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: ` ${listed} , https://client.example.com/other/client.json` }).oauthClients)
+      .toEqual([listed, 'https://client.example.com/other/client.json'])
+  })
+  it('accepts a URL of exactly 500 characters', () => {
+    const base = 'https://client.example.com/'
+    const exact = base + 'a'.repeat(500 - base.length)
+    expect(loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: exact }).oauthClients).toEqual([exact])
+  })
+  // Each entry is compared with a client_id exactly; anything but a plain https URL with a path could never be a client's id.
+  it('refuses an entry that is not an absolute https URL with a path and no query, fragment or credentials, naming the variable', () => {
+    const base = 'https://client.example.com/'
+    for (const bad of [
+      'http://client.example.com/metadata.json',
+      'https://client.example.com/metadata.json?v=1',
+      'https://client.example.com/metadata.json#x',
+      'https://user:pw@client.example.com/metadata.json',
+      'https://client.example.com',
+      'https://client.example.com/',
+      base + 'a'.repeat(501 - base.length),
+      `${listed},,https://client.example.com/other.json`,
+      `${listed},`,
+      'not a url',
+    ]) expect(() => loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: bad }), bad).toThrow(/HOMELINE_OAUTH_CLIENTS/)
+  })
+  it('never quotes an entry in its error', () => {
+    const secretish = 'https://client.example.com/metadata.json?token=do-not-print'
+    try { loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: secretish }) }
+    catch (e) {
+      expect(e).toBeInstanceOf(ConfigError)
+      expect(String(e)).not.toContain('do-not-print')
+    }
+  })
+  // The library refuses to issue tokens for a resource on plain http to a host that is not loopback.
+  it('refuses a client list when the base URL is plain http to a host that is not loopback', () => {
+    expect(() => loadConfig({ ...web, HOMELINE_BASE_URL: 'http://192.0.2.10:4747', HOMELINE_OAUTH_CLIENTS: listed })).toThrow(/HOMELINE_OAUTH_CLIENTS/)
+    expect(loadConfig({ ...web, HOMELINE_BASE_URL: 'http://127.0.0.1:4747', HOMELINE_OAUTH_CLIENTS: listed }).oauthClients).toEqual([listed])
+    expect(loadConfig({ ...web, HOMELINE_BASE_URL: 'http://192.0.2.10:4747' }).oauthClients).toEqual([])
+  })
+  it('enables OAuth only when the web app is on and the list is not empty', () => {
+    expect(oauthEnabled(loadConfig({ ...web, HOMELINE_OAUTH_CLIENTS: listed }))).toBe(true)
+    expect(oauthEnabled(loadConfig(web))).toBe(false)
+    expect(oauthEnabled(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_OAUTH_CLIENTS: listed }))).toBe(false)
+    expect(oauthEnabled(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_OAUTH_CLIENTS: listed }))).toBe(false)
   })
 })
 

@@ -20,7 +20,7 @@ export interface CallerInput {
   expiresAt?: Date | null
 }
 
-type ErrorCode = 'name_taken' | 'invalid' | 'anyone_read_and_send' | 'anyone_oauth' | 'not_found' | 'revoked'
+type ErrorCode = 'name_taken' | 'client_taken' | 'invalid' | 'anyone_read_and_send' | 'anyone_oauth' | 'not_found' | 'revoked'
 
 /** Who made a change, for its audit entry: the owner from the web app. Without it the entry names the system (the key command). */
 export interface ChangedBy {
@@ -42,6 +42,8 @@ export class CallerError extends Error {
 const NAME = /^[A-Za-z0-9 ._-]{1,64}$/
 const PERMISSIONS: readonly Permission[] = [...SENDING_PERMISSIONS, ...READING_PERMISSIONS]
 const MAX_KEY_LENGTH = 128
+/** The longest OAuth client id stored, as the configured client list allows (core/config.ts). */
+const MAX_OAUTH_CLIENT_ID_LENGTH = 500
 
 type CallerRow = typeof callers.$inferSelect
 
@@ -62,6 +64,7 @@ function toCaller(row: CallerRow, recipientRows: { kind: 'address' | 'group'; va
     createdAt: new Date(row.createdAt),
     lastUsedAt: row.lastUsedAt === null ? null : new Date(row.lastUsedAt),
     eventsCursor: row.eventsCursor,
+    oauthClientId: row.oauthClientId,
   }
 }
 
@@ -114,7 +117,7 @@ function validate(state: CallerState): Recipient[] {
   return [...seen.values()]
 }
 
-type CallerState = Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt' | 'eventsCursor'>
+type CallerState = Omit<Caller, 'id' | 'revokedAt' | 'createdAt' | 'lastUsedAt' | 'eventsCursor' | 'oauthClientId'>
 
 /**
  * What a caller can do, for the audit entry of the change that made it so. It never holds the key, its hash,
@@ -140,14 +143,26 @@ function writeRecipients(core: Core, id: string, recipients: Recipient[]): void 
   }
 }
 
-function isUnique(error: unknown): boolean {
+/** The message of a failed write, from drizzle's wrapper or the driver's own error. */
+function errorMessage(error: unknown): string {
   const e = error as { message?: string; cause?: { message?: string } }
-  return /UNIQUE/i.test(e.cause?.message ?? e.message ?? '')
+  return e.cause?.message ?? e.message ?? ''
+}
+
+function isUnique(error: unknown): boolean {
+  return /UNIQUE/i.test(errorMessage(error))
 }
 
 export function createCaller(core: Core, input: CallerInput & { kind: 'key' }, by?: ChangedBy): { caller: Caller; key: string }
-export function createCaller(core: Core, input: CallerInput & { kind: 'oauth' }, by?: ChangedBy): { caller: Caller; key: null }
-export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'oauth' }, by?: ChangedBy): { caller: Caller; key: string | null } {
+export function createCaller(core: Core, input: CallerInput & { kind: 'oauth'; oauthClientId?: string }, by?: ChangedBy): { caller: Caller; key: null }
+export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'oauth'; oauthClientId?: string }, by?: ChangedBy): { caller: Caller; key: string | null } {
+  const oauthClientId = input.oauthClientId ?? null
+  if (oauthClientId !== null) {
+    if (input.kind !== 'oauth') throw new CallerError('invalid', 'only an oauth caller has an OAuth client id')
+    if (typeof oauthClientId !== 'string' || oauthClientId === '' || oauthClientId.length > MAX_OAUTH_CLIENT_ID_LENGTH) {
+      throw new CallerError('invalid', `the OAuth client id must be 1 to ${MAX_OAUTH_CLIENT_ID_LENGTH} characters`)
+    }
+  }
   const state = {
     name: input.name,
     kind: input.kind,
@@ -179,11 +194,13 @@ export function createCaller(core: Core, input: CallerInput & { kind: 'key' | 'o
         expiresAt: state.expiresAt?.getTime() ?? null,
         createdAt: core.clock().getTime(),
         eventsCursor: state.permissions.has('events') ? endOfLog(core) : 0,
+        oauthClientId,
       }).run()
       writeRecipients(core, id, recipients)
       recordAudit(core, { ...changedBy(by), action: 'caller.create', result: 'ok', detail: { callerId: id, name: state.name, kind: state.kind, ...grantDetail(state, recipients) } })
     })
   } catch (error) {
+    if (isUnique(error) && errorMessage(error).includes('oauth_client_id')) throw new CallerError('client_taken', 'a caller for this OAuth client already exists')
     if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
     throw error
   }

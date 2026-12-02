@@ -20,6 +20,8 @@ export const callers = sqliteTable('callers', {
   createdAt: integer('created_at').notNull(),
   lastUsedAt: integer('last_used_at'),
   eventsCursor: integer('events_cursor').notNull().default(0),
+  /** For kind `oauth`: the OAuth client id (its metadata document URL) this caller is the connection of. Null for a key. */
+  oauthClientId: text('oauth_client_id').unique(),
 })
 
 export const callerRecipients = sqliteTable('caller_recipients', {

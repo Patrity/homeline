@@ -68,6 +68,20 @@ describe('callers', () => {
     const core = createTestCore()
     expect(() => createCaller(core, { kind: 'oauth', name: 'connector', anyone: true, permissions: ['send'] })).toThrow()
   })
+  // The client id is how a token is mapped to its caller: one connection per client, and a key never has one.
+  it('stores the OAuth client id of an oauth caller, once per client, and never on a key', () => {
+    const core = createTestCore()
+    const client = 'https://client.example.com/metadata.json'
+    const { caller } = createCaller(core, { kind: 'oauth', name: 'connector', oauthClientId: client, permissions: ['send'], recipients: [person] })
+    expect(caller.oauthClientId).toBe(client)
+    expect(getCaller(core, caller.id)?.oauthClientId).toBe(client)
+    expect(createCaller(core, { kind: 'key', name: 'alerts' }).caller.oauthClientId).toBeNull()
+    expect(() => createCaller(core, { kind: 'oauth', name: 'again', oauthClientId: client })).toThrow(/^client_taken: /)
+    // A key given a client id from untyped code is refused, not stored.
+    expect(() => createCaller(core, { kind: 'key', name: 'k', oauthClientId: client } as never)).toThrow(/^invalid: /)
+    expect(() => createCaller(core, { kind: 'oauth', name: 'long', oauthClientId: `https://client.example.com/${'a'.repeat(500)}` })).toThrow(/^invalid: /)
+    expect(listCallers(core).map(c => c.name).sort()).toEqual(['alerts', 'connector'])
+  })
   it('refuses a duplicate name and out-of-range limits', () => {
     const core = createTestCore()
     createCaller(core, { kind: 'key', name: 'a' })

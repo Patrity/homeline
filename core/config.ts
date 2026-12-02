@@ -23,6 +23,8 @@ export interface Config {
   testRecipient: string | null
   /** Folder holding the migrations' meta/_journal.json; null means locate it (see findMigrationsFolder). */
   migrationsDir: string | null
+  /** The client ids (metadata document URLs) an OAuth client may use; empty means OAuth is off. */
+  oauthClients: string[]
 }
 
 /** The shortest expiry a send may have, in seconds. The configured default and maximum may not be below it. */
@@ -84,6 +86,33 @@ function baseUrl(env: Env): string | null {
   return url.origin
 }
 
+/** The longest client URL accepted in HOMELINE_OAUTH_CLIENTS, in characters. */
+export const MAX_OAUTH_CLIENT_URL_LENGTH = 500
+
+/**
+ * A comma-separated list of client ids, each the URL of a client metadata document: an absolute https: URL with a
+ * path, no query, fragment or credentials, at most 500 characters. A client_id is compared with each entry exactly, so
+ * an entry is kept as written. The error names the variable, never an entry.
+ */
+function oauthClients(env: Env): string[] {
+  const raw = text(env, 'HOMELINE_OAUTH_CLIENTS')
+  if (raw === undefined) return []
+  const invalid = new ConfigError(`HOMELINE_OAUTH_CLIENTS must list https: URLs with a path and no query, fragment or credentials, each at most ${MAX_OAUTH_CLIENT_URL_LENGTH} characters, separated by commas, such as https://client.example.com/metadata.json`)
+  return raw.split(',').map((entry) => {
+    const value = entry.trim()
+    if (value === '' || value.length > MAX_OAUTH_CLIENT_URL_LENGTH || value.includes('?') || value.includes('#')) throw invalid
+    let url: URL
+    try {
+      url = new URL(value)
+    }
+    catch {
+      throw invalid
+    }
+    if (url.protocol !== 'https:' || url.username || url.password || url.pathname === '/' || url.search || url.hash) throw invalid
+    return value
+  })
+}
+
 function authSecret(env: Env): string | null {
   const value = text(env, 'HOMELINE_AUTH_SECRET')
   if (value === undefined) return null
@@ -111,10 +140,17 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError('HOMELINE_DEFAULT_EXPIRY_SECONDS must not exceed HOMELINE_MAX_EXPIRY_SECONDS')
   }
 
+  const base = baseUrl(env)
+  const clients = oauthClients(env)
+  // OAuth tokens are issued for <base URL>/api/mcp, which must be https unless it is the machine itself.
+  if (clients.length > 0 && base !== null && new URL(base).protocol === 'http:' && !isLoopbackHost(new URL(base).hostname)) {
+    throw new ConfigError('HOMELINE_OAUTH_CLIENTS needs HOMELINE_BASE_URL to be an https: URL (plain http is accepted only for loopback)')
+  }
+
   return {
     host: text(env, 'HOMELINE_HOST') ?? '127.0.0.1',
     port: integer(env, 'HOMELINE_PORT', 4747, 1, 65535),
-    baseUrl: baseUrl(env),
+    baseUrl: base,
     authSecret: authSecret(env),
     dataDir: resolve(text(env, 'HOMELINE_DATA_DIR') ?? './data'),
     backend,
@@ -127,6 +163,7 @@ export function loadConfig(env: Env): Config {
     auditRetentionDays: integer(env, 'HOMELINE_AUDIT_RETENTION_DAYS', 90, 1, 3650),
     testRecipient: text(env, 'HOMELINE_TEST_RECIPIENT') ?? null,
     migrationsDir: text(env, 'HOMELINE_MIGRATIONS_DIR') ?? null,
+    oauthClients: clients,
   }
 }
 
@@ -138,6 +175,11 @@ function isLoopbackHost(hostname: string): boolean {
 /** True when the owner's web app is configured: it needs both a base URL and an auth secret. */
 export function webAppEnabled(config: Config): boolean {
   return config.baseUrl !== null && config.authSecret !== null
+}
+
+/** True when OAuth for MCP clients is on: the web app is configured and at least one client is listed. */
+export function oauthEnabled(config: Config): boolean {
+  return webAppEnabled(config) && config.oauthClients.length > 0
 }
 
 /** Startup warnings: when blueBubblesUrl, or the web app's base URL, is neither loopback nor https. */
