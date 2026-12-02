@@ -347,7 +347,7 @@ Claude wants to connect to Homeline
 
 **Reducing the risk of injected instructions.** Message text is returned in a field marked as untrusted content from a third party, never mixed into tool descriptions or instructions. Tools that send are annotated as not read-only, so clients ask the user before calling them.
 
-**Not yet proven.** better-auth's MCP and OAuth provider support is documented to provide custom scopes, a consent page that can grant a subset of them, and a request handler that fits a Nitro route. It has not been run for this design. Two things are unknown: whether it works on SQLite, and which client registration method the target MCP clients use (dynamic registration or client metadata documents; better-auth supports both and enables neither by default). **The first task on this part of the build is to prove OAuth MCP end to end against a local instance.** If it does not fit, MCP by service key is unaffected and only browser-based connectors wait.
+**Not yet proven.** better-auth's MCP and OAuth provider support is documented to provide custom scopes, a consent page that can grant a subset of them, and a request handler that fits a Nitro route. It has not been run for this design. Two things are unknown: whether it works on SQLite, and which client registration method the target MCP clients use (dynamic registration or client metadata documents; better-auth supports both and enables neither by default). **The first task on this part of the build is to prove OAuth MCP end to end against a local instance.** If it does not fit, MCP by service key is unaffected and only browser-based connectors wait. The approach has since been built; what was decided and what is still unproven are under "Amendments from the OAuth step".
 
 ### Web app
 
@@ -664,6 +664,69 @@ Added 2026-12-01, after the MCP endpoint for service keys was built. They were d
 - Attachment tools.
 - Typing and mark-as-read tools.
 - The 2026-07-28 protocol revision.
+
+## Amendments from the OAuth step
+
+Added 2026-12-01, after the OAuth connection for MCP was built. They were decided during the build; the maintainer made three of the decisions (client identity, lifetimes and reconnects) and the rest await his confirmation.
+
+**The library**
+
+- **better-auth's `mcp`, `jwt` and `cimd` plugins** make Homeline an authorization server for one resource, `<base URL>/api/mcp`. Their tables (the clients, codes, access-token rows, refresh tokens, consents and signing keys) are defined in Homeline's own schema and created by its own migrations, in the same SQLite database. There is no second database.
+- **Off unless a client list is set.** OAuth runs only when the web app is on and `HOMELINE_OAUTH_CLIENTS` lists at least one client. Otherwise the plugins are not loaded, the new routes answer 404, the discovery documents answer 404, and `/api/mcp` behaves as it did. A list with the web app off logs a warning at startup. A base URL that is plain `http:` to a host that is not loopback, with a client list, refuses to start.
+- **Access tokens are signed by the `jwt` plugin**, which is configured not to send a second token in a session lookup's response header.
+
+**Who may connect** (decided by the maintainer)
+
+- **Clients are identified by metadata documents, from a list.** A client's id is the https URL of its metadata document. Only ids on the list are accepted, compared exactly; the list is a setting, not a page. Dynamic registration and unauthenticated registration are switched off explicitly. Open registration would let any stranger create client rows on a public server, would make a look-alike client name a phishing aid on the consent screen, and would make every reconnect of a hosted client a new client and a new caller. The list is checked before the library looks a client up, at the authorization route and at the token route (for every place the library could read a client id from, including a basic-auth header), so an unlisted id is never fetched and never stored. A client that sends a signed assertion instead of PKCE is refused unread: Homeline's clients are public.
+- **The refused-client log line.** A refused client id is logged as one line, `OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: <url>`, so the owner can learn a new client's id by trying once. It is once per URL, cut to 200 characters with control and direction characters removed, at most 100 different URLs, and the memory resets every hour, so a stranger can hide a real client's first attempt for an hour at most.
+- **Only plain bearer tokens, only PKCE.** A `DPoP` header is removed before a request reaches the library, so no token is bound to a client key, and `prompt=none` is refused with `interaction_required`.
+
+**What the gate admits**
+
+- **Three library routes**, only while OAuth is on: `GET /api/auth/oauth2/authorize`, `POST /api/auth/oauth2/token` and `GET /api/auth/jwks`. Every other route of the plugins stays closed with the rest of `/api/auth`: dynamic registration, the library's own consent and continue routes, revocation, introspection, userinfo, end-session, the client and consent management routes and the `jwt` plugin's session token. The token route takes a form-encoded body; every other body rule (size cap from the headers, no chunked bodies) still applies to it.
+- **Three owner routes** are added: `POST /api/owner/oauth/describe`, `POST /api/owner/oauth/consent` and `POST /api/owner/callers/{id}/disconnect`. They follow the gate's rules for an owner request.
+- **Discovery documents**, served outside `/api`: `/.well-known/oauth-protected-resource`, the same under `/api/mcp`, and `/.well-known/oauth-authorization-server/api/auth`. GET only, 405 for other methods. The authorization-server document is cut to the twelve fields that describe what Homeline serves, with public clients (`none`) as the only authentication method, so it does not advertise the closed endpoints, client secrets or proof-of-possession, and a field a later version of the library adds is not advertised by accident.
+
+**The sign-in and the consent screen**
+
+- **TOTP always.** An authorization is refused for an owner who has not enrolled TOTP (403 `TOTP_REQUIRED`), so a password alone never authorizes a client. The sign-in step asks for the code like any sign-in, and "trust this device" stays refused.
+- **Consent is always shown.** Every authorization is made to ask for consent, whatever the client asked for and whatever consent was stored before; a stored consent is deleted as soon as its code is issued. The library's own consent endpoints are not reachable. A consent is recorded only by Homeline's owner route, which needs the owner's session with TOTP and its same-origin rule, and which writes Homeline's record and the library's consent together.
+- **What the consent route checks.** The signed query is verified by the library's own function before anything in it is read; the client must still be on the list; the permissions must be at least one and only among those the client asked for; recipients and limits follow the rules for any key; "anyone" cannot be expressed, so a connection can never be set to it. If the library's step fails or answers without a code, Homeline's record is put back as it was, except that a disconnect made meanwhile stands.
+- **The screen** names the client's host, which is the identity the owner should trust, and shows the name the client gives itself as that client's own claim. A first connection starts with `send` ticked alone and an empty list of people; a reconnect starts from the current record. It warns when `send` is combined with a reading permission.
+
+**The connection as a caller**
+
+- **A connection is a caller of kind `oauth`,** keyed by the client id (unique), with the five permissions, a list of people, the three caps and an optional expiry, and it appears with the keys. It is edited like a key, except that "anyone" and a text prefix are not available. A permission added by editing takes effect only after the client connects again, because it must also be in the token.
+- **Reconnect.** The same client id reuses its caller. Approving updates the record in place and brings it back from a disconnect; a past expiry is cleared (a future one is kept), a connection that comes back from a disconnect with `events`, or gains `events`, starts at the end of the log, and the client's earlier refresh tokens are deleted, so an old wider token cannot revive.
+- **Disconnect** (the revoke route does the same for a connection) deletes the client's refresh tokens, access-token rows, stored consent and any code not yet exchanged, in one transaction, and records the time. A token issued at or before that moment is refused, even after a reconnect. A token issued in the same second is refused too, which fails closed. If an approval finishes after a disconnect, its code is withdrawn and the owner sees 409 `disconnected`.
+
+**`/api/mcp` with either credential**
+
+- **The challenge.** A request with no credential, or a bad token, gets 401 with `WWW-Authenticate: Bearer`, naming the protected-resource document in `resource_metadata`; a bad token also carries `error="invalid_token"`. The challenge is built from configuration only.
+- **The record and the token together.** A bearer that is not a key is verified as an access token: signature, issuer, expiry, the client it was issued to, and an audience that is exactly the MCP resource. The call is allowed only if a connection exists for that client, is neither revoked nor expired, and holds the permission, and the permission is also among the token's scopes. So a call needs the permission in both. Everything else (people, caps, expiry) is the record's, read on every call, so narrowing or ending a connection applies at the next call, including to a long-poll already waiting.
+- **Same limits as a key.** A token that fails verification is counted as a failed credential for the client address, as a bad key is, and the answer is the same whatever the reason. The 120 requests a minute for the caller, the long-poll slots and the JSON rule apply, and the tool calls are audited by the core with the connection as actor. The route takes POST only; GET and DELETE answer 405.
+
+**Lifetimes**
+
+- **An access token lasts one hour; a refresh token lasts 30 days** (the maintainer's decision). The 30 days are inactivity: each refresh issues a new refresh token with a fresh 30 days, so a connection in use does not run out. Ending a connection stops the access tokens already issued through the record check and the cut-off, not by their expiry.
+
+**Retention and audit**
+
+- **Pruning** (hourly) also deletes the OAuth rows past their own expiry (access-token rows, refresh tokens, client assertions) and the single-use values past theirs, and client rows more than a day old that belong to no connection and hold no live refresh token. A connection's own client row and a live refresh token stay.
+- **Audit entries**, with the owner as actor: `oauth.consent` (the client id, the permissions granted, whether it was a reconnect, whether an expiry was cleared, how many people, the caps; also refusals and failures), `oauth.deny` and `oauth.revoke` (a disconnect). A refused token on `/api/mcp` is counted, not audited per request. No code, token, verifier, signing key or signed query reaches a log line or an audit entry.
+- **The auth secret also protects the signing keys.** Changing `HOMELINE_AUTH_SECRET` therefore ends every connection as well as breaking TOTP; each client has to be approved again.
+
+**Not built in this step**
+
+- Dynamic client registration.
+- Client secrets and signed client assertions.
+- A page to edit the client list; it is a setting, and a change needs a restart.
+- The library's revocation and introspection endpoints. The owner disconnects from the Keys page.
+- Proof-of-possession (DPoP) tokens.
+
+**Not yet proven**
+
+Nothing here has been tried against a real hosted client. Which client URL a given assistant uses, how it behaves when it is granted less than it asked for, whether it sends request bodies the gate accepts, and the redirects and `__Host-` cookies through a reverse proxy are unknown until a live connection is made.
 
 ## Revised build order
 

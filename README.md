@@ -62,7 +62,9 @@ HOMELINE_BASE_URL=http://localhost:4747     # the exact address you type into th
 HOMELINE_AUTH_SECRET=...                    # at least 32 random characters
 ```
 
-Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies and encrypts the owner's TOTP secret and backup codes. Do not change it once the owner has set up TOTP. After a change the password is still accepted, but the code step fails every time (the server answers 500), with a TOTP code and with a backup code alike; only `pnpm owner reset` followed by `pnpm owner create` lets the owner in again. `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
+A third setting, `HOMELINE_OAUTH_CLIENTS`, is optional: it lets MCP clients connect through a browser sign-in (see "MCP" below).
+
+Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies and encrypts the owner's TOTP secret and backup codes. Do not change it once the owner has set up TOTP. After a change the password is still accepted, but the code step fails every time (the server answers 500), with a TOTP code and with a backup code alike; only `pnpm owner reset` followed by `pnpm owner create` lets the owner in again. A change also ends every OAuth connection (see "Connecting through a browser sign-in" under "MCP"). `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
 
 Create the owner as described under "The owner account", then open the base URL in a browser:
 
@@ -72,7 +74,7 @@ Create the owner as described under "The owner account", then open the base URL 
 
 What each page is for:
 
-- **Keys** lists every key with what it may do, who it may talk to, how much it has used today, when it was last used and its state. A mark shows when two keys receive the same inbound messages. **New key** creates one and shows it once; open a key to change its limits, list, permissions or expiry (press Save after "Remove the expiry"), or to revoke it.
+- **Keys** lists every key, and every OAuth connection, with what it may do, who it may talk to, how much it has used today, when it was last used and its state. A mark shows when two keys receive the same inbound messages. **New key** creates one and shows it once; open a key to change its limits, list, permissions or expiry (press Save after "Remove the expiry"), or to revoke it.
 - **Audit** shows every recorded action, newest first, filtered by key and by action, 50 at a time. The text of a send can be shown on demand.
 - **Status** shows whether Homeline can reach BlueBubbles and the Private API, whether the live feed is connected, the send queue and the event log.
 - **Account** changes the owner's password and signs out.
@@ -206,7 +208,7 @@ These calls are not queued. If Homeline cannot reach BlueBubbles it answers 503 
 
 Homeline also speaks MCP, for agents and assistants that use tools. It is the same service with the same limits: a key can do through MCP only what it can do through the REST API, and every tool call is limited, refused and audited as the matching REST call would be.
 
-The endpoint is `https://homeline.example.com/api/mcp`. It takes a service key in the `Authorization: Bearer` header, and nothing else: a key in the URL is refused, and a web app session is not accepted. Sign-in through a browser (OAuth), which hosted assistants' connectors need, is not built yet, so for now the client has to be able to send a header.
+The endpoint is `https://homeline.example.com/api/mcp`. It takes a service key in the `Authorization: Bearer` header, or an access token from a browser sign-in (see "Connecting through a browser sign-in" below). Nothing else is accepted: a key or token in the URL is refused, and a web app session is not accepted.
 
 | Tool | Needs | What it does |
 |---|---|---|
@@ -217,7 +219,7 @@ The endpoint is `https://homeline.example.com/api/mcp`. It takes a service key i
 | `react` | `react` | Adds a tapback to a message, or removes one with `remove: true` |
 | `check_inbox` | `events` | Returns new messages, tapbacks and delivery news, and can wait for one (`wait`, up to 25 seconds) |
 
-Add it to an MCP client that can send a header. The exact form depends on the client; the common shape is a server entry like this:
+To use a key, add it to an MCP client that can send a header. The exact form depends on the client; the common shape is a server entry like this:
 
 ```json
 {
@@ -246,5 +248,34 @@ Things to know:
 - **Errors.** A refusal comes back as a tool result marked as an error, holding `{"error":{"code":"...","message":"..."}}` with the same codes as the REST API. Where the REST API would send `Retry-After` (a limit reached, or BlueBubbles unreachable) the error holds `retry_after_seconds`. A send that failed at once also holds the `message`, with its id, beside the error. A call with arguments of the wrong type is answered by the MCP library with its own plain-text error, also marked as an error.
 - **Limits.** Each MCP request counts against the key's 120 requests a minute, as one call; a batch of several messages in one request is refused. `check_inbox` with a `wait` shares the two long-poll slots with `GET /api/v1/events`.
 - **Protocol.** The endpoint is stateless and answers with plain JSON: no sessions and no event stream, so `GET` and `DELETE` on it answer 405. It serves the protocol revisions up to 2025-11-25; a client that only speaks a newer one cannot connect.
+
+### Connecting through a browser sign-in
+
+Some MCP clients cannot be given a header: an assistant's connector, or a command-line client's sign-in flow. They connect through a browser sign-in (OAuth) instead. The key method above still works, and you can use both at once.
+
+It is off until the web app is on and `HOMELINE_OAUTH_CLIENTS` lists at least one client. A client is identified by its client URL: the https address of its client metadata document, which it publishes itself. There is no open registration. A client whose URL is not on your list is refused, and nothing it sends is stored.
+
+```sh
+HOMELINE_OAUTH_CLIENTS=https://client.example.com/metadata.json,https://other.example.org/oauth/client.json
+```
+
+- **The format.** Client URLs separated by commas. Each is an `https:` URL with a path, no query, no fragment and no credentials, at most 500 characters, and is compared exactly as written. Homeline refuses to start on a list that does not fit.
+- **The base URL must be https.** `HOMELINE_BASE_URL` has to be an `https:` address, because tokens are issued for `<base URL>/api/mcp`. Plain `http:` is accepted only for loopback, to try it on the machine itself. With a list but no web app, Homeline starts, warns, and leaves OAuth off.
+- **Learning a client's URL.** Try to connect once. Homeline refuses the client and writes one log line, `OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: <url>`. At most one line is written for each URL in an hour. Check that the URL is the client you expect, add it to the list, and restart Homeline.
+
+When a client connects:
+
+1. The client sends you to Homeline in your browser. You sign in with your password and your authenticator code, as for the web app. Your account must have the authenticator set up first; without it, no client can connect.
+2. Homeline shows its own screen, not the client's. It names the client's host, which is the thing to trust. The name the client gives itself is shown as its own claim.
+3. You choose what the connection may do: the permissions (only those the client asked for), the people and chats it may talk to, and the limits. `send` alone is ticked to begin with, and the list of people starts empty. A connection can never be set to "anyone". If you tick `send` together with `read` or `events`, the screen warns you: an assistant that reads messages can be steered by what a message says, so list only people you trust to text it.
+4. **Allow** sends you back to the client, which is now connected. **Deny** sends it back with a refusal.
+
+A connection is a caller like a key. It appears under Keys, marked as a connection, with the same limits and the same audit entries: every tool call is recorded with the connection as its actor, and so are approvals, denials and disconnects. You can change its people and limits there. A permission you add there takes effect only after the client connects again, because the permission also has to be in the token the client holds. **Disconnect** ends the connection at once: the client's tokens stop working on its next call, and it has to be approved again.
+
+When the same client connects again, it reuses its connection, and Homeline shows the screen again with the current settings filled in. Every authorization shows the screen, whether or not the client connected before.
+
+An access token lasts an hour, and the client renews it by itself. A connection that has not been used for 30 days has to be approved again. Changing `HOMELINE_AUTH_SECRET` ends every connection, because it also protects the keys that sign the tokens; connect each client again afterwards.
+
+Give the client only the MCP address, `https://homeline.example.com/api/mcp`. It finds the sign-in address and the rest by itself, from the answer to its first request.
 
 Homeline is not affiliated with BlueBubbles or Apple.
