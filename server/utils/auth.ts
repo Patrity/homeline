@@ -345,8 +345,10 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
       throw new APIError('BAD_REQUEST', { error: 'invalid_target', error_description: 'This server issues tokens only for its MCP endpoint.' })
     }
     // A consent is removed as soon as its code is issued (see the after hook); one left by a failure in between is
-    // removed here.
-    await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
+    // removed here, but only for a request that carries the owner's session (with TOTP: any other was refused above). A
+    // request without one changes no row: anyone may send it. A leftover consent cannot skip the consent page anyway,
+    // as every request from outside carries prompt=consent and prompt=none is refused.
+    if (found) await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
     const changed: Record<string, unknown> = { ...params }
     if (resources.length === 0) changed.resource = mcpResource
     // Anything but one string is left for the library to refuse.

@@ -600,6 +600,24 @@ describe('the consent page', () => {
     expect(codes()).toBe(before)
   })
 
+  // A stranger can send an authorization request for a listed client; it must change nothing the owner holds.
+  it('leaves a stored consent alone for a request that carries no session of the owner', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.164'
+    await connected(core, auth, address)
+    const userId = (core.db.$client.prepare('select id from user').get() as { id: string }).id
+    const { adapter } = await auth.$context
+    await adapter.create({ model: 'oauthConsent', data: { clientId: CLIENT, userId, scopes: ['send'], resources: [RESOURCE], requestedUserInfoClaims: [], createdAt: new Date(), updatedAt: new Date() } })
+    const stored = core.db.$client.prepare('select * from oauth_consent').all()
+    expect(stored).toHaveLength(1)
+    for (const cookie of [undefined, 'better-auth.session_token=not-a-session']) {
+      const response = await auth.handler(get(authorizePath({ challenge: pkce().challenge }), { address: '192.0.2.165', ...(cookie ? { cookie } : {}) }))
+      expect(await destination(response)).toMatch(/^\/oauth\/login\?/)
+      expect(core.db.$client.prepare('select * from oauth_consent').all()).toEqual(stored)
+    }
+  })
+
   it('keeps no consent once the code is issued', async () => {
     const core = oauthCore()
     const { auth } = oauthAuth(core)
