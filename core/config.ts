@@ -140,6 +140,7 @@ export function loadConfig(env: Env): Config {
     throw new ConfigError('HOMELINE_DEFAULT_EXPIRY_SECONDS must not exceed HOMELINE_MAX_EXPIRY_SECONDS')
   }
 
+  checkTestClientMetadata(env, backend)
   const base = baseUrl(env)
   const clients = oauthClients(env)
   // OAuth tokens are issued for <base URL>/api/mcp, which must be https unless it is the machine itself.
@@ -165,6 +166,28 @@ export function loadConfig(env: Env): Config {
     migrationsDir: text(env, 'HOMELINE_MIGRATIONS_DIR') ?? null,
     oauthClients: clients,
   }
+}
+
+/**
+ * HOMELINE_TEST_CLIENT_METADATA is a seam for the server's own tests (server/utils/auth.ts reads it): client metadata
+ * documents served from the environment in place of the network. It is refused at startup on anything but the fake
+ * backend, and when it is not a JSON list of documents that each name their client, so it can neither be left set on
+ * a real deployment unnoticed nor break requests later.
+ */
+function checkTestClientMetadata(env: Env, backend: Config['backend']): void {
+  const raw = text(env, 'HOMELINE_TEST_CLIENT_METADATA')
+  if (raw === undefined) return
+  if (backend !== 'fake') {
+    throw new ConfigError('HOMELINE_TEST_CLIENT_METADATA is for Homeline\'s own tests and works only with HOMELINE_BACKEND=fake: remove it')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    parsed = null
+  }
+  const ok = Array.isArray(parsed) && parsed.every(d => typeof d === 'object' && d !== null && typeof (d as { client_id?: unknown }).client_id === 'string')
+  if (!ok) throw new ConfigError('HOMELINE_TEST_CLIENT_METADATA must be a JSON list of client metadata documents, each with a client_id')
 }
 
 function isLoopbackHost(hostname: string): boolean {

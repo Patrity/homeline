@@ -179,4 +179,15 @@ describe('configWarnings', () => {
     expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_AUTH_SECRET: 'a'.repeat(32), HOMELINE_OAUTH_CLIENTS: listed }))).toEqual([])
     expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake' }))).toEqual([])
   })
+
+  // The seam the server's own tests use to supply client documents must never sit unnoticed on a real deployment.
+  it('refuses the test-only client documents on a real backend, or when they are not a list of documents', () => {
+    const documents = JSON.stringify([{ client_id: 'https://client.example.com/metadata.json' }])
+    expect(() => loadConfig({ BLUEBUBBLES_PASSWORD: 'x', HOMELINE_TEST_CLIENT_METADATA: documents })).toThrow('HOMELINE_TEST_CLIENT_METADATA')
+    expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_TEST_CLIENT_METADATA: '{}' })).toThrow('HOMELINE_TEST_CLIENT_METADATA')
+    expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_TEST_CLIENT_METADATA: '[{}]' })).toThrow('HOMELINE_TEST_CLIENT_METADATA')
+    expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_TEST_CLIENT_METADATA: 'not json' })).toThrow('HOMELINE_TEST_CLIENT_METADATA')
+    expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_TEST_CLIENT_METADATA: documents })).not.toThrow()
+    expect(() => loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_TEST_CLIENT_METADATA: ' ' })).not.toThrow()
+  })
 })
