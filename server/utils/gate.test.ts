@@ -3,7 +3,7 @@ import { createCaller, authenticateKey } from '../../core/callers/callers'
 import { createTestCore, person } from '../../core/testing'
 import { clientAddress } from './client-address'
 import { createFailureLimiter, type FailureLimiter } from './failures'
-import { AUTH_ROUTES, gateResponse, GateUnavailable, gateWithSession, isListedWebAppRoute, MAX_BODY_BYTES, OWNER_ROUTES, runGate, type GateOutcome, type OwnerSession, type WebApp } from './gate'
+import { AUTH_ROUTES, bearerChallenge, gateResponse, GateUnavailable, gateWithSession, isListedWebAppRoute, MAX_BODY_BYTES, OAUTH_ROUTES, OWNER_ROUTES, runGate, type GateOutcome, type OAuthGate, type OwnerSession, type WebApp } from './gate'
 import { createRequestLimiter, type RequestLimiter } from './requests'
 
 let clock: ReturnType<typeof createTestCore>
@@ -282,6 +282,7 @@ describe('the web app routes', () => {
     expect(OWNER_ROUTES.map(r => `${r.method} ${r.path}`)).toEqual([
       'GET /api/owner/me', 'GET /api/owner/callers', 'POST /api/owner/callers', 'PATCH /api/owner/callers/:id',
       'POST /api/owner/callers/:id/revoke', 'GET /api/owner/audit', 'GET /api/owner/status', 'POST /api/owner/passthrough',
+      'POST /api/owner/oauth/describe', 'POST /api/owner/oauth/consent', 'POST /api/owner/callers/:id/disconnect',
     ])
   })
 
@@ -670,5 +671,231 @@ describe('the web app routes', () => {
       rejected(o, 401, 'unauthenticated')
       expect(failures.failed).toEqual([])
     })
+  })
+})
+
+describe('OAuth for MCP clients', () => {
+  const ORIGIN = 'https://homeline.example.com'
+  const COOKIE = '__Host-homeline.session_token'
+  const SESSION_COOKIE = `${COOKIE}=signed.value`
+  const OWNER: OwnerSession = { userId: 'user_1', email: 'owner@example.com', totpEnabled: true }
+  const NO_TOTP: OwnerSession = { ...OWNER, totpEnabled: false }
+  const ADDRESS = '192.0.2.50'
+  const webApp: WebApp = { origin: ORIGIN, sessionCookie: COOKIE }
+  const OAUTH: OAuthGate = { resourceMetadata: `${ORIGIN}/.well-known/oauth-protected-resource/api/mcp` }
+  const CHALLENGE = `Bearer resource_metadata="${OAUTH.resourceMetadata}"`
+  /** What a client sends as its access token: anything that is not a Homeline key. */
+  const ACCESS_TOKEN = 'eyJhbGciOiJFZERTQSJ9.eyJhenAiOiJ4In0.c2lnbmF0dXJl'
+  const FORM = { 'content-type': 'application/x-www-form-urlencoded', 'content-length': '40' }
+
+  /** The gate with OAuth on (`on`, the default) or off, the web app on. */
+  function run(method: string, url: string, headers: Record<string, string> = {}, opts: { on?: boolean; session?: OwnerSession | null; client?: string } = {}): GateOutcome {
+    return runGate(
+      { method, url, routerPath: routerView(url), headers: new Headers(headers), client: opts.client ?? ADDRESS },
+      {
+        ...deps(),
+        webApp: () => webApp,
+        ...(opts.on === false ? {} : { oauth: OAUTH }),
+        ...('session' in opts ? { session: opts.session } : {}),
+      },
+    )
+  }
+  /** The headers each admitted route is sent with by a real client. */
+  const sent = (r: { method: string; path: string }) => (r.path === '/api/auth/oauth2/token' ? FORM : {})
+
+  it('admits exactly three library routes', () => {
+    expect(OAUTH_ROUTES.map(r => `${r.method} ${r.path}`)).toEqual([
+      'GET /api/auth/oauth2/authorize', 'POST /api/auth/oauth2/token', 'GET /api/auth/jwks',
+    ])
+  })
+  it('passes each with OAuth on, and answers 404 with it off, without looking anything up', () => {
+    for (const r of OAUTH_ROUTES) {
+      expect(run(r.method, r.path, sent(r)), `${r.method} ${r.path}`).toEqual({ action: 'pass' })
+      rejected(run(r.method, r.path, sent(r), { on: false }), 404, 'not_found')
+      // Absent means off too.
+      rejected(runGate({ method: r.method, url: r.path, routerPath: r.path, headers: new Headers(sent(r)), client: ADDRESS }, { ...deps(), webApp: () => webApp }), 404, 'not_found')
+    }
+    expect(failures.failed).toEqual([])
+  })
+  it('refuses each with another method, or another shape, with 404', () => {
+    for (const [method, path] of [
+      ['POST', '/api/auth/oauth2/authorize'], ['HEAD', '/api/auth/oauth2/authorize'], ['GET', '/api/auth/oauth2/token'], ['PUT', '/api/auth/oauth2/token'],
+      ['POST', '/api/auth/jwks'], ['HEAD', '/api/auth/jwks'], ['GET', '/api/auth/oauth2/authorize/x'], ['POST', '/api/auth/oauth2/token/x'],
+      ['GET', '/api/auth/JWKS'], ['GET', '/api/auth/oauth2/Authorize'],
+    ] as const) rejected(run(method, path, FORM), 404, 'not_found')
+  })
+  // The library's own consent and continue routes would issue a code without Homeline's consent screen; consent is
+  // recorded only by Homeline's owner route.
+  it('keeps every other route of the OAuth plugins unreachable, the consent and continue routes among them', () => {
+    for (const [method, path] of [
+      ['POST', '/api/auth/oauth2/consent'], ['POST', '/api/auth/oauth2/continue'], ['POST', '/api/auth/oauth2/register'],
+      ['POST', '/api/auth/oauth2/revoke'], ['POST', '/api/auth/oauth2/introspect'], ['GET', '/api/auth/oauth2/userinfo'],
+      ['GET', '/api/auth/oauth2/end-session'], ['POST', '/api/auth/oauth2/end-session/confirm'], ['GET', '/api/auth/token'],
+      ['GET', '/api/auth/oauth2/public-client'], ['POST', '/api/auth/oauth2/public-client-prelogin'], ['GET', '/api/auth/oauth2/get-client'],
+      ['POST', '/api/auth/oauth2/update-client'], ['GET', '/api/auth/oauth2/get-consents'], ['POST', '/api/auth/oauth2/update-consent'],
+      ['GET', '/api/auth/.well-known/oauth-authorization-server'], ['POST', '/api/auth/admin/oauth2/create-client'],
+    ] as const) {
+      rejected(run(method, path, { ...FORM, cookie: SESSION_COOKIE, origin: ORIGIN }, { session: OWNER }), 404, 'not_found')
+    }
+    expect(failures.failed).toEqual([])
+  })
+  it('takes a form-encoded body, and only that, at the token route', () => {
+    const token = (headers: Record<string, string>) => run('POST', '/api/auth/oauth2/token', headers)
+    rejected(token({ 'content-type': 'application/json', 'content-length': '40' }), 415, 'invalid')
+    rejected(token({ 'content-type': 'text/plain', 'content-length': '40' }), 415, 'invalid')
+    rejected(token({ 'content-type': 'multipart/form-data; boundary=x', 'content-length': '40' }), 415, 'invalid')
+    rejected(token({ 'content-length': '40' }), 415, 'invalid')
+    rejected(token({ 'content-type': 'application/json', 'content-length': '0' }), 415, 'invalid')
+    pass(token({ 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8', 'content-length': '40' }))
+    pass(token({ 'content-type': 'Application/X-WWW-Form-Urlencoded', 'content-length': '40' }))
+  })
+  it('caps the token route\'s body and refuses a chunked one, as everywhere', () => {
+    rejected(run('POST', '/api/auth/oauth2/token', { ...FORM, 'content-length': String(MAX_BODY_BYTES + 1) }), 413, 'too_large')
+    rejected(run('POST', '/api/auth/oauth2/token', { 'content-type': FORM['content-type'], 'transfer-encoding': 'chunked' }), 411, 'length_required')
+  })
+  it('refuses a locked-out address on all three with 429', () => {
+    for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+    for (const r of OAUTH_ROUTES) {
+      const o = run(r.method, r.path, sent(r))
+      rejected(o, 429, 'rate_limited')
+      expect(Number(headersOf(o)['retry-after'])).toBeGreaterThan(0)
+      pass(run(r.method, r.path, sent(r), { client: '192.0.2.51' }))
+    }
+  })
+  // An authorization request is a browser navigation with its parameters in the query; none of the names the
+  // protocol or the library's signed query uses is taken for a credential, and the rule still holds for the rest.
+  it('passes an authorization request with every parameter a client and the library send, and still refuses a credential in its URL', () => {
+    const query = new URLSearchParams({
+      response_type: 'code', client_id: 'https://client.example.com/metadata.json', redirect_uri: 'http://127.0.0.1:33418/callback',
+      code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', code_challenge_method: 'S256', state: 'xyz', scope: 'send read offline_access',
+      resource: `${ORIGIN}/api/mcp`, prompt: 'consent', login_hint: 'owner@example.com', nonce: 'n', exp: '1764600000', ba_iat: '1764599400000',
+      ba_param: 'client_id', sig: 'c2lnbmF0dXJl',
+    })
+    pass(run('GET', `/api/auth/oauth2/authorize?${query}`))
+    for (const name of ['token', 'access_token', 'key', 'password']) {
+      rejected(run('GET', `/api/auth/oauth2/authorize?${query}&${name}=x`), 400, 'credential_in_url')
+    }
+  })
+  it('is on the web app\'s list only with OAuth on', () => {
+    for (const r of OAUTH_ROUTES) {
+      expect(isListedWebAppRoute(r.method, r.path, true)).toBe(true)
+      expect(isListedWebAppRoute(r.method, r.path, false)).toBe(false)
+      expect(isListedWebAppRoute(r.method, r.path)).toBe(false)
+    }
+    expect(isListedWebAppRoute('POST', '/api/auth/oauth2/consent', true)).toBe(false)
+  })
+  it('loads the web app for an admitted route only when OAuth is on', async () => {
+    for (const on of [true, false]) {
+      let loads = 0
+      const r = await gateWithSession(
+        { method: 'GET', url: '/api/auth/jwks', routerPath: '/api/auth/jwks', headers: new Headers(), client: ADDRESS },
+        {
+          ...deps(),
+          ...(on ? { oauth: OAUTH } : {}),
+          onError: () => {},
+          lookupSession: async () => OWNER,
+          loadWebApp: async () => {
+            loads++
+            return webApp
+          },
+        },
+      )
+      expect(r).toMatchObject(on ? { action: 'pass' } : { action: 'respond', status: 404 })
+      expect(loads).toBe(on ? 1 : 0)
+    }
+  })
+
+  describe('the owner routes the consent page uses', () => {
+    const NEW = [['POST', '/api/owner/oauth/describe'], ['POST', '/api/owner/oauth/consent'], ['POST', '/api/owner/callers/clr_1/disconnect']] as const
+    const own = (extra: Record<string, string> = {}) => ({ 'cookie': SESSION_COOKIE, 'origin': ORIGIN, 'content-type': 'application/json', ...extra })
+    it('follow every owner rule, with OAuth on or off', () => {
+      for (const on of [true, false]) {
+        for (const [method, path] of NEW) {
+          expect(run(method, path, own(), { on, session: OWNER })).toEqual({ action: 'pass', owner: OWNER })
+          expect(run(method, path, own(), { on })).toEqual({ action: 'session' })
+          rejected(run(method, path, own({ authorization: `Bearer ${goodKey}` }), { on, session: OWNER }), 403, 'owner_session_required')
+          rejected(run(method, path, {}, { on }), 401, 'unauthenticated')
+          rejected(run(method, path, own(), { on, session: null }), 401, 'unauthenticated')
+          rejected(run(method, path, own({ origin: 'https://evil.example' }), { on, session: OWNER }), 403, 'bad_origin')
+          rejected(run(method, path, own(), { on, session: NO_TOTP }), 403, 'totp_required')
+          rejected(run(method, path, own({ 'content-length': '5', 'content-type': 'application/x-www-form-urlencoded' }), { on, session: OWNER }), 415, 'invalid')
+          rejected(run('GET', path, own(), { on, session: OWNER }), 404, 'not_found')
+        }
+      }
+      expect(failures.failed).toEqual([])
+    })
+  })
+
+  describe('/api/mcp', () => {
+    it('answers a request with no credential 401 with a challenge naming the resource metadata, not counted', () => {
+      for (const method of ['POST', 'GET', 'DELETE']) {
+        const o = run(method, '/api/mcp')
+        rejected(o, 401, 'unauthenticated')
+        expect(headersOf(o)['www-authenticate']).toBe(CHALLENGE)
+      }
+      expect(failures.failed).toEqual([])
+    })
+    it('passes a bearer that is not a key with the token and no caller, looking nothing up and counting nothing', () => {
+      requests = createRequestLimiter({ perMinute: 1 })
+      let looked = 0
+      for (let i = 0; i < 3; i++) {
+        const o = runGate(
+          { method: 'POST', url: '/api/mcp', routerPath: '/api/mcp', headers: new Headers({ 'authorization': `Bearer ${ACCESS_TOKEN}`, 'content-type': 'application/json', 'content-length': '20' }), client: ADDRESS },
+          { ...deps(), oauth: OAUTH, authenticate: (key) => {
+            looked++
+            return authenticate(key)
+          } },
+        )
+        expect(o).toEqual({ action: 'pass', bearer: ACCESS_TOKEN })
+      }
+      for (const method of ['GET', 'DELETE']) expect(run(method, '/api/mcp', { authorization: `bearer  ${ACCESS_TOKEN} ` })).toEqual({ action: 'pass', bearer: ACCESS_TOKEN })
+      expect(looked).toBe(0)
+      expect(failures.failed).toEqual([])
+      // The token took nothing from the request limit: the one request a minute is still there for a key.
+      pass(run('GET', '/api/mcp', { authorization: `Bearer ${goodKey}` }))
+    })
+    it('refuses a locked-out address before it passes a token', () => {
+      for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+      rejected(run('POST', '/api/mcp', { authorization: `Bearer ${ACCESS_TOKEN}` }), 429, 'rate_limited')
+    })
+    it('handles a key exactly as with OAuth off', () => {
+      expect(run('POST', '/api/mcp', { authorization: `Bearer ${goodKey}` })).toMatchObject({ action: 'pass', caller: { name: 'alerts' } })
+      const o = run('POST', '/api/mcp', { authorization: 'Bearer hl_wrong' })
+      rejected(o, 401, 'unauthenticated')
+      expect(headersOf(o)['www-authenticate']).toBe('Bearer')
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+    it('counts an Authorization header that is not a bearer as a failed credential', () => {
+      rejected(run('POST', '/api/mcp', { authorization: 'Basic eDp5' }), 401, 'unauthenticated')
+      rejected(run('POST', '/api/mcp', { authorization: 'Bearer' }), 401, 'unauthenticated')
+      expect(failures.failed).toEqual([ADDRESS, ADDRESS])
+    })
+    it('still knows no other method or shape', () => {
+      for (const [method, path] of [['PUT', '/api/mcp'], ['PATCH', '/api/mcp'], ['POST', '/api/mcp/x'], ['GET', '/api/mcps']] as const) {
+        rejected(run(method, path, { authorization: `Bearer ${ACCESS_TOKEN}` }), 404, 'not_found')
+      }
+    })
+    it('passes no token on any other route: there a bearer that is not a key is a failed key', () => {
+      const o = run('GET', '/api/v1/me', { authorization: `Bearer ${ACCESS_TOKEN}` })
+      rejected(o, 401, 'unauthenticated')
+      expect(headersOf(o)['www-authenticate']).toBe('Bearer')
+      const none = run('GET', '/api/v1/me')
+      expect(headersOf(none)['www-authenticate']).toBe('Bearer')
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+    it('with OAuth off, answers and counts exactly as before', () => {
+      const none = run('POST', '/api/mcp', {}, { on: false })
+      rejected(none, 401, 'unauthenticated')
+      expect(headersOf(none)['www-authenticate']).toBe('Bearer')
+      const token = run('POST', '/api/mcp', { authorization: `Bearer ${ACCESS_TOKEN}` }, { on: false })
+      rejected(token, 401, 'unauthenticated')
+      expect(headersOf(token)['www-authenticate']).toBe('Bearer')
+      expect(failures.failed).toEqual([ADDRESS])
+    })
+  })
+
+  it('builds the challenge from the resource metadata URL', () => {
+    expect(bearerChallenge(null)).toBe('Bearer')
+    expect(bearerChallenge(OAUTH.resourceMetadata)).toBe(CHALLENGE)
   })
 })

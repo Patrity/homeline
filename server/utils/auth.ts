@@ -12,6 +12,7 @@ import { recordAudit, type Actor, type AuditInput } from '../../core/audit/audit
 import { oauthEnabled, webAppEnabled } from '../../core/config'
 import * as schema from '../../core/db/schema'
 import type { Core } from '../../core/index'
+import { bearerChallenge } from './gate'
 
 /** Sign-in, second-factor and password-change attempts allowed per address in RATE_WINDOW_SECONDS. */
 const ATTEMPTS_PER_WINDOW = 5
@@ -521,6 +522,19 @@ const instances = new WeakMap<Core, Auth>()
 /** The resource OAuth access tokens are issued for, `<base URL>/api/mcp`, or null when OAuth is off. */
 export function oauthResource(core: Core): string | null {
   return oauthEnabled(core.config) ? `${core.config.baseUrl}${MCP_PATH}` : null
+}
+
+/**
+ * The URL of the resource's metadata document, `<base URL>/.well-known/oauth-protected-resource/api/mcp` (RFC 9728
+ * section 3.1, where the mcp plugin serves it), or null when OAuth is off. A 401 on /api/mcp names it.
+ */
+export function oauthResourceMetadata(core: Core): string | null {
+  return oauthEnabled(core.config) ? `${core.config.baseUrl}/.well-known/oauth-protected-resource${MCP_PATH}` : null
+}
+
+/** The WWW-Authenticate value of a 401 on /api/mcp, as the gate sends it: it names the resource's metadata when OAuth is on. */
+export function mcpChallenge(core: Core): string {
+  return bearerChallenge(oauthResourceMetadata(core))
 }
 
 /**

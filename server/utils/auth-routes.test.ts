@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { createTestCore } from '../../core/testing'
 import { getAuth } from './auth'
 import { createFailureLimiter } from './failures'
-import { AUTH_ROUTES, runGate } from './gate'
+import { AUTH_ROUTES, OAUTH_ROUTES, runGate, type OAuthGate } from './gate'
 import { createRequestLimiter } from './requests'
 
 const BASE_PATH = '/api/auth'
@@ -31,11 +31,12 @@ function concrete(pattern: string): string {
   return pattern.split('/').map(segment => (segment.startsWith(':') || segment.includes('*') ? 'x' : segment)).join('/')
 }
 
-function gate(method: string, path: string) {
+function gate(method: string, path: string, opts: { oauth?: OAuthGate; contentType?: string } = {}) {
   const core = createTestCore()
   return runGate(
-    { method, url: path, routerPath: path, headers: new Headers({ 'content-type': 'application/json' }), client: '192.0.2.40' },
+    { method, url: path, routerPath: path, headers: new Headers({ 'content-type': opts.contentType ?? 'application/json' }), client: '192.0.2.40' },
     {
+      ...(opts.oauth ? { oauth: opts.oauth } : {}),
       authenticate: () => null,
       failures: createFailureLimiter(core.clock),
       requests: createRequestLimiter(),
@@ -76,5 +77,52 @@ describe('the auth routes the gate admits', () => {
       expect(all.some(e => e.method === method && e.path === path), `${method} ${path} exists`).toBe(true)
       expect(gate(method!, path!)).toMatchObject({ status: 404 })
     }
+  })
+})
+
+// With OAuth on, the plugins add some forty endpoints. Exactly three are meant to be reachable; the library's own
+// consent and continue routes in particular would issue a code without Homeline's consent screen.
+describe('the auth routes the gate admits with OAuth on', () => {
+  const core = createTestCore({ env: {
+    HOMELINE_BASE_URL: 'https://homeline.example.com',
+    HOMELINE_AUTH_SECRET: randomBytes(32).toString('base64'),
+    HOMELINE_OAUTH_CLIENTS: 'https://client.example.com/metadata.json',
+  } })
+  const auth = getAuth(core)!
+  const all = endpoints(auth)
+  const oauth: OAuthGate = { resourceMetadata: 'https://homeline.example.com/.well-known/oauth-protected-resource/api/mcp' }
+  const listed = (method: string, path: string) => [...AUTH_ROUTES, ...OAUTH_ROUTES].some(r => r.method === method && r.path === path)
+  /** The content type a real client sends to the route: the token route takes a form. */
+  const typeFor = (path: string) => (path === '/api/auth/oauth2/token' ? 'application/x-www-form-urlencoded' : 'application/json')
+
+  it('builds the instance with the OAuth plugins and their endpoints', () => {
+    for (const [method, path] of [['POST', '/api/auth/oauth2/consent'], ['POST', '/api/auth/oauth2/continue'], ['POST', '/api/auth/oauth2/register'], ['GET', '/api/auth/token']]) {
+      expect(all.some(e => e.method === method && e.path === path), `${method} ${path} exists`).toBe(true)
+    }
+  })
+  it('lists only OAuth endpoints the instance really serves, with that method, and none server-only', () => {
+    for (const route of OAUTH_ROUTES) {
+      const match = all.find(e => e.method === route.method && e.path === route.path)
+      expect(match, `${route.method} ${route.path}`).toBeDefined()
+      expect(match!.serverOnly, `${route.method} ${route.path} is server-only`).toBe(false)
+    }
+  })
+  it('refuses every endpoint outside the two lists with 404, and passes the listed ones', () => {
+    const refused: string[] = []
+    for (const e of all) {
+      const outcome = gate(e.method, concrete(e.path), { oauth, contentType: typeFor(e.path) })
+      if (listed(e.method, e.path)) expect(outcome, `${e.method} ${e.path}`).toEqual({ action: 'pass' })
+      else {
+        expect(outcome, `${e.method} ${e.path}`).toMatchObject({ action: 'reject', status: 404, code: 'not_found' })
+        refused.push(`${e.method} ${e.path}`)
+      }
+    }
+    // The library's consent and continue routes, registration, and the jwt plugin's session token are among them.
+    for (const route of ['POST /api/auth/oauth2/consent', 'POST /api/auth/oauth2/continue', 'POST /api/auth/oauth2/register', 'GET /api/auth/token', 'POST /api/auth/oauth2/authorize']) {
+      expect(refused, route).toContain(route)
+    }
+  })
+  it('admits none of the OAuth endpoints with OAuth off at the gate', () => {
+    for (const route of OAUTH_ROUTES) expect(gate(route.method, route.path, { contentType: typeFor(route.path) })).toMatchObject({ status: 404 })
   })
 })

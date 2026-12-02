@@ -155,4 +155,24 @@ describe('the gate in front of the owner routes, through the server', async () =
     expect(unlisted.status).toBe(404)
     expect(unlisted.headers.getSetCookie()).toEqual([])
   })
+  // With the web app on but no OAuth client listed, OAuth is off: nothing of it is reachable and /api/mcp answers as it
+  // always has. Last in the file: its one bad bearer is the tenth failed credential from this address.
+  it('with OAuth off, answers 404 for the metadata documents and the OAuth routes, and /api/mcp as before', async () => {
+    for (const path of ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/api/mcp', '/.well-known/oauth-authorization-server/api/auth']) {
+      const res = await fetch(path)
+      expect(res.status, path).toBe(404)
+      expect(await res.json()).toEqual({ error: { code: 'not_found', message: 'No such route.' } })
+    }
+    for (const [method, path] of [['GET', '/api/auth/oauth2/authorize?client_id=x'], ['POST', '/api/auth/oauth2/token'], ['GET', '/api/auth/jwks'], ['POST', '/api/auth/oauth2/register']] as const) {
+      const res = await fetch(path, { method, headers: { 'content-type': 'application/x-www-form-urlencoded' }, ...(method === 'POST' ? { body: 'a=b' } : {}) })
+      expect(res.status, path).toBe(404)
+    }
+    const none = await fetch('/api/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+    expect(none.status).toBe(401)
+    expect(none.headers.get('www-authenticate')).toBe('Bearer')
+    const token = await fetch('/api/mcp', { method: 'POST', headers: { 'content-type': 'application/json', 'authorization': 'Bearer eyJhbGciOiJFZERTQSJ9.e30.c2ln' }, body: '{}' })
+    expect(token.status).toBe(401)
+    expect(token.headers.get('www-authenticate')).toBe('Bearer')
+    expect(await token.json()).toEqual({ error: { code: 'unauthenticated', message: 'The key is not valid.' } })
+  })
 })

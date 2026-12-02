@@ -1,3 +1,4 @@
+import { KEY_PREFIX } from '../../core/callers/keys'
 import type { Caller } from '../../core/types'
 import type { FailureLimiter } from './failures'
 import type { RequestLimiter } from './requests'
@@ -20,9 +21,15 @@ export interface WebApp {
   /** The name of the cookie the auth instance reads the session from. */
   sessionCookie: string
 }
+/** What the gate needs to know about OAuth for MCP clients when it is on. */
+export interface OAuthGate {
+  /** The URL of the protected-resource metadata for /api/mcp, named in the challenge of a 401 there. */
+  resourceMetadata: string
+}
 
 export type GateOutcome =
-  | { action: 'pass'; caller?: Caller; owner?: OwnerSession }
+  /** `bearer`: on /api/mcp with OAuth on, a bearer that is not a key, for the route to verify as an access token. */
+  | { action: 'pass'; caller?: Caller; owner?: OwnerSession; bearer?: string }
   | { action: 'reject'; status: number; code: string; message: string; headers?: Record<string, string> }
   /** An owner route has passed every check that needs no session: look the session up and run the gate again with it. */
   | { action: 'session' }
@@ -48,7 +55,28 @@ export const OWNER_ROUTES: ReadonlyArray<{ method: 'GET' | 'POST' | 'PATCH'; pat
   { method: 'GET', path: '/api/owner/audit' },
   { method: 'GET', path: '/api/owner/status' },
   { method: 'POST', path: '/api/owner/passthrough' },
+  // The consent page of an OAuth authorization, and disconnecting a client.
+  { method: 'POST', path: '/api/owner/oauth/describe' },
+  { method: 'POST', path: '/api/owner/oauth/consent' },
+  { method: 'POST', path: '/api/owner/callers/:id/disconnect' },
 ]
+
+/**
+ * The OAuth plugins' routes that anyone may reach while OAuth is on, and only then: the authorization request (a
+ * browser navigation), the token exchange (a form-encoded POST) and the signing keys. Every other route of the plugins
+ * is refused like any unlisted /api/auth path: dynamic registration, the library's own consent and continue routes,
+ * revocation, introspection, userinfo, end-session, the client and consent management routes and the jwt plugin's
+ * session token.
+ */
+export const OAUTH_ROUTES: ReadonlyArray<{ method: 'GET' | 'POST'; path: string }> = [
+  { method: 'GET', path: '/api/auth/oauth2/authorize' },
+  { method: 'POST', path: '/api/auth/oauth2/token' },
+  { method: 'GET', path: '/api/auth/jwks' },
+]
+/** The token route, the one route whose body is form-encoded. */
+const TOKEN_ROUTE = '/api/auth/oauth2/token'
+const FORM_TYPE = 'application/x-www-form-urlencoded'
+const MCP_PATH = '/api/mcp'
 
 /** The one owner route open before TOTP is enabled, so the pages can tell the owner to enrol. */
 const BEFORE_TOTP = { method: 'GET', path: '/api/owner/me' }
@@ -115,14 +143,21 @@ function matchesShape(pattern: string, path: string): boolean {
 }
 
 /**
- * True when `method` and `path` (without its query) are on AUTH_ROUTES or OWNER_ROUTES, read as the router reads the
- * path, case included. The method is compared in upper case, as the gate reads it. The gate decides rule 1 with this,
- * and the web app is resolved only when it is true, so the two cannot disagree.
+ * True when `method` and `path` (without its query) are on AUTH_ROUTES or OWNER_ROUTES, or, when `oauth` is true, on
+ * OAUTH_ROUTES, read as the router reads the path, case included. The method is compared in upper case, as the gate
+ * reads it. The gate decides rule 1 with this, and the web app is resolved only when it is true, so the two cannot
+ * disagree.
  */
-export function isListedWebAppRoute(method: string, path: string): boolean {
+export function isListedWebAppRoute(method: string, path: string, oauth = false): boolean {
   const m = method.toUpperCase()
   return AUTH_ROUTES.some(r => r.method === m && r.path === path)
     || OWNER_ROUTES.some(r => r.method === m && matchesShape(r.path, path))
+    || (oauth && OAUTH_ROUTES.some(r => r.method === m && r.path === path))
+}
+
+/** The WWW-Authenticate value of a 401 on /api/mcp: with OAuth on it names the protected-resource metadata (RFC 9728 section 5.1). */
+export function bearerChallenge(resourceMetadata: string | null): string {
+  return resourceMetadata === null ? 'Bearer' : `Bearer resource_metadata="${resourceMetadata}"`
 }
 
 /** True when the Cookie header carries a cookie named `name`, whatever its value; names are trimmed, as better-auth reads them. */
@@ -143,6 +178,11 @@ function isSameOrigin(headers: Headers, origin: string): boolean {
   return site === 'same-origin' || site === 'none'
 }
 
+/** The media type of the request body, in lower case, without parameters; empty when there is none. */
+function mediaType(headers: Headers): string {
+  return (headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
+}
+
 /** True when a body announced by Content-Length is anything but JSON. */
 function isNonJsonBody(headers: Headers): boolean {
   const length = headers.get('content-length')
@@ -153,7 +193,7 @@ function isNonJsonBody(headers: Headers): boolean {
 
 function isKnownRoute(method: string, path: string): boolean {
   // The MCP endpoint. GET and DELETE are known so that an authenticated client gets the transport's 405, not a 404.
-  if (path === '/api/mcp') return method === 'POST' || method === 'GET' || method === 'DELETE'
+  if (path === MCP_PATH) return method === 'POST' || method === 'GET' || method === 'DELETE'
   if (method === 'POST' && path === '/api/v1/messages') return true
   if (method === 'GET' && (path === '/api/v1/me' || path === '/api/v1/events' || path === '/api/v1/chats')) return true
   if (method === 'GET') return MESSAGE_PATH.test(path) || CHAT_GET_PATH.test(path)
@@ -179,6 +219,8 @@ export interface GateDeps {
   webApp?(): WebApp | null
   /** The owner the session cookie resolves to, or null for none. Absent until it has been looked up (see the `session` outcome). */
   session?: OwnerSession | null
+  /** OAuth for MCP clients, or null or absent when it is off. Read from the configuration: nothing is looked up. */
+  oauth?: OAuthGate | null
 }
 
 export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
@@ -220,9 +262,13 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
   // 4. Unknown routes are refused before any credential is looked at.
   if (!isKnownRoute(method, path)) return reject(404, 'not_found', 'No such route.')
 
+  // With OAuth on, /api/mcp takes an access token as well as a key.
+  const oauth = path === MCP_PATH ? deps.oauth ?? null : null
+
   // 5. A missing credential is not counted as a failure.
   const authorization = req.headers.get('authorization')
   if (authorization === null) {
+    if (oauth) return reject(401, 'unauthenticated', 'An Authorization header with a Bearer key or access token is required.', { 'www-authenticate': bearerChallenge(oauth.resourceMetadata) })
     return reject(401, 'unauthenticated', 'An Authorization header with a Bearer key is required.', { 'www-authenticate': 'Bearer' })
   }
 
@@ -235,6 +281,11 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 
   // 7. The credential itself.
   const token = BEARER.exec(authorization.trim())?.[1]
+  // 7a. On /api/mcp with OAuth on, a bearer that is not a key is an access token: it is not looked up as a key and not
+  // counted here. Verifying it is asynchronous, which the gate is not, so it is the route's job, as are counting a
+  // failure and applying the request limit and the JSON rule to the caller it resolves to; a route that does not
+  // verify it refuses the request, as there is no caller.
+  if (oauth && token !== undefined && !token.startsWith(KEY_PREFIX)) return { action: 'pass', bearer: token }
   const caller = token === undefined ? null : deps.authenticate(token)
   if (!caller) {
     deps.failures.fail(client)
@@ -261,8 +312,8 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
 
 /** The rules for /api/auth and /api/owner, in order. Steps 0 to 2 of runGate have already run. */
 function webAppGate(req: GateRequest, method: string, path: string, family: 'auth' | 'owner', deps: GateDeps): GateOutcome {
-  // 1. Only the listed routes, before anything is looked up.
-  if (!isListedWebAppRoute(method, path)) return reject(404, 'not_found', 'No such route.')
+  // 1. Only the listed routes, before anything is looked up; the OAuth routes only while OAuth is on.
+  if (!isListedWebAppRoute(method, path, Boolean(deps.oauth))) return reject(404, 'not_found', 'No such route.')
 
   // 2. The web app is on.
   const webApp = deps.webApp?.() ?? null
@@ -274,8 +325,14 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
     return allowed.ok ? null : reject(429, 'rate_limited', 'Too many failed credentials from this address.', { 'retry-after': String(allowed.retryAfterSeconds) })
   }
 
-  // 3. The sign-in routes: better-auth applies its own limit and origin check.
-  if (family === 'auth') return lockedOut() ?? { action: 'pass' }
+  // 3. The sign-in routes and the OAuth routes: better-auth applies its own limit and origin check. The token route takes
+  // a form-encoded body (RFC 6749 section 4.1.3) and nothing else.
+  if (family === 'auth') {
+    const locked = lockedOut()
+    if (locked) return locked
+    if (path === TOKEN_ROUTE && mediaType(req.headers) !== FORM_TYPE) return reject(415, 'invalid', `The request body must be ${FORM_TYPE}.`)
+    return { action: 'pass' }
+  }
 
   // 4. The owner's API, by the owner's session only.
   if (req.headers.has('authorization')) return reject(403, 'owner_session_required', 'The owner API takes the owner\'s signed-in session, not a key.')
@@ -299,7 +356,7 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
 export class GateUnavailable extends Error {}
 
 export type GateResponse =
-  | { action: 'pass'; caller?: Caller; owner?: OwnerSession }
+  | { action: 'pass'; caller?: Caller; owner?: OwnerSession; bearer?: string }
   | { action: 'session' }
   | { action: 'respond'; status: number; headers: Record<string, string>; body: { error: { code: string; message: string } } }
 
@@ -338,7 +395,7 @@ export async function gateWithSession(
   req: GateRequest,
   deps: GateDeps & { onError(err: unknown): void; lookupSession(): Promise<OwnerSession | null>; loadWebApp?(): Promise<WebApp | null> },
 ): Promise<Exclude<GateResponse, { action: 'session' }>> {
-  if (deps.loadWebApp && isListedWebAppRoute(req.method, beforeQuery(req.url))) {
+  if (deps.loadWebApp && isListedWebAppRoute(req.method, beforeQuery(req.url), Boolean(deps.oauth))) {
     let loaded: WebApp | null | GateUnavailable
     try {
       loaded = await deps.loadWebApp()

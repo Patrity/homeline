@@ -30,15 +30,17 @@ export function internalError(event: H3Event, err: unknown): ErrorBody {
 
 /**
  * An authenticated API route. The gate has already checked the key; this refuses a request that somehow
- * arrived without a caller, waits for the core, and turns anything unexpected into a bare 500.
+ * arrived without a caller, waits for the core, and turns anything unexpected into a bare 500. `challenge`, when
+ * given, is the WWW-Authenticate value of that refusal, read from the core when it is available.
  */
-export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>) {
+export function defineApiHandler<T>(handler: (event: H3Event, caller: Caller, core: Core) => T | Promise<T>, options: { challenge?(core: Core): string } = {}) {
   return defineEventHandler(async (event): Promise<T | ErrorBody> => {
     try {
       const caller = event.context.caller
       if (!caller) {
+        const core = options.challenge ? await useCore().catch(() => null) : null
         setResponseStatus(event, 401)
-        setResponseHeader(event, 'www-authenticate', 'Bearer')
+        setResponseHeader(event, 'www-authenticate', core && options.challenge ? options.challenge(core) : 'Bearer')
         return errorBody('unauthenticated', 'An Authorization header with a Bearer key is required.')
       }
       let core: Core

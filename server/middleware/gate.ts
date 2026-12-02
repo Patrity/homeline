@@ -2,7 +2,7 @@ import { actorOf, recordAudit } from '../../core/audit/audit'
 import { authenticateKey } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import type { Caller } from '../../core/types'
-import { getAuth, ownerSession, replaceForwardedFor } from '../utils/auth'
+import { getAuth, oauthResourceMetadata, ownerSession, replaceForwardedFor } from '../utils/auth'
 import { clientAddress } from '../utils/client-address'
 import { useCore } from '../utils/core'
 import { createFailureLimiter } from '../utils/failures'
@@ -18,6 +18,11 @@ declare module 'h3' {
     owner?: OwnerSession
     /** The client's address as the gate determined it, or null when there is no socket peer. */
     clientAddress?: string | null
+    /**
+     * Set by the gate on /api/mcp with OAuth on, when the request carried a bearer that is not a key: the raw token,
+     * not yet verified. The route verifies it; until then there is no caller.
+     */
+    bearer?: string
   }
 }
 
@@ -50,6 +55,8 @@ export default defineEventHandler(async (event) => {
     const trusted = core?.config.trustedProxies ?? []
     const client = clientAddress(event.node.req.socket.remoteAddress ?? null, getRequestHeader(event, 'x-forwarded-for') ?? null, trusted)
     event.context.clientAddress = client
+    // From the configuration alone: nothing is built or looked up.
+    const resourceMetadata = core ? oauthResourceMetadata(core) : null
 
     const response = await gateWithSession({ method: event.method, url, routerPath, headers: event.headers, client }, {
       authenticate(key) {
@@ -67,6 +74,7 @@ export default defineEventHandler(async (event) => {
         if (!core) throw new GateUnavailable()
         return ownerSession(core, replaceForwardedFor(event.headers, client))
       },
+      oauth: resourceMetadata === null ? null : { resourceMetadata },
       failures,
       requests: requestLimiter,
       now: Date.now(),
@@ -78,6 +86,7 @@ export default defineEventHandler(async (event) => {
     if (response.action === 'pass') {
       if (response.caller) event.context.caller = response.caller
       if (response.owner) event.context.owner = response.owner
+      if (response.bearer !== undefined) event.context.bearer = response.bearer
       return
     }
     setResponseStatus(event, response.status)

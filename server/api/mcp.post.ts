@@ -1,5 +1,6 @@
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server'
 import { createMcpServer } from '../mcp/server'
+import { mcpChallenge } from '../utils/auth'
 import { requestLimiter } from '../utils/requests'
 import { defineApiHandler, logUnexpected } from '../utils/respond'
 
@@ -13,7 +14,9 @@ function jsonRpcError(status: number, code: number, message: string): Response {
 
 /**
  * MCP over Streamable HTTP, stateless, with JSON answers: no session, no event stream. Each request gets its own
- * server and transport for the caller the gate authenticated, and both are closed once the answer is ready.
+ * server and transport for the caller the gate authenticated, and both are closed once the answer is ready. A request
+ * with no caller (no key, or a bearer the gate passed on as an access token, not verified here yet) is refused 401 with
+ * the challenge that names the resource's metadata when OAuth is on.
  */
 export default defineApiHandler(async (event, caller, core) => {
   // The gate has capped the size and required JSON. The body is read here so a batch can be refused: one HTTP request
@@ -62,4 +65,4 @@ export default defineApiHandler(async (event, caller, core) => {
     await transport.close().catch(() => {})
     await server.close().catch(() => {})
   }
-})
+}, { challenge: mcpChallenge })
