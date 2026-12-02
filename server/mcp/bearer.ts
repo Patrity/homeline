@@ -1,5 +1,5 @@
 import type { H3Event } from 'h3'
-import { getCallerByOAuthClient, markCallerUsed } from '../../core/callers/callers'
+import { getCallerByOAuthClient, markCallerUsed, oauthTokensRevokedAt } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission } from '../../core/types'
 import { mcpChallenge, oauthResourceMetadata, verifyAccessToken } from '../utils/auth'
@@ -18,6 +18,9 @@ export type TokenRefusal = 'invalid_token' | 'no_connection' | 'revoked' | 'expi
  * carries; Homeline's record for that client is the authority, read afresh on every call:
  * - a token that fails verification is refused before any caller is looked up;
  * - the client must have a connection (a caller of kind `oauth` for its client id) that is neither revoked nor expired;
+ * - a token issued at or before the connection was last ended is refused as revoked, even after the owner approves the
+ *   client again (an ended connection starts clean). `iat` is in whole seconds, so a token issued in the same second as
+ *   the ending, or with no `iat`, is refused too: that fails closed, and the client's next token works;
  * - the permissions are the record's that are also among the token's scopes (`offline_access` is not a permission);
  *   everything else (name, recipients, limits, prefix, expiry) is the record's.
  * A caller that is returned is marked as used, as a key's authentication marks it.
@@ -33,6 +36,8 @@ export async function callerForToken(
   if (record === null) return { ok: false, reason: 'no_connection' }
   if (record.revokedAt !== null) return { ok: false, reason: 'revoked' }
   if (record.expiresAt !== null && record.expiresAt.getTime() <= core.clock().getTime()) return { ok: false, reason: 'expired' }
+  const endedAt = oauthTokensRevokedAt(core, record.id)
+  if (endedAt !== null && (verified.issuedAt === null || verified.issuedAt * 1000 <= endedAt)) return { ok: false, reason: 'revoked' }
   const scopes = new Set(verified.scopes)
   const permissions = new Set(PERMISSIONS.filter(p => record.permissions.has(p) && scopes.has(p)))
   return { ok: true, caller: { ...record, permissions, lastUsedAt: markCallerUsed(core, record.id) } }

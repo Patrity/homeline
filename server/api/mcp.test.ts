@@ -13,7 +13,7 @@ import { openDb, type Db } from '../../core/db/client'
 import { createCore, type Core } from '../../core/index'
 import { person, stranger } from '../../core/testing'
 import { signInWithTotp } from '../testing/owner-session'
-import { clientMetadataEnv, connectClient, type TestClient } from '../testing/oauth-connection'
+import { clientMetadataEnv, connectClient, type Grant, type TestClient } from '../testing/oauth-connection'
 import { createAuth } from '../utils/auth'
 
 const parent = mkdtempSync(join(tmpdir(), 'homeline-mcp-'))
@@ -26,10 +26,11 @@ const INVALID_TOKEN = `Bearer error="invalid_token", resource_metadata="${RESOUR
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
 /** Three listed clients, so that a test that revokes one or spends its request limit leaves the others usable. */
-const CLIENTS: Record<'main' | 'revoked' | 'busy', TestClient> = {
+const CLIENTS: Record<'main' | 'revoked' | 'busy' | 'narrow', TestClient> = {
   main: { id: 'https://client.example.com/main.json', redirectUri: 'https://client.example.com/callback' },
   revoked: { id: 'https://client.example.com/revoked.json', redirectUri: 'https://client.example.com/callback' },
   busy: { id: 'https://client.example.com/busy.json', redirectUri: 'https://client.example.com/callback' },
+  narrow: { id: 'https://client.example.com/narrow.json', redirectUri: 'https://client.example.com/callback' },
 }
 /**
  * OAuth on, for three clients whose metadata documents the server is given rather than fetches. The test's loopback
@@ -301,9 +302,11 @@ describe('the MCP endpoint', async () => {
       const grants = {
         // The record and the token each hold a permission the other does not: react only in the record, events only in
         // the token. Only send and read are both.
-        main: { requested: ['send', 'react', 'read', 'events', 'offline_access'], grant: { name: 'main', scopes: ['send', 'read', 'events', 'offline_access'], permissions: ['send', 'react', 'read'] as const } },
-        revoked: { requested: ['send'], grant: { name: 'revoked', scopes: ['send'], permissions: ['send'] as const } },
-        busy: { requested: ['send'], grant: { name: 'busy', scopes: ['send'], permissions: ['send'] as const } },
+        main: { requested: ['send', 'react', 'read', 'events', 'offline_access'], grant: { name: 'main', permissions: ['send', 'read', 'events'], record: ['send', 'react', 'read'] } },
+        revoked: { requested: ['send'], grant: { name: 'revoked', permissions: ['send'] } },
+        busy: { requested: ['send'], grant: { name: 'busy', permissions: ['send'] } },
+        // A record that holds every permission, and a token that carries only read.
+        narrow: { requested: ['read'], grant: { name: 'narrow', permissions: ['read'], record: ['send', 'react', 'presence', 'read', 'events'] } },
       }
       for (const [name, { requested, grant }] of Object.entries(grants)) {
         const connected = await connectClient({
@@ -312,7 +315,7 @@ describe('the MCP endpoint', async () => {
           session,
           client: CLIENTS[name as keyof typeof CLIENTS],
           requested,
-          grant: { ...grant, permissions: [...grant.permissions], recipients: [person] },
+          grant: { ...grant, recipients: [person] } as Grant,
           address: '192.0.2.20',
         })
         tokens[name] = connected.accessToken
@@ -345,6 +348,31 @@ describe('the MCP endpoint', async () => {
       const { message } = json(sent) as { message: { id: string; status: string } }
       expect(message.status).toBe('sent')
       expect(listAudit(core, { actorId: callerIds.main!, action: 'message.send' }).map(e => e.messageId)).toContain(message.id)
+    })
+
+    // Several core functions reload the caller's record during a call; a reload must never give back a permission the
+    // token left out. Every tool is run with a token narrower than its record.
+    it('runs every tool with a token narrower than its record: only what the token carries works, the rest is refused before the backend', async () => {
+      const { key } = createCaller(core, { kind: 'key', name: 'narrow-target', permissions: ['send'], recipients: [person] })
+      const posted = await fetch('/api/v1/messages', { method: 'POST', headers: { 'authorization': `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify({ to: '+15555550100', text: 'A message to react to.' }) })
+      expect(posted.status).toBe(201)
+      const target = ((await posted.json()) as { id: string }).id
+      expect([...getCaller(core, callerIds.narrow!)!.permissions].sort()).toEqual(['events', 'presence', 'react', 'read', 'send'])
+
+      const client = await connect(tokens.narrow!, {}, '192.0.2.23')
+      expect(json(await call(client, 'whoami'))).toMatchObject({ name: 'narrow', kind: 'oauth', permissions: ['read'] })
+      expect((await call(client, 'list_chats')).isError).toBeFalsy()
+      expect((await call(client, 'read_messages', { chat: '+15555550100' })).isError).toBeFalsy()
+      expect(json(await call(client, 'send_message', { to: '+15555550100', text: 'Must not go.' }))).toMatchObject({ error: { code: 'permission_denied' } })
+      expect(json(await call(client, 'react', { message_id: target, tapback: 'like' }))).toMatchObject({ error: { code: 'permission_denied' } })
+      expect(json(await call(client, 'check_inbox', {}))).toMatchObject({ error: { code: 'permission_denied' } })
+
+      // Nothing was sent or reacted to: no message, no action, and no successful entry for either.
+      expect(db.$client.prepare('select count(*) as n from messages where caller_id = ?').get(callerIds.narrow!)).toEqual({ n: 0 })
+      expect(db.$client.prepare('select count(*) as n from actions where caller_id = ?').get(callerIds.narrow!)).toEqual({ n: 0 })
+      const entries = listAudit(core, { actorId: callerIds.narrow! })
+      expect(entries.filter(e => e.result === 'ok').map(e => e.action).sort()).toEqual(['chat.read', 'chats.list', 'me.read'])
+      expect(entries.filter(e => e.result === 'refused').map(e => e.reason)).toEqual(['permission_denied', 'permission_denied', 'permission_denied'])
     })
 
     // The record is read on every call: a change to it applies to the very next call, though the token lives on.

@@ -22,6 +22,11 @@ export const callers = sqliteTable('callers', {
   eventsCursor: integer('events_cursor').notNull().default(0),
   /** For kind `oauth`: the OAuth client id (its metadata document URL) this caller is the connection of. Null for a key. */
   oauthClientId: text('oauth_client_id').unique(),
+  /**
+   * For kind `oauth`: when the connection was last ended. An access token issued at or before this time never works
+   * again, even after the connection is approved anew (access tokens are signed, not stored, so they cannot be deleted).
+   */
+  oauthTokensRevokedAt: integer('oauth_tokens_revoked_at'),
 })
 
 export const callerRecipients = sqliteTable('caller_recipients', {

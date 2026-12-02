@@ -1,7 +1,7 @@
-import { eq, or } from 'drizzle-orm'
+import { eq, or, sql } from 'drizzle-orm'
 import type { Core } from '../index'
 import { recordAudit, type Actor } from '../audit/audit'
-import { callerRecipients, callers } from '../db/schema'
+import { callerRecipients, callers, oauthAccessToken, oauthConsent, oauthRefreshToken, verification } from '../db/schema'
 import { endOfLog } from '../events/log'
 import { newId } from '../ids'
 import { normaliseAddress, recipientKey } from '../addresses'
@@ -244,16 +244,131 @@ export function updateCaller(core: Core, id: string, patch: Partial<Omit<CallerI
   return load(core, eq(callers.id, id))!
 }
 
+/** The longest client id written to an audit entry. */
+const MAX_AUDITED_CLIENT_ID = 200
+
+/**
+ * Revokes a caller. For an OAuth connection it also ends everything the authorization server holds for its client,
+ * in the same transaction: its refresh tokens, any access-token rows, its stored consent and any code not yet
+ * exchanged (a code is a `verification` row whose JSON names the client). Access tokens themselves are signed, not
+ * stored, so the time is recorded instead and a token issued at or before it never works again, even after a
+ * reconnect. The client's own row stays: the library looks it up again when the client reconnects. Revoking an
+ * OAuth connection that is already revoked still deletes those rows. One audit entry: `caller.revoke` for a key,
+ * `oauth.revoke` for a connection.
+ */
 export function revokeCaller(core: Core, id: string, by?: ChangedBy): Caller {
   const current = load(core, eq(callers.id, id))
   if (!current) throw new CallerError('not_found', 'no such caller')
-  if (current.revokedAt === null) {
+  if (current.kind === 'oauth' && current.oauthClientId !== null) {
+    const clientId = current.oauthClientId
+    core.db.transaction(() => {
+      const now = core.clock().getTime()
+      core.db.update(callers).set({ revokedAt: current.revokedAt?.getTime() ?? now, oauthTokensRevokedAt: now }).where(eq(callers.id, id)).run()
+      const accessTokens = core.db.delete(oauthAccessToken).where(eq(oauthAccessToken.clientId, clientId)).run().changes
+      const refreshTokens = core.db.delete(oauthRefreshToken).where(eq(oauthRefreshToken.clientId, clientId)).run().changes
+      const consents = core.db.delete(oauthConsent).where(eq(oauthConsent.clientId, clientId)).run().changes
+      // Other verification rows (a sign-in's second-factor challenge) are not JSON, or not codes: json_extract is only
+      // reached for a valid JSON value.
+      const codes = core.db.delete(verification).where(sql`case when json_valid(${verification.value}) then json_extract(${verification.value}, '$.type') = 'authorization_code' and json_extract(${verification.value}, '$.query.client_id') = ${clientId} else 0 end`).run().changes
+      recordAudit(core, {
+        ...changedBy(by), action: 'oauth.revoke', result: 'ok',
+        detail: { callerId: id, name: current.name, clientId: clientId.slice(0, MAX_AUDITED_CLIENT_ID), refreshTokens, accessTokens, consents, codes },
+      })
+    })
+  }
+  else if (current.revokedAt === null) {
     core.db.transaction(() => {
         core.db.update(callers).set({ revokedAt: core.clock().getTime() }).where(eq(callers.id, id)).run()
         recordAudit(core, { ...changedBy(by), action: 'caller.revoke', result: 'ok', detail: { callerId: id, name: current.name } })
     })
   }
   return load(core, eq(callers.id, id))!
+}
+
+/** When an OAuth connection was last ended (see revokeCaller), in milliseconds, or null when it never was or the caller is a key. */
+export function oauthTokensRevokedAt(core: Core, id: string): number | null {
+  return core.db.select({ at: callers.oauthTokensRevokedAt }).from(callers).where(eq(callers.id, id)).get()?.at ?? null
+}
+
+/** What the owner grants a connection on the consent page. Limits not given keep the record's, or a key's defaults on a first connection. */
+export interface ConnectionGrant {
+  name: string
+  permissions: Permission[]
+  recipients: Recipient[]
+  ratePerMinute?: number
+  dailyCap?: number
+  maxLength?: number
+}
+
+/**
+ * The owner's approval of a connection, on Homeline's side: the `oauth` caller for `clientId` is created, or, when
+ * the client has connected before, the same caller is updated in place (same id), renamed if the name differs, and
+ * un-revoked: this explicit approval is the only way a connection comes back. A connection that comes back from a
+ * revocation with `events` starts at the end of the log, so it is not handed what arrived while it was ended. Never
+ * "anyone". One transaction and one audit entry, as for a key. Throws CallerError as createCaller and updateCaller do,
+ * having changed nothing.
+ *
+ * `undo` puts back exactly what was there before (no caller, or the earlier record with its permissions,
+ * recipients, limits, name, events cursor and revocation): for when the library's part of the approval fails.
+ */
+export function approveConnection(core: Core, clientId: string, grant: ConnectionGrant, by?: ChangedBy): { caller: Caller; reconnect: boolean; undo: () => void } {
+  const existing = getCallerByOAuthClient(core, clientId)
+  if (existing === null) {
+    const { caller } = createCaller(core, { kind: 'oauth', oauthClientId: clientId, ...grant }, by)
+    const undo = () => core.db.transaction(() => {
+      core.db.delete(callerRecipients).where(eq(callerRecipients.callerId, caller.id)).run()
+      core.db.delete(callers).where(eq(callers.id, caller.id)).run()
+    })
+    return { caller, reconnect: false, undo }
+  }
+
+  const before = core.db.select().from(callers).where(eq(callers.id, existing.id)).get()!
+  const state = {
+    name: grant.name,
+    kind: existing.kind,
+    permissions: new Set(grant.permissions) as ReadonlySet<Permission>,
+    anyone: false,
+    recipients: grant.recipients,
+    ratePerMinute: grant.ratePerMinute ?? existing.ratePerMinute,
+    dailyCap: grant.dailyCap ?? existing.dailyCap,
+    maxLength: grant.maxLength ?? existing.maxLength,
+    prefix: existing.prefix,
+    expiresAt: existing.expiresAt,
+  }
+  const recipients = validate(state)
+  const wasRevoked = existing.revokedAt !== null
+  const startsEvents = state.permissions.has('events') && (wasRevoked || !existing.permissions.has('events'))
+  const changed = [
+    ...(state.name !== existing.name ? ['name'] : []),
+    'permissions', 'recipients',
+    ...(['ratePerMinute', 'dailyCap', 'maxLength'] as const).filter(k => grant[k] !== undefined),
+    ...(wasRevoked ? ['revokedAt'] : []),
+  ]
+  try {
+    core.db.transaction(() => {
+      core.db.update(callers).set({
+        name: state.name,
+        permissions: JSON.stringify([...state.permissions]),
+        anyone: 0,
+        ratePerMinute: state.ratePerMinute,
+        dailyCap: state.dailyCap,
+        maxLength: state.maxLength,
+        revokedAt: null,
+        ...(startsEvents ? { eventsCursor: endOfLog(core) } : {}),
+      }).where(eq(callers.id, existing.id)).run()
+      writeRecipients(core, existing.id, recipients)
+      recordAudit(core, { ...changedBy(by), action: 'caller.update', result: 'ok', detail: { callerId: existing.id, name: state.name, ...grantDetail(state, recipients), changed } })
+    })
+  }
+  catch (error) {
+    if (isUnique(error)) throw new CallerError('name_taken', 'a caller with this name already exists')
+    throw error
+  }
+  const undo = () => core.db.transaction(() => {
+    core.db.update(callers).set(before).where(eq(callers.id, existing.id)).run()
+    writeRecipients(core, existing.id, [...existing.recipients])
+  })
+  return { caller: load(core, eq(callers.id, existing.id))!, reconnect: true, undo }
 }
 
 export function getCaller(core: Core, idOrName: string): Caller | null {

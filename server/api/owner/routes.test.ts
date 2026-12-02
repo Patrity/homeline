@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -6,17 +6,22 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fetch, setup } from '@nuxt/test-utils/e2e'
-import { createCaller } from '../../../core/callers/callers'
+import { listAudit } from '../../../core/audit/audit'
+import { createCaller, getCaller, getCallerByOAuthClient } from '../../../core/callers/callers'
 import { loadConfig } from '../../../core/config'
 import { openDb, type Db } from '../../../core/db/client'
 import { createCore, type Core } from '../../../core/index'
 import { person, stranger } from '../../../core/testing'
-import { signInWithTotp } from '../../testing/owner-session'
+import { clientMetadataEnv, type TestClient } from '../../testing/oauth-connection'
+import { enrolWithTotp } from '../../testing/owner-session'
+import { totp } from '../../testing/totp'
 import { createAuth } from '../../utils/auth'
 import { OWNER_ROUTES } from '../../utils/gate'
 
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
+/** The one OAuth client on the list; its metadata document is given to the server rather than fetched. */
+const CLIENT: TestClient = { id: 'https://client.example.com/metadata.json', redirectUri: 'https://client.example.com/callback' }
 
 /** A free port, found by listening on port 0, so the server's base URL can be fixed before it starts. */
 function freePort(): Promise<number> {
@@ -37,6 +42,7 @@ let db: Db
 let core: Core
 let baseUrl: string
 let cookie: string
+let totpURI: string
 
 /** A request as the browser sends it from Homeline's own page, signed in as the owner. */
 function owner(method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
@@ -56,7 +62,10 @@ describe('the owner routes', async () => {
   const port = await freePort()
   baseUrl = `http://127.0.0.1:${port}`
   const secret = randomBytes(32).toString('base64')
-  const env = { HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir, HOMELINE_BASE_URL: baseUrl, HOMELINE_AUTH_SECRET: secret }
+  const env = {
+    HOMELINE_BACKEND: 'fake', HOMELINE_DATA_DIR: dataDir, HOMELINE_BASE_URL: baseUrl, HOMELINE_AUTH_SECRET: secret,
+    HOMELINE_OAUTH_CLIENTS: CLIENT.id, ...clientMetadataEnv([CLIENT]),
+  }
 
   await setup({ rootDir: fileURLToPath(new URL('../../..', import.meta.url)), port, env })
 
@@ -66,7 +75,9 @@ describe('the owner routes', async () => {
     db = openDb(join(dataDir, 'homeline.db'))
     core = createCore({ config: loadConfig(env), db })
     await createAuth(core, { allowSignUp: true }).api.signUpEmail({ body: { name: 'Owner', email: EMAIL, password: PASSWORD } })
-    cookie = await signInWithTotp((path, init) => fetch(path, init), baseUrl, { email: EMAIL, password: PASSWORD })
+    const enrolled = await enrolWithTotp((path, init) => fetch(path, init), baseUrl, { email: EMAIL, password: PASSWORD })
+    cookie = enrolled.cookie
+    totpURI = enrolled.totpURI
   })
 
   afterAll(() => {
@@ -335,17 +346,259 @@ describe('the owner routes', async () => {
     expect((await res.json() as { error: { code: string } }).error.code).toBe('invalid')
   })
 
-  // A route that is on the gate's list but has no handler would be answered by the app's HTML page, or by the
-  // catch-all's 404: either way an owner who signed in and did the right thing would see a broken page.
-  // Pending until Task 4 of the OAuth plan builds their handlers: the consent page's two routes and disconnecting a
-  // client are on the gate's list already, and the catch-all answers them 404 until then.
-  const PENDING = new Set(['POST /api/owner/oauth/describe', 'POST /api/owner/oauth/consent', 'POST /api/owner/callers/:id/disconnect'])
-  it.each(OWNER_ROUTES.filter(r => !PENDING.has(`${r.method} ${r.path}`)))('has a handler for $method $path', async ({ method, path }) => {
-    const id = createdId
-    const res = await owner(method, path.replace(':id', id))
-    expect(res.status).not.toBe(404)
-    expect(res.headers.get('content-type') ?? '').toContain('application/json')
-    expect(res.status).toBeLessThan(500)
+  describe('an OAuth connection', () => {
+    const resource = () => `${baseUrl}/api/mcp`
+    let connectionId: string
+    let accessToken: string
+    let refreshToken: string
+    let session: string
+
+    /** A path on the test server from one of its absolute URLs. */
+    const local = (url: string) => {
+      const parsed = new URL(url)
+      expect(parsed.origin).toBe(baseUrl)
+      return `${parsed.pathname}${parsed.search}`
+    }
+    const cookiesOf = (response: Response) => response.headers.getSetCookie().filter(line => !/max-age=0\b/i.test(line)).map(line => line.split(';')[0]!).join('; ')
+    const authorizeQuery = (challenge: string, state: string) => new URLSearchParams({
+      response_type: 'code', client_id: CLIENT.id, redirect_uri: CLIENT.redirectUri, scope: 'send read offline_access', state, resource: resource(),
+      code_challenge: challenge, code_challenge_method: 'S256',
+    })
+    const pkce = () => {
+      const verifier = randomBytes(32).toString('base64url')
+      return { verifier, challenge: createHash('sha256').update(verifier).digest('base64url') }
+    }
+    const signedQuery = (consentUrl: string) => new URL(consentUrl, baseUrl).search.slice(1)
+    const consent = (body: Record<string, unknown>, headers: Record<string, string> = {}) => fetch('/api/owner/oauth/consent', {
+      method: 'POST', headers: { cookie: session, origin: baseUrl, 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+    })
+    const describeQuery = (query: string) => fetch('/api/owner/oauth/describe', {
+      method: 'POST', headers: { cookie: session, origin: baseUrl, 'content-type': 'application/json' }, body: JSON.stringify({ query }),
+    })
+    const token = (form: Record<string, string>) => fetch('/api/auth/oauth2/token', {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form).toString(),
+    })
+    const tool = (bearer: string, name: string, args: Record<string, unknown> = {}) => fetch('/api/mcp', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${bearer}`, 'content-type': 'application/json', 'accept': 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    const toolJson = async (response: Response) => {
+      expect(response.status).toBe(200)
+      const body = await response.json() as { result: { content: { text: string }[] } }
+      return JSON.parse(body.result.content[0]!.text) as Record<string, unknown>
+    }
+    /** Where an answer sends the browser: its Location, or the `url` of a JSON `{ redirect, url }` answer. */
+    const destination = async (response: Response): Promise<string | null> => response.headers.get('location')
+      ?? ((response.headers.get('content-type') ?? '').includes('json') ? ((await response.json()) as { url?: string }).url ?? null : null)
+    /** An authorization by the signed-in owner, which stops at the consent page; returns the page's URL. */
+    const authorizeSignedIn = async (challenge: string, state: string) => {
+      const authorized = await fetch(`/api/auth/oauth2/authorize?${authorizeQuery(challenge, state)}`, { headers: { cookie: session, accept: 'text/html' }, redirect: 'manual' })
+      const location = await destination(authorized)
+      expect(location).toMatch(/^\/oauth\/consent\?/)
+      return location!
+    }
+
+    it('connects a client from the 401 to a tool call: discovery, sign-in with TOTP, describe, approve, exchange, whoami, send_message, refresh', async () => {
+      const challenged = await fetch('/api/mcp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+      expect(challenged.status).toBe(401)
+      const metadataUrl = /resource_metadata="([^"]+)"/.exec(challenged.headers.get('www-authenticate') ?? '')?.[1]
+      const resourceDocument = await (await fetch(local(metadataUrl!))).json() as { resource: string; authorization_servers: string[] }
+      expect(resourceDocument.resource).toBe(resource())
+      const issuer = new URL(resourceDocument.authorization_servers[0]!)
+      const server = await (await fetch(`/.well-known/oauth-authorization-server${issuer.pathname}`)).json() as { authorization_endpoint: string; token_endpoint: string }
+
+      // The browser, not signed in, is sent to the login page; the password and the code carry the signed query on.
+      const { verifier, challenge } = pkce()
+      const authorized = await fetch(`${local(server.authorization_endpoint)}?${authorizeQuery(challenge, 'first')}`, { headers: { accept: 'text/html' }, redirect: 'manual' })
+      const login = await destination(authorized)
+      expect(login).toMatch(/^\/oauth\/login\?/)
+      const oauthQuery = signedQuery(login!)
+      const password = await fetch('/api/auth/sign-in/email', { method: 'POST', headers: { 'content-type': 'application/json', origin: baseUrl }, body: JSON.stringify({ email: EMAIL, password: PASSWORD, oauth_query: oauthQuery }) })
+      expect(await password.json()).toMatchObject({ twoFactorRedirect: true })
+      const code = await fetch('/api/auth/two-factor/verify-totp', { method: 'POST', headers: { 'content-type': 'application/json', origin: baseUrl, cookie: cookiesOf(password) }, body: JSON.stringify({ code: totp(totpURI), oauth_query: oauthQuery }) })
+      expect(code.status).toBe(200)
+      session = cookiesOf(code)
+      const consentUrl = (await code.json() as { url: string }).url
+      expect(consentUrl).toMatch(/^\/oauth\/consent\?/)
+
+      const described = await describeQuery(signedQuery(consentUrl))
+      expect(described.status).toBe(200)
+      expect(await described.json()).toEqual({
+        client: { id: CLIENT.id, name: 'Example client', host: 'client.example.com', redirect_hosts: ['client.example.com'] },
+        requested: ['send', 'read'],
+        existing: null,
+      })
+
+      const approved = await consent({ query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], recipients: ['+15555550100'] })
+      expect(approved.status).toBe(200)
+      const callback = new URL((await approved.json() as { redirect: string }).redirect)
+      expect(`${callback.origin}${callback.pathname}`).toBe(CLIENT.redirectUri)
+      expect(callback.searchParams.get('state')).toBe('first')
+
+      const exchanged = await fetch(local(server.token_endpoint), {
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', code: callback.searchParams.get('code')!, code_verifier: verifier, redirect_uri: CLIENT.redirectUri, client_id: CLIENT.id, resource: resource() }).toString(),
+      })
+      expect(exchanged.status).toBe(200)
+      const tokens = await exchanged.json() as { access_token: string; refresh_token: string; scope: string }
+      expect(tokens.scope.split(' ').sort()).toEqual(['offline_access', 'send'])
+      accessToken = tokens.access_token
+      refreshToken = tokens.refresh_token
+
+      const connection = getCallerByOAuthClient(core, CLIENT.id)!
+      connectionId = connection.id
+      expect(await toolJson(await tool(accessToken, 'whoami'))).toMatchObject({ name: 'client.example.com', kind: 'oauth', permissions: ['send'], anyone: false, recipients: ['+15555550100'] })
+      const sent = await toolJson(await tool(accessToken, 'send_message', { to: '+15555550100', text: 'Sent through a connection the owner approved.' }))
+      expect(sent).toMatchObject({ message: { status: 'sent' } })
+      expect(listAudit(core, { actorId: connectionId, action: 'message.send' })).toHaveLength(1)
+
+      const refreshed = await token({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT.id, resource: resource() })
+      expect(refreshed.status).toBe(200)
+      const renewed = await refreshed.json() as { access_token: string; refresh_token: string }
+      accessToken = renewed.access_token
+      refreshToken = renewed.refresh_token
+      expect((await tool(accessToken, 'whoami')).status).toBe(200)
+    })
+
+    it('lists the connection among the callers, with its client', async () => {
+      const { callers } = await (await owner('GET', '/api/owner/callers')).json() as { callers: Record<string, unknown>[] }
+      expect(callers.find(c => c.id === connectionId)).toMatchObject({ kind: 'oauth', client_id: CLIENT.id, client_host: 'client.example.com', anyone: false, revoked_at: null })
+      expect(callers.find(c => c.id === createdId)).toMatchObject({ kind: 'key', client_id: null, client_host: null })
+    })
+
+    // The record and the token's scopes must both allow a permission: one added to the record is not usable until the
+    // client connects again and the owner grants it there.
+    it('edits a connection with PATCH, but never to anyone or another client, and a permission the token lacks stays unusable', async () => {
+      const patched = await owner('PATCH', `/api/owner/callers/${connectionId}`, { permissions: ['send', 'read'], daily_cap: 50, expires_at: '2099-01-01T00:00:00Z', recipients: ['+15555550100', 'chat:abc123'] })
+      expect(patched.status).toBe(200)
+      expect(await patched.json()).toMatchObject({ caller: { permissions: ['send', 'read'], limits: { daily_cap: 50 }, expires_at: '2099-01-01T00:00:00.000Z', recipients: ['+15555550100', 'chat:abc123'] } })
+      expect(await toolJson(await tool(accessToken, 'read_messages', { chat: '+15555550100' }))).toMatchObject({ error: { code: 'permission_denied' } })
+      expect(await toolJson(await tool(accessToken, 'whoami'))).toMatchObject({ permissions: ['send'] })
+
+      const anyone = await owner('PATCH', `/api/owner/callers/${connectionId}`, { anyone: true, permissions: ['send'] })
+      expect(anyone.status).toBe(400)
+      expect((await anyone.json() as { error: { code: string } }).error.code).toBe('anyone_oauth')
+      for (const field of ['client_id', 'oauth_client_id']) {
+        expect((await owner('PATCH', `/api/owner/callers/${connectionId}`, { [field]: 'https://client.example.com/other.json' })).status).toBe(400)
+      }
+      expect(getCaller(core, connectionId)).toMatchObject({ anyone: false, oauthClientId: CLIENT.id })
+      expect((await owner('PATCH', `/api/owner/callers/${connectionId}`, { permissions: ['send'], expires_at: null, recipients: ['+15555550100'] })).status).toBe(200)
+    })
+
+    it('refuses the three routes to a key, to no session, to a foreign origin and to an owner without TOTP', async () => {
+      const { key } = createCaller(core, { kind: 'key', name: 'not-an-owner', permissions: ['send', 'read'], recipients: [person] })
+      const routes = ['/api/owner/oauth/describe', '/api/owner/oauth/consent', `/api/owner/callers/${connectionId}/disconnect`]
+      for (const route of routes) {
+        const withKey = await fetch(route, { method: 'POST', headers: { authorization: `Bearer ${key}`, origin: baseUrl, 'content-type': 'application/json' }, body: '{}' })
+        expect(withKey.status, route).toBe(403)
+        expect((await withKey.json() as { error: { code: string } }).error.code).toBe('owner_session_required')
+        expect((await fetch(route, { method: 'POST', headers: { origin: baseUrl, 'content-type': 'application/json' }, body: '{}' })).status, route).toBe(401)
+        expect((await fetch(route, { method: 'POST', headers: { cookie: session, origin: 'https://evil.example', 'content-type': 'application/json' }, body: '{}' })).status, route).toBe(403)
+      }
+      const ownerRow = db.$client.prepare('select id from user where email = ?').get(EMAIL) as { id: string }
+      db.$client.prepare('update user set two_factor_enabled = 0 where id = ?').run(ownerRow.id)
+      try {
+        for (const route of routes) {
+          const res = await fetch(route, { method: 'POST', headers: { cookie: session, origin: baseUrl, 'content-type': 'application/json' }, body: '{}' })
+          expect(res.status, route).toBe(403)
+          expect((await res.json() as { error: { code: string } }).error.code).toBe('totp_required')
+        }
+      }
+      finally {
+        db.$client.prepare('update user set two_factor_enabled = 1 where id = ?').run(ownerRow.id)
+      }
+      expect(getCaller(core, connectionId)?.revokedAt).toBeNull()
+    })
+
+    it('refuses a describe or consent whose query is not the library\'s, and a consent for a permission not asked for', async () => {
+      const { challenge } = pkce()
+      const consentUrl = await authorizeSignedIn(challenge, 'odd')
+      const tampered = signedQuery(consentUrl).replace('scope=', 'scope=react+')
+      for (const res of [await describeQuery(tampered), await consent({ query: tampered, decision: 'allow', permissions: ['send'] })]) {
+        expect(res.status).toBe(400)
+        expect((await res.json() as { error: { code: string } }).error.code).toBe('invalid_request')
+      }
+      const wider = await consent({ query: signedQuery(consentUrl), decision: 'allow', permissions: ['send', 'react'] })
+      expect(wider.status).toBe(400)
+      for (const body of [{ query: signedQuery(consentUrl), decision: 'maybe' }, { query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], anyone: true }, { query: signedQuery(consentUrl), decision: 'allow', permissions: ['send'], recipients: ['zzz'] }]) {
+        expect((await consent(body)).status).toBe(400)
+      }
+      expect([...getCaller(core, connectionId)!.permissions]).toEqual(['send'])
+    })
+
+    it('disconnect ends the connection: the access token is refused at once, the refresh is refused, and the list shows it revoked', async () => {
+      expect((await tool(accessToken, 'whoami')).status).toBe(200)
+      const res = await owner('POST', `/api/owner/callers/${connectionId}/disconnect`)
+      expect(res.status).toBe(200)
+      expect(await res.json()).toMatchObject({ caller: { id: connectionId, revoked_at: expect.any(String) } })
+      expect((await tool(accessToken, 'whoami')).status).toBe(401)
+      const refused = await token({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT.id, resource: resource() })
+      expect(refused.status).toBe(400)
+      expect(await refused.json()).toMatchObject({ error: 'invalid_grant' })
+      const { callers } = await (await owner('GET', '/api/owner/callers')).json() as { callers: { id: string; revoked_at: string | null }[] }
+      expect(callers.find(c => c.id === connectionId)?.revoked_at).toEqual(expect.any(String))
+      for (const table of ['oauth_refresh_token', 'oauth_consent']) {
+        expect(db.$client.prepare(`select count(*) as n from ${table} where client_id = ?`).get(CLIENT.id), table).toEqual({ n: 0 })
+      }
+      // A key has no connection to end.
+      expect((await owner('POST', `/api/owner/callers/${createdId}/disconnect`)).status).toBe(404)
+    })
+
+    it('reconnect: the consent page shows the existing record, approval revives the same caller, and the old token stays dead', async () => {
+      const { verifier, challenge } = pkce()
+      const consentUrl = await authorizeSignedIn(challenge, 'again')
+      const described = await describeQuery(signedQuery(consentUrl))
+      expect((await described.json() as { existing: unknown }).existing).toEqual({
+        caller_id: connectionId, name: 'client.example.com', permissions: ['send'], recipients: ['+15555550100'],
+        limits: { rate_per_minute: 5, daily_cap: 50, max_length: 1500 }, revoked: true,
+      })
+      // Access tokens carry their issue time in whole seconds: the new one must come from a later second than the ending.
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      const approved = await consent({ query: signedQuery(consentUrl), decision: 'allow', permissions: ['send', 'read'], recipients: ['+15555550100'] })
+      expect(approved.status).toBe(200)
+      const callback = new URL((await approved.json() as { redirect: string }).redirect)
+      const exchanged = await token({ grant_type: 'authorization_code', code: callback.searchParams.get('code')!, code_verifier: verifier, redirect_uri: CLIENT.redirectUri, client_id: CLIENT.id, resource: resource() })
+      expect(exchanged.status).toBe(200)
+      const fresh = (await exchanged.json() as { access_token: string }).access_token
+      expect(getCaller(core, connectionId)).toMatchObject({ id: connectionId, revokedAt: null })
+      expect(await toolJson(await tool(fresh, 'whoami'))).toMatchObject({ permissions: ['send', 'read'] })
+      expect((await tool(accessToken, 'whoami')).status).toBe(401)
+    })
+
+    it('deny sends the browser back to the client with access_denied, and changes nothing', async () => {
+      const before = getCaller(core, connectionId)
+      const consentUrl = await authorizeSignedIn(pkce().challenge, 'no')
+      const res = await consent({ query: signedQuery(consentUrl), decision: 'deny' })
+      expect(res.status).toBe(200)
+      const redirect = new URL((await res.json() as { redirect: string }).redirect)
+      expect(redirect.searchParams.get('error')).toBe('access_denied')
+      expect(redirect.searchParams.get('state')).toBe('no')
+      expect(getCaller(core, connectionId)).toEqual(before)
+    })
+
+    it('records consent, revocation and denial with the owner as actor, the client and the address, and nothing secret', async () => {
+      const entries = listAudit(core, {}).filter(e => e.action.startsWith('oauth.'))
+      expect(entries.filter(e => e.result === 'ok').map(e => e.action).reverse()).toEqual(['oauth.consent', 'oauth.revoke', 'oauth.consent', 'oauth.deny'])
+      for (const entry of entries) {
+        expect(entry.actor).toMatchObject({ kind: 'owner', name: EMAIL })
+        expect(entry.clientAddress).toEqual(expect.any(String))
+      }
+      expect(entries.find(e => e.action === 'oauth.revoke')!.detail).toMatchObject({ callerId: connectionId, clientId: CLIENT.id })
+      expect(entries.filter(e => e.action === 'oauth.consent' && e.result === 'ok').map(e => e.detail?.reconnect)).toEqual([true, false])
+      const dump = JSON.stringify(db.$client.prepare('select * from audit').all())
+      for (const secret of [accessToken, refreshToken, 'sig=', 'code_verifier']) expect(dump).not.toContain(secret)
+    })
+
+    // A route that is on the gate's list but has no handler would be answered by the app's HTML page, or by the
+    // catch-all's 404: either way an owner who signed in and did the right thing would see a broken page.
+    it.each(OWNER_ROUTES)('has a handler for $method $path', async ({ method, path }) => {
+      const id = path.endsWith('/disconnect') ? connectionId : createdId
+      const res = await owner(method, path.replace(':id', id))
+      expect(res.status).not.toBe(404)
+      expect(res.headers.get('content-type') ?? '').toContain('application/json')
+      expect(res.status).toBeLessThan(500)
+    })
   })
 
   function auditRows(): number {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createTestCore, person } from './testing'
-import { createCaller } from './callers/callers'
+import { approveConnection, createCaller } from './callers/callers'
 import { listAudit } from './audit/audit'
 import { actions, audit, events, idempotencyKeys, messages } from './db/schema'
 import { loadConfig } from './config'
@@ -117,7 +117,7 @@ describe('prune', () => {
     addMessage('sent', 100 * DAY, { age: 100 * DAY })
     addAction(3 * DAY)
     const r = prune(core)
-    expect(r).toEqual({ events: 2, audit: 1, messages: 1, actions: 1, idempotencyKeys: 1 })
+    expect(r).toEqual({ events: 2, audit: 1, messages: 1, actions: 1, idempotencyKeys: 1, verifications: 0, oauthTokens: 0, oauthClients: 0 })
     const entries = pruneAudits()
     expect(entries).toHaveLength(1)
     expect(entries[0]).toMatchObject({ actor: { kind: 'system' }, action: 'retention.prune', result: 'ok', detail: r })
@@ -126,7 +126,7 @@ describe('prune', () => {
   it('writes no audit entry after a run that deleted nothing', () => {
     const { core, addEvent, pruneAudits } = setup()
     addEvent(DAY)
-    expect(prune(core)).toEqual({ events: 0, audit: 0, messages: 0, actions: 0, idempotencyKeys: 0 })
+    expect(prune(core)).toEqual({ events: 0, audit: 0, messages: 0, actions: 0, idempotencyKeys: 0, verifications: 0, oauthTokens: 0, oauthClients: 0 })
     expect(pruneAudits()).toHaveLength(0)
   })
 
@@ -139,5 +139,65 @@ describe('prune', () => {
     const r = prune(core)
     expect(r).toMatchObject({ events: 1, audit: 1 })
     expect(count(events)).toBe(1)
+  })
+})
+
+describe('prune: what the OAuth server leaves behind', () => {
+  const LIVE = 'https://client.example.com/live.json'
+  const ORPHAN = 'https://client.example.com/orphan.json'
+  const FRESH = 'https://client.example.com/fresh.json'
+
+  function oauthSetup() {
+    const core = createTestCore()
+    const db = core.db.$client
+    const now = core.clock().getTime()
+    db.prepare('insert into user (id, name, email, email_verified, created_at, updated_at) values (?, ?, ?, 0, ?, ?)').run('usr_1', 'Owner', 'owner@example.com', now, now)
+    const client = (clientId: string, age: number) => db.prepare('insert into oauth_client (id, client_id, redirect_uris, created_at, updated_at) values (?, ?, ?, ?, ?)').run(`cli_${clientId.length}_${age}`, clientId, '[]', now - age, now - age)
+    let n = 0
+    const refresh = (clientId: string, expiresIn: number) => db.prepare('insert into oauth_refresh_token (id, token, client_id, user_id, expires_at, created_at, scopes) values (?, ?, ?, ?, ?, ?, ?)').run(`rt_${++n}`, `h_rt_${n}`, clientId, 'usr_1', now + expiresIn, now - DAY, '[]')
+    const access = (clientId: string, expiresIn: number) => db.prepare('insert into oauth_access_token (id, token, client_id, user_id, expires_at, created_at, scopes) values (?, ?, ?, ?, ?, ?, ?)').run(`at_${++n}`, `h_at_${n}`, clientId, 'usr_1', now + expiresIn, now - DAY, '[]')
+    const code = (expiresIn: number) => db.prepare('insert into verification (id, identifier, value, expires_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)').run(`v_${++n}`, `h_v_${n}`, '{"type":"authorization_code"}', now + expiresIn, now, now)
+    const assertion = (expiresIn: number) => db.prepare('insert into oauth_client_assertion (id, expires_at) values (?, ?)').run(`as_${++n}`, now + expiresIn)
+    const ids = (table: string) => (db.prepare(`select id from ${table} order by id`).all() as { id: string }[]).map(r => r.id)
+    const clients = () => (db.prepare('select client_id from oauth_client order by client_id').all() as { client_id: string }[]).map(r => r.client_id)
+    return { core, client, refresh, access, code, assertion, ids, clients }
+  }
+
+  it('deletes expired codes, access-token rows, refresh tokens and client assertions, and keeps live ones', () => {
+    const { core, client, refresh, access, code, assertion, ids } = oauthSetup()
+    approveConnection(core, LIVE, { name: 'live', permissions: ['send'], recipients: [person] })
+    client(LIVE, 10 * DAY)
+    refresh(LIVE, -1) // rt_1, expired
+    refresh(LIVE, 29 * DAY) // rt_2, live
+    access(LIVE, -1) // at_3
+    access(LIVE, HOUR) // at_4
+    code(-1) // v_5
+    code(60_000) // v_6
+    assertion(-1) // as_7
+    assertion(60_000) // as_8
+    const r = prune(core)
+    expect(r).toMatchObject({ verifications: 1, oauthTokens: 3, oauthClients: 0 })
+    expect(ids('oauth_refresh_token')).toEqual(['rt_2'])
+    expect(ids('oauth_access_token')).toEqual(['at_4'])
+    expect(ids('verification')).toEqual(['v_6'])
+    expect(ids('oauth_client_assertion')).toEqual(['as_8'])
+  })
+
+  it('deletes a client row older than a day that no caller refers to, and keeps a client with a caller and one seen today', () => {
+    const { core, client, clients } = oauthSetup()
+    approveConnection(core, LIVE, { name: 'live', permissions: ['send'], recipients: [person] })
+    client(LIVE, 10 * DAY)
+    client(ORPHAN, DAY + HOUR)
+    client(FRESH, DAY - HOUR)
+    expect(prune(core).oauthClients).toBe(1)
+    expect(clients()).toEqual([FRESH, LIVE])
+  })
+
+  it('keeps a client row with a live refresh token even when no caller refers to it', () => {
+    const { core, client, refresh, clients } = oauthSetup()
+    client(ORPHAN, 10 * DAY)
+    refresh(ORPHAN, DAY)
+    expect(prune(core).oauthClients).toBe(0)
+    expect(clients()).toEqual([ORPHAN])
   })
 })

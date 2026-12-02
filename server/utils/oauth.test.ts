@@ -633,7 +633,7 @@ describe('a full authorization', () => {
     // The code cannot be used twice.
     expect((await exchange(auth, callback.searchParams.get('code')!, verifier, address)).status).toBe(400)
 
-    expect(await verifyAccessToken(core, tokens.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']) })
+    expect(await verifyAccessToken(core, tokens.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claims.iat) })
     expect((await verifyAccessToken(core, tokens.access_token))!.scopes).toHaveLength(3)
 
     // One character changed, anywhere in the token, is refused.
@@ -673,7 +673,7 @@ describe('a full authorization', () => {
       expect(await verifyAccessToken(core, token), JSON.stringify(aud)).toBeNull()
     }
     const { token: single } = await own.api.signJWT({ body: { payload: { ...claims, aud: [RESOURCE] } } })
-    expect(await verifyAccessToken(core, single)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read']) })
+    expect(await verifyAccessToken(core, single)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read']), issuedAt: expect.any(Number) })
 
     // Expired: an hour and a second later.
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -708,7 +708,7 @@ describe('the refresh grant', () => {
     expect(next.expires_in).toBe(3600)
     expect(next.scope.split(' ').sort()).toEqual(['offline_access', 'read', 'send'])
     expect([claimsOf(next.access_token).aud].flat()).toEqual([RESOURCE])
-    expect(await verifyAccessToken(core, next.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']) })
+    expect(await verifyAccessToken(core, next.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claimsOf(next.access_token).iat) })
     // The new refresh token works in turn.
     expect((await refresh(auth, next.refresh_token, '192.0.2.91')).status).toBe(200)
   })

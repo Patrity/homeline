@@ -18,6 +18,15 @@ export async function signInWithTotp(
   baseUrl: string,
   credentials: { email: string; password: string },
 ): Promise<string> {
+  return (await enrolWithTotp(send, baseUrl, credentials)).cookie
+}
+
+/** As signInWithTotp, and also returns the authenticator's otpauth:// URI, for a test that signs in again with a code. */
+export async function enrolWithTotp(
+  send: (path: string, init: { method: string; headers: Record<string, string>; body: string }) => Promise<Response>,
+  baseUrl: string,
+  credentials: { email: string; password: string },
+): Promise<{ cookie: string; totpURI: string }> {
   const post = async (path: string, body: unknown, cookie?: string): Promise<Response> => {
     const res = await send(path, {
       method: 'POST',
@@ -32,5 +41,5 @@ export async function signInWithTotp(
   const enabled = await post('/api/auth/two-factor/enable', { password: credentials.password }, first)
   const { totpURI } = await enabled.json() as { totpURI: string }
   const verified = await post('/api/auth/two-factor/verify-totp', { code: totp(totpURI) }, first)
-  return cookiesOf(verified) || first
+  return { cookie: cookiesOf(verified) || first, totpURI }
 }

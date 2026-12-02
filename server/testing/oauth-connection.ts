@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { createCaller } from '../../core/callers/callers'
+import { getCallerByOAuthClient, updateCaller } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import type { Caller, Permission, Recipient } from '../../core/types'
-import { createAuth, TEST_CLIENT_METADATA_VARIABLE, testClientMetadataFetch } from '../utils/auth'
+import { TEST_CLIENT_METADATA_VARIABLE } from '../utils/auth'
 
 /** Sends a request to the running test server: a path and fetch options, as @nuxt/test-utils' `fetch` takes them. */
 export type Send = (path: string, init: { method: string; headers: Record<string, string>; body?: string; redirect?: 'manual' }) => Promise<Response>
@@ -32,40 +32,44 @@ export function clientMetadataEnv(clients: TestClient[]): Record<string, string>
 
 /** What the owner grants a client in the consent step. */
 export interface Grant {
-  /** The scopes the consent grants; `offline_access` among them gets a refresh token. */
-  scopes: string[]
-  /** The connection's record. Its permissions are normally the granted scopes; a test may set them apart. */
+  /** The permissions approved on the consent page: the connection's record holds them and the token's scopes are them (plus `offline_access` when the client asked for it). */
   permissions: Permission[]
   recipients: Recipient[]
   name?: string
+  /**
+   * Set only by a test that needs the record and the token apart: after the approval, the record's permissions are
+   * changed to these in the test's own process, so the token keeps the approved scopes.
+   */
+  record?: Permission[]
 }
 
 /**
- * The owner's consent for one authorization, as Homeline's consent route will record it: the library's own
- * server-side consent call for the granted scopes, and the `oauth` caller for the client. Returns the URL the browser
- * is sent back to, carrying the code. Until the consent route exists, this runs in the test's own process on the
- * server's database (`core` is opened on the same file with the same settings); it is the one step to replace with a
- * request to that route.
+ * The owner's consent for one authorization, through Homeline's consent route on the running server, as the consent
+ * page sends it: the signed query from the consent page's URL and the grant. Returns the URL the browser is sent back
+ * to, carrying the code.
  */
-export async function approve(core: Core, session: string, consentUrl: string, client: TestClient, grant: Grant): Promise<{ callback: URL; caller: Caller }> {
-  const { baseUrl } = core.config
-  if (baseUrl === null) throw new Error('the web app is not configured')
-  const fetchClientMetadata = testClientMetadataFetch(core, clientMetadataEnv([client]))
-  if (!fetchClientMetadata) throw new Error('the test core must use the fake backend')
-  const auth = createAuth(core, { fetchClientMetadata })
-  const { caller } = createCaller(core, { kind: 'oauth', name: grant.name ?? new URL(client.id).host, oauthClientId: client.id, permissions: grant.permissions, recipients: grant.recipients })
-  const answer = await auth.api.oauth2Consent({
-    headers: new Headers({ cookie: session, origin: baseUrl }),
-    body: { accept: true, scope: grant.scopes.join(' '), oauth_query: new URL(consentUrl, baseUrl).search.slice(1) },
-  }) as { url: string }
-  return { callback: new URL(answer.url), caller }
+export async function approve(send: Send, baseUrl: string, session: string, consentUrl: string, grant: Grant): Promise<URL> {
+  const response = await send('/api/owner/oauth/consent', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'origin': baseUrl, 'cookie': session },
+    body: JSON.stringify({
+      query: new URL(consentUrl, baseUrl).search.slice(1),
+      decision: 'allow',
+      ...(grant.name !== undefined ? { name: grant.name } : {}),
+      permissions: grant.permissions,
+      recipients: grant.recipients.map(r => (r.kind === 'address' ? r.address : `chat:${r.chatId}`)),
+    }),
+  })
+  if (response.status !== 200) throw new Error(`the consent route answered ${response.status}`)
+  return new URL(((await response.json()) as { redirect: string }).redirect)
 }
 
 /**
  * Connects a client through the running server as a browser and the client would, and returns its tokens: an
  * authorization request with PKCE by the signed-in owner (`session`, a TOTP session from signInWithTotp), which the
- * server sends to the consent page; the owner's consent (see approve); and the code exchanged at the server's token
- * route. `address` is sent as X-Forwarded-For, for a server that trusts the test's loopback address as a proxy.
+ * server sends to the consent page; the owner's consent through the server's consent route (see approve); and the
+ * code exchanged at the server's token route. `core` is opened on the server's database, to return the connection's
+ * record. `address` is sent as X-Forwarded-For, for a server that trusts the test's loopback address as a proxy.
  */
 export async function connectClient(opts: {
   send: Send
@@ -96,7 +100,12 @@ export async function connectClient(opts: {
     ?? ((authorized.headers.get('content-type') ?? '').includes('json') ? ((await authorized.json()) as { url?: string }).url ?? null : null)
   if (consentUrl === null || !consentUrl.startsWith('/oauth/consent?')) throw new Error(`the authorization request answered ${authorized.status}, not the consent page`)
 
-  const { callback, caller } = await approve(core, session, consentUrl, client, opts.grant)
+  const baseUrl = core.config.baseUrl
+  if (baseUrl === null) throw new Error('the web app is not configured')
+  const callback = await approve(send, baseUrl, session, consentUrl, opts.grant)
+  let caller = getCallerByOAuthClient(core, client.id)
+  if (caller === null) throw new Error('the consent route made no connection')
+  if (opts.grant.record) caller = updateCaller(core, caller.id, { permissions: opts.grant.record })
   const code = callback.searchParams.get('code')
   if (code === null || callback.searchParams.get('state') !== query.get('state')) throw new Error('the consent did not return a code for this request')
 

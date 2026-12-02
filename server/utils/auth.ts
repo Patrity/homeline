@@ -552,17 +552,18 @@ export function mcpChallenge(core: Core): string {
 /**
  * What a valid access token grants: the client it was issued to and its scopes. The library's own verification checks
  * the signature against this instance's keys (read in-process, never over the network), the issuer, the audience
- * (the MCP resource, and nothing else), the expiry and the `azp` claim. Null for any token that fails, and when OAuth is off; it does
- * not throw for a bad token. Whether the client's Homeline caller still allows the call is for the caller to check.
+ * (the MCP resource, and nothing else), the expiry and the `azp` claim; `issuedAt` is its `iat`, in seconds. Null for
+ * any token that fails, and when OAuth is off; it does not throw for a bad token. Whether the client's Homeline caller
+ * still allows the call is for the caller to check.
  */
-export async function verifyAccessToken(core: Core, token: string): Promise<{ clientId: string; scopes: string[] } | null> {
+export async function verifyAccessToken(core: Core, token: string): Promise<{ clientId: string; scopes: string[]; issuedAt: number | null } | null> {
   const resource = oauthResource(core)
   const auth = getAuth(core)
   if (resource === null || auth === null || token.length > MAX_ACCESS_TOKEN_LENGTH || !TOKEN_CHARACTERS.test(token)) return null
-  const verified: { claims?: { azp?: unknown; scope?: unknown; aud?: unknown } } = {}
+  const verified: { claims?: { azp?: unknown; scope?: unknown; aud?: unknown; iat?: unknown } } = {}
   try {
     const verify = requireMcpAuth(auth, async (_request, claims) => {
-      verified.claims = claims as { azp?: unknown; scope?: unknown; aud?: unknown }
+      verified.claims = claims as { azp?: unknown; scope?: unknown; aud?: unknown; iat?: unknown }
       return new Response(null, { status: 204 })
     }, { resource })
     const answer = await verify(new Request(resource, { method: 'POST', headers: { authorization: `Bearer ${token}` } }))
@@ -573,12 +574,17 @@ export async function verifyAccessToken(core: Core, token: string): Promise<{ cl
     printAuthLine('error', `access token verification failed: ${error instanceof Error ? error.name : 'unknown error'}`)
     return null
   }
-  const { azp, scope, aud } = verified.claims ?? {}
+  const { azp, scope, aud, iat } = verified.claims ?? {}
   if (typeof azp !== 'string' || azp === '') return null
   // The library accepts a token whose audience includes the resource among others; a token for the resource must be
   // for it alone, or whatever else it names could replay it here.
   if (!(aud === resource || (Array.isArray(aud) && aud.length === 1 && aud[0] === resource))) return null
-  return { clientId: azp, scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [] }
+  return {
+    clientId: azp,
+    scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [],
+    // When the token was issued, in seconds: a token from before its connection was last ended is refused.
+    issuedAt: typeof iat === 'number' && Number.isFinite(iat) ? iat : null,
+  }
 }
 
 /** The variable the test seam below reads. */

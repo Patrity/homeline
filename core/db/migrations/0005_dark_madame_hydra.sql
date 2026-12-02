@@ -1,0 +1,1 @@
+ALTER TABLE `callers` ADD `oauth_tokens_revoked_at` integer;

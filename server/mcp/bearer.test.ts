@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createCaller, getCaller, revokeCaller } from '../../core/callers/callers'
+import { approveConnection, createCaller, getCaller, revokeCaller } from '../../core/callers/callers'
 import type { Core } from '../../core/index'
 import { createTestCore, person } from '../../core/testing'
 import type { Permission } from '../../core/types'
@@ -10,8 +10,8 @@ const OTHER = 'https://client.example.com/other.json'
 const TOKEN = 'header.claims.signature'
 
 /** A verifier that accepts only TOKEN, as issued to `clientId` with `scopes`. */
-function verifier(clientId: string, scopes: string[]) {
-  return vi.fn(async (_core: Core, token: string) => (token === TOKEN ? { clientId, scopes } : null))
+function verifier(clientId: string, scopes: string[], issuedAt: number | null = Math.floor(Date.now() / 1000)) {
+  return vi.fn(async (_core: Core, token: string) => (token === TOKEN ? { clientId, scopes, issuedAt } : null))
 }
 
 function connection(core: ReturnType<typeof createTestCore>, permissions: Permission[], extra: { expiresAt?: Date } = {}) {
@@ -119,5 +119,26 @@ describe('callerForToken', () => {
     // The core refuses a client id on a key; force one in, as a damaged or hand-edited database might hold.
     core.db.$client.prepare('update callers set oauth_client_id = ? where id = ?').run(CLIENT, key.id)
     expect(await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send']) })).toEqual({ ok: false, reason: 'no_connection' })
+  })
+
+  // An ended connection starts clean: an access token cannot be deleted, so one issued before the connection was ended
+  // must not work again once the owner approves the client anew.
+  it('refuses a token issued at or before the connection was last ended, even after a reconnect', async () => {
+    const core = createTestCore()
+    const caller = connection(core, ['send'])
+    const endedAt = core.clock().getTime()
+    revokeCaller(core, caller.id)
+    approveConnection(core, CLIENT, { name: 'client.example.com', permissions: ['send'], recipients: [person] })
+    const seconds = Math.floor(endedAt / 1000)
+    expect(await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send'], seconds - 60) })).toEqual({ ok: false, reason: 'revoked' })
+    expect(await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send'], seconds) })).toEqual({ ok: false, reason: 'revoked' })
+    expect(await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send'], null) })).toEqual({ ok: false, reason: 'revoked' })
+    expect((await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send'], seconds + 1) })).ok).toBe(true)
+  })
+
+  it('takes a token with no iat from a connection that was never ended', async () => {
+    const core = createTestCore()
+    connection(core, ['send'])
+    expect((await callerForToken(core, TOKEN, { verify: verifier(CLIENT, ['send'], null) })).ok).toBe(true)
   })
 })

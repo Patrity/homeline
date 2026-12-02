@@ -4,7 +4,7 @@ import type { FakeBackend } from '../backend/fake'
 import { readEvents } from '../events/read'
 import { ingest } from '../inbound/ingest'
 import { createTestCore, person, stranger } from '../testing'
-import { authenticateKey, createCaller, getCaller, getCallerByName, listCallers, revokeCaller, updateCaller } from './callers'
+import { approveConnection, authenticateKey, createCaller, getCaller, getCallerByName, getCallerByOAuthClient, listCallers, oauthTokensRevokedAt, revokeCaller, updateCaller } from './callers'
 import { hashKey, KEY_PREFIX } from './keys'
 
 describe('callers', () => {
@@ -229,5 +229,122 @@ describe('callers: events cursor at grant', () => {
     expect(updated.eventsCursor).toBe(3)
     const r = await readEvents(core, updated, {})
     expect(r).toMatchObject({ ok: true, events: [expect.objectContaining({ text: 'four' })], nextAfter: 4 })
+  })
+})
+
+describe('OAuth connections', () => {
+  const CLIENT = 'https://client.example.com/metadata.json'
+  const OTHER = 'https://client.example.com/other.json'
+
+  /** The library's rows for a client, as it writes them: the client, a refresh token, an access-token row, a stored consent and an unexchanged code. */
+  function libraryRows(core: ReturnType<typeof createTestCore>, clientId: string, suffix: string) {
+    const db = core.db.$client
+    const now = core.clock().getTime()
+    if (!db.prepare('select 1 from user where id = ?').get('usr_1')) {
+      db.prepare('insert into user (id, name, email, email_verified, created_at, updated_at) values (?, ?, ?, 0, ?, ?)').run('usr_1', 'Owner', 'owner@example.com', now, now)
+    }
+    db.prepare('insert into oauth_client (id, client_id, redirect_uris, created_at, updated_at) values (?, ?, ?, ?, ?)').run(`cli_${suffix}`, clientId, '["https://client.example.com/callback"]', now, now)
+    db.prepare('insert into oauth_refresh_token (id, token, client_id, user_id, expires_at, created_at, scopes) values (?, ?, ?, ?, ?, ?, ?)').run(`rt_${suffix}`, `hash_rt_${suffix}`, clientId, 'usr_1', now + 86_400_000, now, '["send"]')
+    db.prepare('insert into oauth_access_token (id, token, client_id, user_id, expires_at, created_at, scopes) values (?, ?, ?, ?, ?, ?, ?)').run(`at_${suffix}`, `hash_at_${suffix}`, clientId, 'usr_1', now + 3_600_000, now, '["send"]')
+    db.prepare('insert into oauth_consent (id, client_id, user_id, scopes, created_at, updated_at) values (?, ?, ?, ?, ?, ?)').run(`con_${suffix}`, clientId, 'usr_1', '["send"]', now, now)
+    db.prepare('insert into verification (id, identifier, value, expires_at, created_at, updated_at) values (?, ?, ?, ?, ?, ?)').run(`code_${suffix}`, `hash_code_${suffix}`, JSON.stringify({ type: 'authorization_code', query: { client_id: clientId }, userId: 'usr_1' }), now + 600_000, now, now)
+  }
+  function rows(core: ReturnType<typeof createTestCore>, table: string, clientId: string): number {
+    const where = table === 'verification' ? `json_extract(value, '$.query.client_id') = ?` : 'client_id = ?'
+    return (core.db.$client.prepare(`select count(*) as n from ${table} where ${where}`).get(clientId) as { n: number }).n
+  }
+
+  it('creates the connection on a first approval and reports it as such', () => {
+    const core = createTestCore()
+    const { caller, reconnect } = approveConnection(core, CLIENT, { name: 'client.example.com', permissions: ['send'], recipients: [person] })
+    expect(reconnect).toBe(false)
+    expect(caller).toMatchObject({ kind: 'oauth', oauthClientId: CLIENT, anyone: false, name: 'client.example.com', ratePerMinute: 5, dailyCap: 30, maxLength: 1500 })
+    expect([...caller.permissions]).toEqual(['send'])
+    expect(getCallerByOAuthClient(core, CLIENT)?.id).toBe(caller.id)
+  })
+
+  it('updates the same caller on a later approval, un-revoking it, and keeps its id', () => {
+    const core = createTestCore()
+    const first = approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] }).caller
+    revokeCaller(core, first.id)
+    const again = approveConnection(core, CLIENT, { name: 'client', permissions: ['read'], recipients: [stranger], dailyCap: 9 })
+    expect(again.reconnect).toBe(true)
+    expect(again.caller).toMatchObject({ id: first.id, revokedAt: null, dailyCap: 9, ratePerMinute: 5, recipients: [stranger] })
+    expect([...again.caller.permissions]).toEqual(['read'])
+    expect(listCallers(core)).toHaveLength(1)
+  })
+
+  it('undoes a first approval: no caller and no recipients are left', () => {
+    const core = createTestCore()
+    const { undo } = approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] })
+    undo()
+    expect(getCallerByOAuthClient(core, CLIENT)).toBeNull()
+    expect(core.db.$client.prepare('select count(*) as n from caller_recipients').get()).toEqual({ n: 0 })
+  })
+
+  it('undoes a reconnect: the earlier permissions, recipients, limits, name, cursor and revocation come back', () => {
+    const core = createTestCore()
+    const first = approveConnection(core, CLIENT, { name: 'client', permissions: ['send', 'events'], recipients: [person], ratePerMinute: 7 }).caller
+    const revoked = revokeCaller(core, first.id)
+    const { undo } = approveConnection(core, CLIENT, { name: 'renamed', permissions: ['read'], recipients: [stranger], ratePerMinute: 9, dailyCap: 3, maxLength: 10 })
+    undo()
+    const back = getCallerByOAuthClient(core, CLIENT)!
+    expect(back).toEqual(revoked)
+  })
+
+  it('refuses a name another caller has, and anything a key would refuse, changing nothing', () => {
+    const core = createTestCore()
+    createCaller(core, { kind: 'key', name: 'client.example.com' })
+    expect(() => approveConnection(core, CLIENT, { name: 'client.example.com', permissions: ['send'], recipients: [] })).toThrow(/name_taken/)
+    expect(() => approveConnection(core, CLIENT, { name: 'ok', permissions: ['send'], recipients: [], dailyCap: 0 })).toThrow(/invalid/)
+    expect(() => approveConnection(core, CLIENT, { name: 'ok', permissions: ['send'], recipients: [{ kind: 'address', address: 'not an address' }] })).toThrow(/invalid/)
+    expect(getCallerByOAuthClient(core, CLIENT)).toBeNull()
+    const first = approveConnection(core, CLIENT, { name: 'ok', permissions: ['send'], recipients: [] }).caller
+    expect(() => approveConnection(core, CLIENT, { name: 'client.example.com', permissions: ['read'], recipients: [] })).toThrow(/name_taken/)
+    expect(getCallerByOAuthClient(core, CLIENT)).toEqual(first)
+  })
+
+  it('revoking a connection deletes its refresh tokens, access-token rows, stored consent and unexchanged codes, and no other client\'s, in one entry', () => {
+    const core = createTestCore()
+    const { caller } = approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] })
+    approveConnection(core, OTHER, { name: 'other', permissions: ['send'], recipients: [person] })
+    libraryRows(core, CLIENT, 'a')
+    libraryRows(core, OTHER, 'b')
+    const revoked = revokeCaller(core, caller.id, { actor: { kind: 'owner', id: 'usr_1', name: 'owner@example.com' }, clientAddress: '192.0.2.10' })
+    expect(revoked.revokedAt).not.toBeNull()
+    for (const table of ['oauth_refresh_token', 'oauth_access_token', 'oauth_consent', 'verification']) {
+      expect(rows(core, table, CLIENT), table).toBe(0)
+      expect(rows(core, table, OTHER), table).toBe(1)
+    }
+    // The client row stays: the library looks it up again on a reconnect.
+    expect(rows(core, 'oauth_client', CLIENT)).toBe(1)
+    expect(oauthTokensRevokedAt(core, caller.id)).toBe(core.clock().getTime())
+    const entries = listAudit(core, { action: 'oauth.revoke' })
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      actor: { kind: 'owner', name: 'owner@example.com' }, result: 'ok', clientAddress: '192.0.2.10',
+      detail: { callerId: caller.id, name: 'client', clientId: CLIENT, refreshTokens: 1, accessTokens: 1, consents: 1, codes: 1 },
+    })
+    expect(listAudit(core, { action: 'caller.revoke' })).toHaveLength(0)
+  })
+
+  it('revoking an already revoked connection still deletes what the library holds for it', () => {
+    const core = createTestCore()
+    const { caller } = approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] })
+    revokeCaller(core, caller.id)
+    libraryRows(core, CLIENT, 'a')
+    revokeCaller(core, caller.id)
+    expect(rows(core, 'oauth_refresh_token', CLIENT)).toBe(0)
+  })
+
+  it('a key has no token cutoff, and revoking a key touches no library row', () => {
+    const core = createTestCore()
+    const { caller } = createCaller(core, { kind: 'key', name: 'k' })
+    approveConnection(core, CLIENT, { name: 'client', permissions: ['send'], recipients: [person] })
+    libraryRows(core, CLIENT, 'a')
+    revokeCaller(core, caller.id)
+    expect(oauthTokensRevokedAt(core, caller.id)).toBeNull()
+    expect(rows(core, 'oauth_refresh_token', CLIENT)).toBe(1)
+    expect(listAudit(core, { action: 'caller.revoke' })).toHaveLength(1)
   })
 })
