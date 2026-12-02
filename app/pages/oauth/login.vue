@@ -29,10 +29,14 @@ function authorizeAgain(search: string): string {
   return `/api/auth/oauth2/authorize?${params}`
 }
 
+/** Goes on to `url`, unless it is an address no page should open (see navigateAway). */
 function leave(url: string) {
   state.value = 'leaving'
   query.value = ''
-  window.location.assign(url)
+  if (!navigateAway(url)) {
+    error.value = REFUSED_NAVIGATION
+    state.value = 'error'
+  }
 }
 
 onMounted(async () => {

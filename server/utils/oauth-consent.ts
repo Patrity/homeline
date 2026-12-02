@@ -34,6 +34,8 @@ interface PendingAuthorization {
   requested: Permission[]
   /** Whether the client asked for a refresh token. */
   offlineAccess: boolean
+  /** Where this authorization sends the browser back to, as the signed query names it. */
+  redirectUri: string | null
 }
 
 /** What the owner grants on the consent page; limits that are not given keep the record's, or a key's defaults. */
@@ -71,11 +73,13 @@ async function readPending(core: Core, auth: Auth, query: unknown): Promise<Pend
   const clientIds = params.getAll('client_id')
   if (clientIds.length !== 1 || !core.config.oauthClients.includes(clientIds[0]!)) throw new ConsentError(400, 'invalid_request', INVALID_QUERY)
   const scopes = new Set((params.get('scope') ?? '').split(' ').filter(Boolean))
+  const redirectUris = params.getAll('redirect_uri')
   return {
     signed,
     clientId: clientIds[0]!,
     requested: PERMISSIONS.filter(p => scopes.has(p)),
     offlineAccess: scopes.has('offline_access'),
+    redirectUri: redirectUris.length === 1 ? redirectUris[0]! : null,
   }
 }
 
@@ -87,23 +91,6 @@ function hostOf(url: string): string | null {
   catch {
     return null
   }
-}
-
-/**
- * A list of strings the library stored: its adapter writes a `string[]` field as JSON text, which the column's JSON
- * mode hands back still as text. Anything that is not a list of strings is an empty list.
- */
-function stringList(value: unknown): string[] {
-  let list = value
-  if (typeof list === 'string') {
-    try {
-      list = JSON.parse(list)
-    }
-    catch {
-      return []
-    }
-  }
-  return Array.isArray(list) ? list.filter((item): item is string => typeof item === 'string') : []
 }
 
 /**
@@ -125,24 +112,28 @@ function existingRecord(caller: Caller, now: number) {
 
 /**
  * What the consent page shows: the client (its `name` is from its metadata document and is the client's own claim;
- * `host` is the host of its client id, which is what the owner should trust), the permissions it asked for, and the
- * connection's current record when it has connected before.
+ * `host` is the host of its client id, which is what the owner should trust), `redirect_host`, the host and port this
+ * authorization sends the browser back to with the code (the library has already checked that it is one the client
+ * registered; null when the query names none, which the library would refuse), the permissions it asked for, whether
+ * the connection will renew itself (`renews`: the client asked for `offline_access`, so it gets a refresh token;
+ * without it the connection lasts as long as one access token), and the connection's current record when it has
+ * connected before.
  */
 export async function describeAuthorization(core: Core, auth: Auth, query: unknown) {
   const pending = await readPending(core, auth, query)
-  const row = core.db.select({ name: oauthClient.name, redirectUris: oauthClient.redirectUris }).from(oauthClient).where(eq(oauthClient.clientId, pending.clientId)).get()
+  const row = core.db.select({ name: oauthClient.name }).from(oauthClient).where(eq(oauthClient.clientId, pending.clientId)).get()
   // The library writes the row when the authorization starts; without it the request cannot go on.
   if (!row) throw new ConsentError(400, 'invalid_request', INVALID_QUERY)
-  const redirects = stringList(row.redirectUris)
   const existing = getCallerByOAuthClient(core, pending.clientId)
   return {
     client: {
       id: pending.clientId,
       name: row.name ?? null,
       host: new URL(pending.clientId).host,
-      redirect_hosts: [...new Set(redirects.map(hostOf).filter((h): h is string => h !== null))],
+      redirect_host: pending.redirectUri === null ? null : hostOf(pending.redirectUri),
     },
     requested: pending.requested,
+    renews: pending.offlineAccess,
     existing: existing === null ? null : existingRecord(existing, core.clock().getTime()),
   }
 }

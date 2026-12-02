@@ -425,8 +425,9 @@ describe('the owner routes', async () => {
       const described = await describeQuery(signedQuery(consentUrl))
       expect(described.status).toBe(200)
       expect(await described.json()).toEqual({
-        client: { id: CLIENT.id, name: 'Example client', host: 'client.example.com', redirect_hosts: ['client.example.com'] },
+        client: { id: CLIENT.id, name: 'Example client', host: 'client.example.com', redirect_host: 'client.example.com' },
         requested: ['send', 'read'],
+        renews: true,
         existing: null,
       })
 

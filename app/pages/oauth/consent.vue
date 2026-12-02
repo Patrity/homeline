@@ -5,8 +5,10 @@
 
 /** What `POST /api/owner/oauth/describe` answers. */
 interface Described {
-  client: { id: string; name: string | null; host: string; redirect_hosts: string[] }
+  client: { id: string; name: string | null; host: string; redirect_host: string | null }
   requested: string[]
+  /** Whether the application asked to stay connected (offline_access): it then renews its access on its own. */
+  renews: boolean
   existing: null | {
     caller_id: string
     name: string
@@ -35,8 +37,15 @@ const dailyCap = ref(30)
 const maxLength = ref(1500)
 
 const offered = computed(() => PERMISSIONS.filter(p => described.value?.requested.includes(p.name)))
-/** Permissions the connection holds now that the client did not ask for this time: approving drops them. */
-const dropped = computed(() => (described.value?.existing?.permissions ?? []).filter(p => !described.value?.requested.includes(p)))
+/** The connection as it stands, when it is live: neither disconnected nor expired. A form for any other starts afresh. */
+const live = computed(() => {
+  const existing = described.value?.existing
+  return existing && !existing.revoked && !existing.expired ? existing : null
+})
+/** Permissions the application asks for that its live connection does not hold: not ticked, and marked new. */
+const added = computed(() => live.value ? (described.value?.requested ?? []).filter(p => !live.value!.permissions.includes(p)) : [])
+/** Permissions the live connection holds now that the client did not ask for this time: approving drops them. */
+const dropped = computed(() => (live.value?.permissions ?? []).filter(p => !described.value?.requested.includes(p)))
 const readsAndSends = computed(() => permissions.value.includes('send') && permissions.value.some(isReading))
 const nobody = computed(() => recipientLines(recipients.value).length === 0)
 
@@ -47,18 +56,24 @@ function defaultName(host: string): string {
   return host.replace(/[^\w.-]/g, '-').slice(0, 64)
 }
 
+/**
+ * The form as the page opens. A live connection is shown as it stands: what it holds now and the application asks for
+ * again is ticked, anything new is not. A first connection, and one that was disconnected or has expired, starts
+ * afresh: send alone (when asked for), nobody listed and the default limits; only the earlier name is kept.
+ */
 function fill(d: Described) {
   described.value = d
   const defaults = emptyKeyForm()
   const existing = d.existing
+  const current = existing && !existing.revoked && !existing.expired ? existing : null
   name.value = existing?.name ?? defaultName(d.client.host)
-  permissions.value = existing
-    ? existing.permissions.filter(p => d.requested.includes(p))
+  permissions.value = current
+    ? current.permissions.filter(p => d.requested.includes(p))
     : d.requested.filter(p => p === 'send')
-  recipients.value = existing ? existing.recipients.join('\n') : ''
-  ratePerMinute.value = existing?.limits.rate_per_minute ?? defaults.ratePerMinute
-  dailyCap.value = existing?.limits.daily_cap ?? defaults.dailyCap
-  maxLength.value = existing?.limits.max_length ?? defaults.maxLength
+  recipients.value = current ? current.recipients.join('\n') : ''
+  ratePerMinute.value = current?.limits.rate_per_minute ?? defaults.ratePerMinute
+  dailyCap.value = current?.limits.daily_cap ?? defaults.dailyCap
+  maxLength.value = current?.limits.max_length ?? defaults.maxLength
 }
 
 /** A refusal in plain words; for one that ends the request, the page stops offering Allow and Deny. */
@@ -123,7 +138,11 @@ async function decide(decision: 'allow' | 'deny') {
   }
   // The buttons stay disabled: the browser goes back to the application, with a code or with the refusal.
   query.value = ''
-  window.location.assign(redirect)
+  if (!navigateAway(redirect)) {
+    error.value = REFUSED_NAVIGATION
+    finished.value = true
+    busy.value = false
+  }
 }
 </script>
 
@@ -143,7 +162,7 @@ async function decide(decision: 'allow' | 'deny') {
       </p>
       <dl class="facts">
         <dt>Sends you back to</dt>
-        <dd>{{ described.client.redirect_hosts.join(', ') || '—' }}</dd>
+        <dd>{{ described.client.redirect_host ?? '—' }}</dd>
         <dt>Application id</dt>
         <dd class="mono">{{ described.client.id }}</dd>
       </dl>
@@ -151,11 +170,12 @@ async function decide(decision: 'allow' | 'deny') {
       <template v-if="described.existing">
         <p v-if="described.existing.revoked" class="warning" role="note">
           This application was connected before, as {{ described.existing.name }}, and you disconnected it. Allowing
-          connects it again with the settings below.
+          connects it again with the settings below, which start afresh.
         </p>
         <p v-else-if="described.existing.expired" class="warning" role="note">
           This application is connected as {{ described.existing.name }}, but its connection expired
-          {{ when(described.existing.expires_at) }}. Allowing starts it again with the settings below, with no expiry.
+          {{ when(described.existing.expires_at) }}. Allowing starts it again with the settings below, which start
+          afresh, with no expiry.
         </p>
         <p v-else class="warning" role="note">
           This application is already connected, as {{ described.existing.name }}. Allowing replaces its settings with
@@ -171,8 +191,14 @@ async function decide(decision: 'allow' | 'deny') {
           </p>
           <label v-for="p in offered" :key="p.name" class="check">
             <input v-model="permissions" type="checkbox" :value="p.name">
-            <span><strong>{{ p.name }}</strong>: {{ p.text }}</span>
+            <span>
+              <strong>{{ p.name }}</strong><template v-if="added.includes(p.name)"> <span class="badge warn">new</span></template>: {{ p.text }}
+            </span>
           </label>
+          <p v-if="added.length" class="hint">
+            Marked new: the application did not hold {{ added.length === 1 ? 'this' : 'these' }} before. Tick
+            {{ added.length === 1 ? 'it' : 'them' }} only if you mean to grant {{ added.length === 1 ? 'it' : 'them' }} now.
+          </p>
           <p v-if="offered.length && permissions.length === 0" class="hint">Tick at least one, or deny the request.</p>
           <p v-if="dropped.length" class="hint">
             It holds {{ dropped.join(', ') }} now, which it did not ask for this time. Allowing removes
@@ -221,6 +247,19 @@ async function decide(decision: 'allow' | 'deny') {
         </fieldset>
 
         <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p class="hint" role="note">
+          <template v-if="described.renews">
+            Once allowed, the application stays connected and renews its access on its own, until it goes unused for
+            30 days or you disconnect it under Keys.
+          </template>
+          <template v-else>
+            Once allowed, the connection ends after one hour; the application then has to be approved again.
+          </template>
+        </p>
+        <p class="warning started-it" role="note">
+          Allow only if you started this connection yourself, just now, from {{ described.client.host }}. If you did
+          not, press Deny.
+        </p>
         <div class="actions">
           <button type="submit" :disabled="busy || finished || permissions.length === 0">Allow</button>
           <button type="button" class="secondary" :disabled="busy || finished" @click="decide('deny')">Deny</button>

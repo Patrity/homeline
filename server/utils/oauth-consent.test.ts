@@ -14,6 +14,8 @@ const BASE_URL = 'http://127.0.0.1:4747'
 const RESOURCE = `${BASE_URL}/api/mcp`
 const CLIENT = 'https://client.example.com/metadata.json'
 const REDIRECT = 'https://client.example.com/callback'
+/** The client's second registered redirect, on another host and port. */
+const OTHER_REDIRECT = 'https://app.example.net:8443/callback'
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
 const OWNER = { kind: 'owner', id: 'usr_owner', name: EMAIL } as const
@@ -33,7 +35,7 @@ async function documentFetch(input: RequestInfo | URL): Promise<Response> {
   return new Response(JSON.stringify({
     client_id: CLIENT,
     client_name: 'Example client',
-    redirect_uris: [REDIRECT],
+    redirect_uris: [REDIRECT, OTHER_REDIRECT],
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
     token_endpoint_auth_method: 'none',
@@ -65,11 +67,11 @@ async function setup(): Promise<{ core: TestCore; auth: Auth; session: string }>
 }
 
 /** Starts an authorization for the signed-in owner; returns the signed query the consent page receives and the PKCE verifier. */
-async function pending(auth: Auth, session: string, scope = 'send read events offline_access'): Promise<{ query: string; verifier: string; state: string }> {
+async function pending(auth: Auth, session: string, scope = 'send read events offline_access', redirect = REDIRECT): Promise<{ query: string; verifier: string; state: string }> {
   const verifier = randomBytes(32).toString('base64url')
   const state = randomBytes(8).toString('hex')
   const params = new URLSearchParams({
-    response_type: 'code', client_id: CLIENT, redirect_uri: REDIRECT, scope, state, resource: RESOURCE,
+    response_type: 'code', client_id: CLIENT, redirect_uri: redirect, scope, state, resource: RESOURCE,
     code_challenge: createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
   })
   const response = await auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/authorize?${params}`, { headers: { 'accept': 'text/html', cookie: session, 'x-forwarded-for': requestAddress } }))
@@ -131,12 +133,30 @@ describe('describeAuthorization', () => {
     const { core, auth, session } = await setup()
     const { query } = await pending(auth, session)
     expect(await describeAuthorization(core, auth, query)).toEqual({
-      client: { id: CLIENT, name: 'Example client', host: 'client.example.com', redirect_hosts: ['client.example.com'] },
+      client: { id: CLIENT, name: 'Example client', host: 'client.example.com', redirect_host: 'client.example.com' },
       requested: ['send', 'read', 'events'],
+      renews: true,
       existing: null,
     })
     // The page may pass the query with its question mark.
     expect((await describeAuthorization(core, auth, `?${query}`)).client.id).toBe(CLIENT)
+  })
+
+  // The owner is told where THIS authorization will send the code, not every address the client registered: a stranger
+  // who began the flow chooses which of them it is.
+  it('names the host and port this authorization sends the browser back to, and only that one', async () => {
+    const { core, auth, session } = await setup()
+    const other = await describeAuthorization(core, auth, (await pending(auth, session, 'send', OTHER_REDIRECT)).query)
+    expect(other.client.redirect_host).toBe('app.example.net:8443')
+    expect(other.client).not.toHaveProperty('redirect_hosts')
+    expect((await describeAuthorization(core, auth, (await pending(auth, session, 'send')).query)).client.redirect_host).toBe('client.example.com')
+  })
+
+  // Without offline_access the client gets no refresh token, so the connection lasts as long as one access token.
+  it('says whether the connection will renew itself: only when the client asked for offline_access', async () => {
+    const { core, auth, session } = await setup()
+    expect((await describeAuthorization(core, auth, (await pending(auth, session, 'send read offline_access')).query)).renews).toBe(true)
+    expect((await describeAuthorization(core, auth, (await pending(auth, session, 'send read')).query)).renews).toBe(false)
   })
 
   it('shows the existing record on a later connection, revoked or not', async () => {
