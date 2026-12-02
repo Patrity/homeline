@@ -67,8 +67,10 @@ const TOKEN_CHARACTERS = /^[\w.~+/=-]+$/
 const REFUSED_CLIENT_LOG = 'OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: '
 /** The most characters of a refused client's URL that are logged. */
 const MAX_LOGGED_CLIENT_URL = 200
-/** How many different refused client URLs one instance (so one process) logs; after that none is, until a restart. */
+/** How many different refused client URLs are logged in one period; after that none is until the period ends. */
 const MAX_LOGGED_REFUSED_CLIENTS = 100
+/** How long the refused-client log remembers what it has logged: an hour, after which it starts afresh. */
+const REFUSED_CLIENT_LOG_PERIOD_MS = 3_600_000
 
 type SessionUser = { id: string; email: string }
 
@@ -114,32 +116,60 @@ function printAuthLine(level: string, text: string): void {
   else console.log(line)
 }
 
-/** C0 and C1 control characters, and the Unicode line and paragraph separators: anything that could break a log line. */
-function isControl(char: string): boolean {
+/**
+ * Characters that must not reach a log line from a stranger: C0 and C1 controls and the Unicode line and paragraph
+ * separators (they could break the line), and the bidirectional embedding, override and isolate controls (they could
+ * make the line read as something other than what was sent).
+ */
+function isUnsafeInLog(char: string): boolean {
   const code = char.codePointAt(0)!
   return code < 0x20 || (code >= 0x7F && code <= 0x9F) || code === 0x2028 || code === 0x2029
+    || (code >= 0x202A && code <= 0x202E) || (code >= 0x2066 && code <= 0x2069)
 }
 
 /**
  * Logs a client id that is not on the configured list, so the owner can learn a new client's id and add it: once per
- * different URL, cut to 200 characters with control characters removed (it is whatever a stranger sent). After
- * MAX_LOGGED_REFUSED_CLIENTS different URLs it says so once and logs no more, so the log and the memory it takes stay
- * bounded.
+ * different URL, cut to 200 characters with unsafe characters removed (it is whatever a stranger sent). After
+ * MAX_LOGGED_REFUSED_CLIENTS different URLs it says so once and logs no more. Every hour it forgets what it has logged
+ * and starts again, so junk from a stranger hides a real client's first attempt for an hour at most; the log and the
+ * memory it takes stay bounded.
  */
 function createRefusedClientLog(): (clientId: string) => void {
   const logged = new Set<string>()
   let full = false
+  let periodStart = Date.now()
   return (clientId) => {
-    const shown = [...clientId].filter(char => !isControl(char)).slice(0, MAX_LOGGED_CLIENT_URL).join('')
+    const now = Date.now()
+    if (now - periodStart >= REFUSED_CLIENT_LOG_PERIOD_MS || now < periodStart) {
+      logged.clear()
+      full = false
+      periodStart = now
+    }
+    const shown = [...clientId].filter(char => !isUnsafeInLog(char)).slice(0, MAX_LOGGED_CLIENT_URL).join('')
     if (logged.has(shown) || full) return
     if (logged.size >= MAX_LOGGED_REFUSED_CLIENTS) {
       full = true
-      printAuthLine('warn', `${REFUSED_CLIENT_LOG}more than ${MAX_LOGGED_REFUSED_CLIENTS} different clients; no more are logged until Homeline restarts`)
+      printAuthLine('warn', `${REFUSED_CLIENT_LOG}more than ${MAX_LOGGED_REFUSED_CLIENTS} different clients; no more are logged for up to an hour`)
       return
     }
     logged.add(shown)
     printAuthLine('warn', `${REFUSED_CLIENT_LOG}${shown}`)
   }
+}
+
+/**
+ * The client id an HTTP Basic header names, decoded as the library decodes it (@better-auth/core
+ * oauth2/basic-credentials.mjs:48-62: base64 in one alphabet, split at the first colon, each half form-url-decoded),
+ * or null when it is not one the library would decode. Stricter than the library on the encoding, never looser: a
+ * header refused here is refused, so the library never sees an id this function did not check.
+ */
+function basicClientId(authorization: string): string | null {
+  const encoded = /^Basic +(.*)$/i.exec(authorization)?.[1]
+  if (encoded === undefined || !/^(?:[A-Za-z0-9+/]*|[A-Za-z0-9_-]*)={0,2}$/.test(encoded)) return null
+  const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+  const separator = decoded.indexOf(':')
+  if (separator <= 0 || separator === decoded.length - 1) return null
+  return new URLSearchParams(`v=${decoded.slice(0, separator)}`).get('v')
 }
 
 /** A Cookie header without the cookie named `name`, or null when the header has no such cookie. */
@@ -190,6 +220,8 @@ async function attributionOf(ctx: HookContext): Promise<Attribution | null> {
 /** The library's authorization route, and its consent route, as the hooks see their paths. */
 const AUTHORIZE_PATH = '/oauth2/authorize'
 const CONSENT_PATH = '/oauth2/consent'
+/** The library's token route, as the hooks see its path. */
+const TOKEN_PATH = '/oauth2/token'
 
 /**
  * The OAuth plugins, for an instance with OAuth on. `jwt` signs the access tokens; `mcp` is the authorization server
@@ -248,8 +280,10 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
    * - A session whose owner has not enrolled TOTP is refused, so the password alone never authorizes a client.
    * - From outside, every request is made to ask for consent (`prompt=consent`, kept in the signed query the login
    *   page passes on), so the library goes to the consent page whatever consent it has stored and whatever the client
-   *   asked; only its own consent route takes `consent` out of the prompt before it issues the code. A request with
-   *   `prompt=none` is left as it is: with no stored consent the library answers it with `consent_required`.
+   *   asked; only its own consent route takes `consent` out of the prompt before it issues the code.
+   * - A request with `prompt=none` asks for a code without any page; Homeline always shows its consent page, so it is
+   *   refused here with `interaction_required`, as an answer rather than a redirect: the library's check that a
+   *   redirect URI is the client's own (`resolveTrustedRedirectUri`, authorize-BNRNu0Vn.mjs:8665) is not exported.
    */
   async function guardAuthorization(ctx: HookContext) {
     const fromOutside = (ctx as { authorizeSettings?: unknown }).authorizeSettings === undefined
@@ -265,18 +299,72 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
     if (found && (found.user as { twoFactorEnabled?: boolean | null }).twoFactorEnabled !== true) {
       throw new APIError('FORBIDDEN', { code: 'TOTP_REQUIRED', error: 'access_denied', message: 'Set up the authenticator code in the web app before connecting a client.' })
     }
+    const prompt = params.prompt
+    // Split as the library splits it (its prompt schema, authorize-BNRNu0Vn.mjs:480-481): on spaces, each part trimmed.
+    const tokens = typeof prompt === 'string' ? prompt.split(' ').map(token => token.trim()).filter(Boolean) : []
+    if (tokens.includes('none')) {
+      throw new APIError('BAD_REQUEST', { error: 'interaction_required', error_description: 'This server shows its consent page for every authorization.' })
+    }
     if (!fromOutside) return
     // A consent is removed as soon as its code is issued (see the after hook); one left by a failure in between is
-    // removed here, so that even prompt=none finds none.
+    // removed here.
     await ctx.context.adapter.deleteMany({ model: 'oauthConsent', where: [{ field: 'clientId', value: clientId }] })
-    const prompt = params.prompt
     // Anything but one string is left for the library to refuse.
     if (prompt !== undefined && typeof prompt !== 'string') return
-    const tokens = (prompt ?? '').split(' ').filter(Boolean)
-    if (tokens.includes('none')) return
     if (!tokens.includes('consent')) tokens.push('consent')
     const changed = { ...params, prompt: tokens.join(' ') }
     return { context: fromBody ? { body: changed } : { query: changed } }
+  }
+
+  /** Refuses a token request for a client not on the list (see guardTokenRequest). */
+  function refuseClient(viaHeader: boolean): never {
+    throw new APIError(
+      'UNAUTHORIZED',
+      { error: 'invalid_client', error_description: 'This client is not one this server accepts.' },
+      // RFC 6749 section 5.2: a client that authenticated through the Authorization header gets a challenge.
+      viaHeader ? { 'WWW-Authenticate': 'Basic realm="oauth"' } : undefined,
+    )
+  }
+
+  /**
+   * Runs before the token endpoint. The library resolves the client named by the request (validateClientCredentials,
+   * resource-challenge-C6hgNsuG.mjs:802-803, called by each grant at authorize-BNRNu0Vn.mjs:2330 and 2484), and for an
+   * unknown https id its metadata-document resolver takes a permit from a shared fetch budget (cimd index.mjs:798-813,
+   * taken at 864) before it asks whether the URL is allowed (index.mjs:366-367). So every client id the library could
+   * read from the request is checked against the list here first, wherever it would read it
+   * (normalizeClientAuthenticationParameters and extractClientCredentials, resource-challenge-C6hgNsuG.mjs:688-722 and
+   * 848-912): `client_id` in the parsed body and in the raw form, and the id of an HTTP Basic header. A client
+   * assertion names its client in its own claims (verifyClientAssertion, authorize-BNRNu0Vn.mjs:5058-5067); Homeline's
+   * clients are public and never send one, so any request carrying one is refused unread, as is any other kind of
+   * Authorization header. A request that names no client is left to the library, which refuses it before any lookup.
+   */
+  async function guardTokenRequest(ctx: HookContext) {
+    const body = (ctx.body ?? {}) as Record<string, unknown>
+    const named: string[] = []
+    let assertion = false
+    const present = (value: unknown) => value !== undefined && value !== null && value !== ''
+    if (present(body.client_id)) {
+      if (typeof body.client_id !== 'string') refuseClient(false)
+      named.push(body.client_id)
+    }
+    if (present(body.client_assertion) || present(body.client_assertion_type)) assertion = true
+    const request = ctx.request
+    if (request && (request.headers.get('content-type')?.toLowerCase() ?? '').includes('application/x-www-form-urlencoded')) {
+      const form = new URLSearchParams(await request.clone().text())
+      named.push(...form.getAll('client_id').filter(value => value.length > 0))
+      if ([...form.getAll('client_assertion'), ...form.getAll('client_assertion_type')].some(value => value.length > 0)) assertion = true
+    }
+    const authorization = request?.headers.get('authorization')
+    if (authorization) {
+      const fromHeader = basicClientId(authorization)
+      if (fromHeader === null) refuseClient(true)
+      named.push(fromHeader)
+    }
+    if (assertion) refuseClient(Boolean(authorization))
+    const unlisted = named.filter(clientId => !listedClients.has(clientId))
+    if (unlisted.length === 0) return
+    for (const clientId of new Set(unlisted)) logRefusedClient(clientId)
+    refuseClient(Boolean(authorization))
   }
 
   const twoFactorPlugin = twoFactor({ issuer: 'Homeline' })
@@ -335,6 +423,7 @@ export function createAuth(core: Core, overrides?: { allowSignUp?: boolean; fetc
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
         if (oauth && ctx.path === AUTHORIZE_PATH) return await guardAuthorization(ctx)
+        if (oauth && ctx.path === TOKEN_PATH) return await guardTokenRequest(ctx)
         if (ctx.request && ctx.path in AUDITED && ctx.path !== '/sign-in/email') {
           const attribution = await attributionOf(ctx)
           if (attribution) attributed.set(ctx.request, attribution)
@@ -437,17 +526,17 @@ export function oauthResource(core: Core): string | null {
 /**
  * What a valid access token grants: the client it was issued to and its scopes. The library's own verification checks
  * the signature against this instance's keys (read in-process, never over the network), the issuer, the audience
- * (the MCP resource), the expiry and the `azp` claim. Null for any token that fails, and when OAuth is off; it does
+ * (the MCP resource, and nothing else), the expiry and the `azp` claim. Null for any token that fails, and when OAuth is off; it does
  * not throw for a bad token. Whether the client's Homeline caller still allows the call is for the caller to check.
  */
 export async function verifyAccessToken(core: Core, token: string): Promise<{ clientId: string; scopes: string[] } | null> {
   const resource = oauthResource(core)
   const auth = getAuth(core)
   if (resource === null || auth === null || token.length > MAX_ACCESS_TOKEN_LENGTH || !TOKEN_CHARACTERS.test(token)) return null
-  const verified: { claims?: { azp?: unknown; scope?: unknown } } = {}
+  const verified: { claims?: { azp?: unknown; scope?: unknown; aud?: unknown } } = {}
   try {
     const verify = requireMcpAuth(auth, async (_request, claims) => {
-      verified.claims = claims as { azp?: unknown; scope?: unknown }
+      verified.claims = claims as { azp?: unknown; scope?: unknown; aud?: unknown }
       return new Response(null, { status: 204 })
     }, { resource })
     const answer = await verify(new Request(resource, { method: 'POST', headers: { authorization: `Bearer ${token}` } }))
@@ -458,8 +547,11 @@ export async function verifyAccessToken(core: Core, token: string): Promise<{ cl
     printAuthLine('error', `access token verification failed: ${error instanceof Error ? error.name : 'unknown error'}`)
     return null
   }
-  const { azp, scope } = verified.claims ?? {}
+  const { azp, scope, aud } = verified.claims ?? {}
   if (typeof azp !== 'string' || azp === '') return null
+  // The library accepts a token whose audience includes the resource among others; a token for the resource must be
+  // for it alone, or whatever else it names could replay it here.
+  if (!(aud === resource || (Array.isArray(aud) && aud.length === 1 && aud[0] === resource))) return null
   return { clientId: azp, scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [] }
 }
 

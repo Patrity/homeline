@@ -201,5 +201,8 @@ export function configWarnings(config: Config): string[] {
       warnings.push('HOMELINE_BASE_URL is plain http to a host that is not loopback: the owner\'s password and session cookie cross the network unencrypted')
     }
   }
+  if (config.oauthClients.length > 0 && !webAppEnabled(config)) {
+    warnings.push('HOMELINE_OAUTH_CLIENTS is set but the web app is off (HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET are needed): OAuth is off')
+  }
   return warnings
 }

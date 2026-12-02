@@ -177,6 +177,28 @@ async function exchange(auth: Auth, code: string, verifier: string, address: str
   }))
 }
 
+/** A form-encoded request to the token endpoint, optionally with an Authorization header. */
+function tokenRequest(form: Record<string, string>, opts: { address: string; authorization?: string }): Request {
+  const headers = new Headers({ 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': opts.address })
+  if (opts.authorization) headers.set('authorization', opts.authorization)
+  return new Request(`${BASE_URL}/api/auth/oauth2/token`, { method: 'POST', headers, body: new URLSearchParams(form) })
+}
+
+/** An HTTP Basic header naming `clientId`, encoded as RFC 6749 section 2.3.1 asks. */
+function basic(clientId: string, secret = 'not-a-secret'): string {
+  return `Basic ${Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(secret)}`).toString('base64')}`
+}
+
+/** An unsigned client assertion naming `clientId` as its subject: enough for the library to look the client up. */
+function assertionFor(clientId: string): string {
+  const part = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url')
+  return `${part({ alg: 'RS256', typ: 'JWT' })}.${part({ iss: clientId, sub: clientId, aud: `${ISSUER}/oauth2/token`, exp: Math.floor(Date.now() / 1000) + 60, jti: randomBytes(8).toString('hex') })}.${Buffer.from('x').toString('base64url')}`
+}
+
+async function refresh(auth: Auth, refreshToken: string, address: string): Promise<Response> {
+  return auth.handler(tokenRequest({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: CLIENT, resource: RESOURCE }, { address }))
+}
+
 function claimsOf(jwt: string): Record<string, unknown> {
   return JSON.parse(Buffer.from(jwt.split('.')[1]!, 'base64url').toString()) as Record<string, unknown>
 }
@@ -299,7 +321,106 @@ describe('a client that is not on the list', () => {
     })
     expect(lines).toHaveLength(101)
     expect(lines[99]).toContain('https://other.example.com/99.json')
-    expect(lines[100]).toBe('[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: more than 100 different clients; no more are logged until Homeline restarts')
+    expect(lines[100]).toBe('[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: more than 100 different clients; no more are logged for up to an hour')
+  })
+
+  // Junk from a stranger must not hide a real new client's first attempt from the owner for longer than an hour.
+  it('forgets the URLs it has logged every hour, so a full list or a repeat is logged again', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const start = Date.now()
+    const { auth } = oauthAuth(oauthCore())
+    const attempt = (clientId: string, n: number) => auth.handler(get(authorizePath({ clientId }), { address: `192.0.2.${150 + (n % 20)}` }))
+    const first = await printedDuring(async () => {
+      for (let i = 0; i < 101; i++) await attempt(`https://other.example.com/${i}.json`, i)
+    })
+    expect(first).toHaveLength(101)
+    expect(first[100]).toMatch(/more than 100 different clients/)
+
+    vi.setSystemTime(start + 59 * 60_000)
+    const withinTheHour = await printedDuring(async () => {
+      await attempt('https://other.example.com/0.json', 0)
+      await attempt('https://other.example.com/new.json', 1)
+    })
+    expect(withinTheHour).toEqual([])
+
+    vi.setSystemTime(start + 60 * 60_000)
+    const afterTheHour = await printedDuring(async () => {
+      await attempt('https://other.example.com/new.json', 2)
+      await attempt('https://other.example.com/0.json', 3)
+      await attempt('https://other.example.com/0.json', 4)
+    })
+    expect(afterTheHour).toEqual([
+      '[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: https://other.example.com/new.json',
+      '[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: https://other.example.com/0.json',
+    ])
+  })
+
+  // Bidirectional controls in a log line can make the owner read a different URL from the one that was sent.
+  it('logs the URL with bidirectional-control characters removed', async () => {
+    const { auth } = oauthAuth(oauthCore())
+    const bidi = '‪‫‬‭‮⁦⁧⁨⁩'
+    const sent = `https://other.example.com/${bidi}evil\u0000.json`
+    const lines = await printedDuring(() => auth.handler(get(authorizePath({ clientId: sent }), { address: '192.0.2.89' })))
+    expect(lines).toEqual(['[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: https://other.example.com/evil.json'])
+  })
+
+  // The library's metadata-document resolver takes a permit from a shared budget (30 fetches a minute per origin, 120
+  // in all) before it asks whether the URL is allowed. Unlisted ids at the token endpoint must not spend that budget,
+  // or a stranger could stop the owner's listed client from being fetched and so from connecting.
+  it('is refused at the token endpoint before the library looks it up, so a listed client can still be fetched', async () => {
+    const core = oauthCore()
+    const { auth, asked } = oauthAuth(core)
+    const unlisted = Array.from({ length: 40 }, (_, i) => `https://client.example.com/other-${i}.json`)
+    const responses: Response[] = []
+    let n = 0
+    const address = () => `192.0.2.${120 + (n++ % 20)}`
+    const lines = await printedDuring(async () => {
+      for (const clientId of unlisted) {
+        const code = { grant_type: 'authorization_code', code: 'x'.repeat(32), code_verifier: 'y'.repeat(43), redirect_uri: REDIRECT }
+        // In the form body, three times, with each grant.
+        responses.push(await auth.handler(tokenRequest({ ...code, client_id: clientId }, { address: address() })))
+        responses.push(await auth.handler(tokenRequest({ ...code, client_id: clientId }, { address: address() })))
+        responses.push(await auth.handler(tokenRequest({ grant_type: 'refresh_token', refresh_token: 'z'.repeat(32), client_id: clientId }, { address: address() })))
+        // In an HTTP Basic header, alone and with a listed id in the body.
+        responses.push(await auth.handler(tokenRequest(code, { address: address(), authorization: basic(clientId) })))
+        responses.push(await auth.handler(tokenRequest({ ...code, client_id: CLIENT }, { address: address(), authorization: basic(clientId) })))
+      }
+      // As the subject of a client assertion, with no client_id at all, and with a listed one.
+      for (const clientId of unlisted.slice(0, 5)) {
+        const assertion = { grant_type: 'authorization_code', code: 'x'.repeat(32), redirect_uri: REDIRECT, client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer', client_assertion: assertionFor(clientId) }
+        responses.push(await auth.handler(tokenRequest(assertion, { address: address() })))
+        responses.push(await auth.handler(tokenRequest({ ...assertion, client_id: CLIENT }, { address: address() })))
+      }
+    })
+    expect(responses).toHaveLength(210)
+    for (const response of responses) {
+      expect(response.status).toBe(401)
+      expect(await response.json()).toMatchObject({ error: 'invalid_client' })
+    }
+    // One line for each different URL; an assertion's subject is never read, so never logged.
+    expect(lines).toEqual(unlisted.map(url => `[homeline] auth warn: OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: ${url}`))
+    expect(count(core, 'oauth_client')).toBe(0)
+    expect(count(core, 'verification')).toBe(0)
+    expect(asked).toEqual([])
+
+    // The listed client, on the same origin, is fetched and goes on to the login page.
+    const authorized = await auth.handler(get(authorizePath({ challenge: pkce().challenge }), { address: '192.0.2.140' }))
+    expect(authorized.status).toBe(302)
+    expect(authorized.headers.get('location')).toMatch(/^\/oauth\/login\?/)
+    expect(asked).toEqual([CLIENT])
+  })
+
+  it('leaves a token request with no client id to the library, which refuses it without looking a client up', async () => {
+    const core = oauthCore()
+    const { auth, asked } = oauthAuth(core)
+    const lines = await printedDuring(async () => {
+      const response = await auth.handler(tokenRequest({ grant_type: 'authorization_code', code: 'x'.repeat(32), code_verifier: 'y'.repeat(43), redirect_uri: REDIRECT }, { address: '192.0.2.141' }))
+      expect(response.status).toBe(400)
+      expect(await response.json()).toMatchObject({ error: 'invalid_request' })
+    })
+    expect(lines).toEqual([])
+    expect(count(core, 'oauth_client')).toBe(0)
+    expect(asked).toEqual([])
   })
 
   it('creates nothing and fetches nothing at the token endpoint either', async () => {
@@ -402,10 +523,9 @@ describe('the consent page', () => {
       if (prompt === undefined) expect(next).toMatch(/^\/oauth\/consent\?/)
     }
     const none = await auth.handler(get(authorizePath({ challenge: pkce().challenge, scope: granted, prompt: 'none' }), { cookie: session, address }))
-    const location = new URL((await destination(none))!, BASE_URL)
-    expect(`${location.origin}${location.pathname}`).toBe(REDIRECT)
-    expect(location.searchParams.get('error')).toBe('consent_required')
-    expect(location.searchParams.has('code')).toBe(false)
+    expect(none.status).toBe(400)
+    expect(await destination(none)).toBeNull()
+    expect(await none.json()).toMatchObject({ error: 'interaction_required' })
   })
 
   it('is shown even when a consent for the client and owner is stored, on the direct request and after sign-in', async () => {
@@ -429,7 +549,9 @@ describe('the consent page', () => {
 
     await store()
     const none = await auth.handler(get(authorizePath({ challenge: pkce().challenge, prompt: 'none' }), { cookie: session, address }))
-    expect(new URL((await destination(none))!).searchParams.get('error')).toBe('consent_required')
+    expect(none.status).toBe(400)
+    expect(await destination(none)).toBeNull()
+    expect(await none.json()).toMatchObject({ error: 'interaction_required' })
 
     // Stored after the authorization began, before the browser signs in.
     const fresh = await auth.handler(get(authorizePath({ challenge: pkce().challenge }), { address: '192.0.2.83' }))
@@ -438,6 +560,36 @@ describe('the consent page', () => {
     const password = await auth.handler(post('/sign-in/email', { email: EMAIL, password: PASSWORD, oauth_query: oauthQuery }, { address: '192.0.2.83' }))
     const code = await auth.handler(post('/two-factor/verify-totp', { code: totp(uri), oauth_query: oauthQuery }, { cookie: jar('', password), address: '192.0.2.83' }))
     expect(await destination(code)).toMatch(/^\/oauth\/consent\?/)
+  })
+
+  // prompt=none asks for a code with no page shown; Homeline always shows its consent page, so it refuses outright
+  // rather than relying on no client row ever carrying the library's skip-consent flag.
+  it('refuses prompt=none itself, for a signed-in owner with TOTP and a stored consent, in every spelling and by POST', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.90'
+    const { session } = await connected(core, auth, address)
+    const userId = (core.db.$client.prepare('select id from user').get() as { id: string }).id
+    const { adapter } = await auth.$context
+    const codes = () => (core.db.$client.prepare('select count(*) as n from verification where value like \'%authorization_code%\'').get() as { n: number }).n
+    const before = codes()
+    for (const prompt of ['none', ' none ', 'none\t', 'consent none', 'none login']) {
+      core.db.$client.prepare('delete from oauth_consent').run()
+      await adapter.create({ model: 'oauthConsent', data: { clientId: CLIENT, userId, scopes: ALL_SCOPES.split(' '), resources: [RESOURCE], requestedUserInfoClaims: [], createdAt: new Date(), updatedAt: new Date() } })
+      const response = await auth.handler(get(authorizePath({ challenge: pkce().challenge, prompt }), { cookie: session, address }))
+      expect(response.status, JSON.stringify(prompt)).toBe(400)
+      expect(response.headers.get('location'), JSON.stringify(prompt)).toBeNull()
+      expect(await response.json(), JSON.stringify(prompt)).toMatchObject({ error: 'interaction_required' })
+    }
+    const form = new URLSearchParams(new URL(authorizePath({ challenge: pkce().challenge, prompt: 'none' }), BASE_URL).search)
+    const posted = await auth.handler(new Request(`${BASE_URL}/api/auth/oauth2/authorize`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', 'cookie': session, 'origin': BASE_URL, 'x-forwarded-for': address },
+      body: form,
+    }))
+    expect(posted.status).toBe(400)
+    expect(await posted.json()).toMatchObject({ error: 'interaction_required' })
+    expect(codes()).toBe(before)
   })
 
   it('keeps no consent once the code is issued', async () => {
@@ -512,10 +664,109 @@ describe('a full authorization', () => {
     const { token: resigned } = await own.api.signJWT({ body: { payload: { ...claims } } })
     expect(await verifyAccessToken(core, resigned)).not.toBeNull()
 
+    // A token for the resource and something else as well is not a token for the resource alone: it could be replayed
+    // here by the other audience. A one-value array naming only the resource is the same as the string.
+    for (const aud of [[RESOURCE, `${BASE_URL}/api/v1`], [`${BASE_URL}/api/v1`, RESOURCE], [RESOURCE, RESOURCE], []]) {
+      const { token } = await own.api.signJWT({ body: { payload: { ...claims, aud } } })
+      expect(claimsOf(token).aud, JSON.stringify(aud)).toEqual(aud)
+      expect(await verifyAccessToken(core, token), JSON.stringify(aud)).toBeNull()
+    }
+    const { token: single } = await own.api.signJWT({ body: { payload: { ...claims, aud: [RESOURCE] } } })
+    expect(await verifyAccessToken(core, single)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read']) })
+
     // Expired: an hour and a second later.
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.now() + 3601 * 1000)
     expect(await verifyAccessToken(core, tokens.access_token)).toBeNull()
+  })
+})
+
+// What a connected client can do with its refresh token, as the installed library does it (better-auth's
+// oauth-provider handleRefreshTokenGrant and createRefreshToken; the mcp plugin's 30-second reuse window).
+describe('the refresh grant', () => {
+  async function tokensFor(scope: string, address: string) {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const owner = await totpOwner(core, auth, address)
+    const { verifier, challenge } = pkce()
+    const { consentUrl, session } = await toConsentPage(auth, owner.uri, address, challenge)
+    const callback = await consent(auth, session, consentUrl, scope)
+    const response = await exchange(auth, callback.searchParams.get('code')!, verifier, address)
+    expect(response.status).toBe(200)
+    return { core, auth, tokens: await response.json() as { access_token: string; refresh_token?: string; scope: string } }
+  }
+
+  it('returns a new access token and a new refresh token, with the same scopes and audience', async () => {
+    const { core, auth, tokens } = await tokensFor('send read offline_access', '192.0.2.91')
+    const response = await refresh(auth, tokens.refresh_token!, '192.0.2.91')
+    expect(response.status).toBe(200)
+    const next = await response.json() as { access_token: string; refresh_token: string; scope: string; expires_in: number }
+    expect(next.access_token).not.toBe(tokens.access_token)
+    expect(next.refresh_token).toEqual(expect.any(String))
+    expect(next.refresh_token).not.toBe(tokens.refresh_token)
+    expect(next.expires_in).toBe(3600)
+    expect(next.scope.split(' ').sort()).toEqual(['offline_access', 'read', 'send'])
+    expect([claimsOf(next.access_token).aud].flat()).toEqual([RESOURCE])
+    expect(await verifyAccessToken(core, next.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']) })
+    // The new refresh token works in turn.
+    expect((await refresh(auth, next.refresh_token, '192.0.2.91')).status).toBe(200)
+  })
+
+  it('answers a repeat of the old refresh token within 30 seconds with the same new tokens, and the family lives on', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const { auth, tokens } = await tokensFor('send read offline_access', '192.0.2.92')
+    const first = await (await refresh(auth, tokens.refresh_token!, '192.0.2.92')).json() as { access_token: string; refresh_token: string }
+    vi.setSystemTime(Date.now() + 29_000)
+    const repeat = await refresh(auth, tokens.refresh_token!, '192.0.2.92')
+    expect(repeat.status).toBe(200)
+    const replayed = await repeat.json() as { access_token: string; refresh_token: string; expires_in: number }
+    expect(replayed.access_token).toBe(first.access_token)
+    expect(replayed.refresh_token).toBe(first.refresh_token)
+    expect(replayed.expires_in).toBe(3600 - 29)
+    // A repeat that asks for something else is refused, but does not end the family.
+    const narrower = await auth.handler(tokenRequest({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token!, client_id: CLIENT, resource: RESOURCE, scope: 'send' }, { address: '192.0.2.92' }))
+    expect(narrower.status).toBe(400)
+    expect(await narrower.json()).toMatchObject({ error: 'invalid_grant' })
+    expect((await refresh(auth, first.refresh_token, '192.0.2.92')).status).toBe(200)
+  })
+
+  it('refuses the old refresh token after 30 seconds and ends the whole family', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const { core, auth, tokens } = await tokensFor('send read offline_access', '192.0.2.93')
+    const first = await (await refresh(auth, tokens.refresh_token!, '192.0.2.93')).json() as { access_token: string; refresh_token: string }
+    expect(count(core, 'oauth_refresh_token')).toBe(2)
+    vi.setSystemTime(Date.now() + 31_000)
+    const reused = await refresh(auth, tokens.refresh_token!, '192.0.2.93')
+    expect(reused.status).toBe(400)
+    expect(await reused.json()).toMatchObject({ error: 'invalid_grant' })
+    expect(count(core, 'oauth_refresh_token')).toBe(0)
+    const current = await refresh(auth, first.refresh_token, '192.0.2.93')
+    expect(current.status).toBe(400)
+    expect(await current.json()).toMatchObject({ error: 'invalid_grant' })
+    // The access tokens are signed JWTs, not rows: ending the family does not reach one already issued. It lasts its
+    // hour unless Homeline's caller record is revoked.
+    expect(await verifyAccessToken(core, first.access_token)).not.toBeNull()
+  })
+
+  it('issues no refresh token when offline_access was not granted', async () => {
+    const { core, tokens } = await tokensFor('send read', '192.0.2.94')
+    expect(tokens.scope.split(' ').sort()).toEqual(['read', 'send'])
+    expect(tokens.refresh_token).toBeUndefined()
+    expect(count(core, 'oauth_refresh_token')).toBe(0)
+  })
+
+  it('refuses a refresh token 30 days after it was issued, and accepts it just before', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const start = Date.now()
+    const { auth, tokens } = await tokensFor('send read offline_access', '192.0.2.95')
+    vi.setSystemTime(start + 30 * 86_400_000 + 1000)
+    const late = await refresh(auth, tokens.refresh_token!, '192.0.2.95')
+    expect(late.status).toBe(400)
+    expect(await late.json()).toMatchObject({ error: 'invalid_grant' })
+
+    const again = await tokensFor('send read offline_access', '192.0.2.96')
+    vi.setSystemTime(Date.now() + 30 * 86_400_000 - 60_000)
+    expect((await refresh(again.auth, again.tokens.refresh_token!, '192.0.2.96')).status).toBe(200)
   })
 })
 

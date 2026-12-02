@@ -169,4 +169,14 @@ describe('configWarnings', () => {
     expect(configWarnings(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', BLUEBUBBLES_URL: 'https://bb.example.com' }))).toEqual([])
     expect(configWarnings(loadConfig({ BLUEBUBBLES_PASSWORD: 'x', BLUEBUBBLES_URL: 'http://[::1]:1234' }))).toEqual([])
   })
+  // A client list is silently ignored without the web app; the owner should learn why OAuth is not on.
+  it('warns when a client list is set but the web app is off', () => {
+    const listed = 'https://client.example.com/metadata.json'
+    const expected = 'HOMELINE_OAUTH_CLIENTS is set but the web app is off (HOMELINE_BASE_URL and HOMELINE_AUTH_SECRET are needed): OAuth is off'
+    expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_OAUTH_CLIENTS: listed }))).toEqual([expected])
+    expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_OAUTH_CLIENTS: listed }))).toEqual([expected])
+    expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_AUTH_SECRET: 'a'.repeat(32), HOMELINE_OAUTH_CLIENTS: listed }))).toEqual([expected])
+    expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: 'https://homeline.example.com', HOMELINE_AUTH_SECRET: 'a'.repeat(32), HOMELINE_OAUTH_CLIENTS: listed }))).toEqual([])
+    expect(configWarnings(loadConfig({ HOMELINE_BACKEND: 'fake' }))).toEqual([])
+  })
 })
