@@ -64,7 +64,7 @@ HOMELINE_AUTH_SECRET=...                    # at least 32 random characters
 
 A third setting, `HOMELINE_OAUTH_CLIENTS`, is optional: it lets MCP clients connect through a browser sign-in (see "MCP" below).
 
-Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies and encrypts the owner's TOTP secret and backup codes. Do not change it once the owner has set up TOTP. After a change the password is still accepted, but the code step fails every time (the server answers 500), with a TOTP code and with a backup code alike; only `pnpm owner reset` followed by `pnpm owner create` lets the owner in again. A change also ends every OAuth connection (see "Connecting through a browser sign-in" under "MCP"). `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
+Generate the secret with `openssl rand -base64 32`, and keep it private: it signs the session cookies and encrypts the owner's TOTP secret and backup codes. Do not change it once the owner has set up TOTP. After a change the password is still accepted, but the code step fails every time (the server answers 500), with a TOTP code and with a backup code alike; only `pnpm owner reset` followed by `pnpm owner create` lets the owner in again. The secret also encrypts the keys that sign OAuth access tokens: after a change no new token can be issued, so every connected application stops within the hour, and none can connect, until `pnpm owner reset` (see "Connecting through a browser sign-in" under "MCP"). `HOMELINE_BASE_URL` is scheme, host and port, nothing more. It must be the address the browser really uses, because a sign-in or a change from any other origin is refused, and a browser keeps cookies for `localhost` apart from those for `127.0.0.1`. Do not set the environment variable `BETTER_AUTH_TRUSTED_ORIGINS`: the sign-in library reads it and would trust the origins it lists.
 
 Create the owner as described under "The owner account", then open the base URL in a browser:
 
@@ -94,12 +94,12 @@ The web app has one owner, and there is no sign-up: no page or API route creates
 ```bash
 pnpm owner create owner@example.com   # prints the email and a generated password, once
 pnpm owner show                       # is there an owner, its email, is TOTP enrolled; never a secret
-pnpm owner reset                      # after a lost password or authenticator
+pnpm owner reset                      # after a lost password or authenticator, or a changed auth secret
 ```
 
 `create` prints the password once, after the account exists. Copy it then; it cannot be shown again. The owner signs in with it, and sets up the authenticator app (TOTP) at the first sign-in; nothing else in the web app opens until that is done. Sign in and set up TOTP straight after `create`: until then the password alone is enough to do so, from any browser. Completing the setup ends every other session of the owner. `create` refuses when an owner already exists.
 
-`reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. Keys, messages and the audit log are untouched. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run unless their output is a terminal. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
+`reset` asks you to type the owner's email, then deletes the owner's account, sessions and authenticator. It also ends every OAuth connection: each is shown as disconnected under Keys, its tokens and stored approvals are deleted, and so are the keys that sign the tokens, so every application has to connect again and be approved again. Keys, messages and the audit log are untouched; the audit entry records how many connections and tokens were ended. Run `create` afterwards to make a new owner. Both `create` and `reset` refuse to run unless their output is a terminal. From a built copy, use `node bin/homeline-owner.mjs` in place of `pnpm owner`.
 
 ## Sending a message
 
@@ -125,7 +125,7 @@ A script that retries after a timeout or a dropped connection should send an `Id
 
 ### Failed keys and lockout
 
-Ten requests with a wrong key from one client address within ten minutes lock that address out: until the failures age out it gets 429 with a `Retry-After` header, and that includes requests that carry a valid key. The count is per client address, so one misconfigured script cannot lock out callers at other addresses. Behind a reverse proxy every request arrives from the proxy's own address, so set `HOMELINE_TRUSTED_PROXIES` to that address (for example `192.0.2.10`). Homeline then takes the client address from `X-Forwarded-For`. If the proxy is not listed, all callers share one bucket and one bad key locks out everyone.
+Ten requests with a wrong key from one client address within ten minutes lock that address out: until the failures age out it gets 429 with a `Retry-After` header, and that includes requests that carry a valid key. On `/api/mcp`, an OAuth access token that fails verification counts as a wrong key, but a valid token for a live connection is served even from a locked-out address (see "Connecting through a browser sign-in"). The count is per client address, so one misconfigured script cannot lock out callers at other addresses. Behind a reverse proxy every request arrives from the proxy's own address, so set `HOMELINE_TRUSTED_PROXIES` to that address (for example `192.0.2.10`). Homeline then takes the client address from `X-Forwarded-For`. If the proxy is not listed, all callers share one bucket and one bad key locks out everyone.
 
 ## Receiving
 
@@ -262,19 +262,28 @@ HOMELINE_OAUTH_CLIENTS=https://client.example.com/metadata.json,https://other.ex
 - **The format.** Client URLs separated by commas. Each is an `https:` URL with a path, no query, no fragment and no credentials, at most 500 characters, and is compared exactly as written. Homeline refuses to start on a list that does not fit.
 - **The base URL must be https.** `HOMELINE_BASE_URL` has to be an `https:` address, because tokens are issued for `<base URL>/api/mcp`. Plain `http:` is accepted only for loopback, to try it on the machine itself. With a list but no web app, Homeline starts, warns, and leaves OAuth off.
 - **Learning a client's URL.** Try to connect once. Homeline refuses the client and writes one log line, `OAuth client refused, not in HOMELINE_OAUTH_CLIENTS: <url>`. At most one line is written for each URL in an hour. Check that the URL is the client you expect, add it to the list, and restart Homeline.
+- **Taking a client off the list** stops it at once, after the restart: its tokens are refused on the next call, though they have not expired. Its connection is kept and marked "not on the client list" under Keys; put the client back and it works again.
 
 When a client connects:
 
 1. The client sends you to Homeline in your browser. You sign in with your password and your authenticator code, as for the web app. Your account must have the authenticator set up first; without it, no client can connect.
-2. Homeline shows its own screen, not the client's. It names the client's host, which is the thing to trust. The name the client gives itself is shown as its own claim.
-3. You choose what the connection may do: the permissions (only those the client asked for), the people and chats it may talk to, and the limits. `send` alone is ticked to begin with, and the list of people starts empty. A connection can never be set to "anyone". If you tick `send` together with `read` or `events`, the screen warns you: an assistant that reads messages can be steered by what a message says, so list only people you trust to text it.
-4. **Allow** sends you back to the client, which is now connected. **Deny** sends it back with a refusal.
+2. Homeline shows its own screen, not the client's. It names the client's host, which is the thing to trust, and the host this request sends you back to. The name the client gives itself is shown as its own claim.
+3. You choose what the connection may do: the permissions (only those the client asked for), the people and chats it may talk to, and the limits. On a first connection, and on one you disconnected or that expired, `send` alone is ticked to begin with, the list of people starts empty and the limits are the defaults. A connection can never be set to "anyone". If you tick `send` together with `read` or `events`, the screen warns you: an assistant that reads messages can be steered by what a message says, so list only people you trust to text it.
+4. Above the buttons the screen says whether the connection will renew itself, and asks you to allow it only if you started it yourself, just now, from that application. **Allow** sends you back to the client, which is now connected. **Deny** sends it back with a refusal.
 
-A connection is a caller like a key. It appears under Keys, marked as a connection, with the same limits and the same audit entries: every tool call is recorded with the connection as its actor, and so are approvals, denials and disconnects. You can change its people and limits there. A permission you add there takes effect only after the client connects again, because the permission also has to be in the token the client holds. **Disconnect** ends the connection at once: the client's tokens stop working on its next call, and it has to be approved again.
+A connection belongs to the application, not to one person's account at that application: whoever's sign-in you approve for it shares the one connection. So allow only a connection you started yourself; if a link to this screen reached you any other way, press Deny.
 
-When the same client connects again, it reuses its connection, and Homeline shows the screen again with the current settings filled in. Every authorization shows the screen, whether or not the client connected before.
+A connection is a caller like a key. It appears under Keys, marked as a connection, with the same limits and the same audit entries: every tool call is recorded with the connection as its actor, and so are approvals, denials and disconnects. You can change its people, limits, expiry and text prefix there. A permission you add there takes effect only after the client connects again, because the permission also has to be in the token the client holds. **Disconnect** ends the connection at once: the client's tokens stop working on its next call, and it has to be approved again.
 
-An access token lasts an hour, and the client renews it by itself. A connection that has not been used for 30 days has to be approved again. Changing `HOMELINE_AUTH_SECRET` ends every connection, because it also protects the keys that sign the tokens; connect each client again afterwards.
+When the same client connects again while its connection is live, it reuses that connection, and Homeline shows the screen again with the current settings filled in. A permission the client asks for that the connection does not hold yet is marked "new" and is not ticked. Every authorization shows the screen, whether or not the client connected before.
+
+An access token lasts an hour. A client that asked to stay connected (the `offline_access` scope, which the discovery document lists) also gets a refresh token and renews its access by itself; such a connection has to be approved again only once it has gone unused for 30 days. A client that did not ask gets no refresh token, and its connection ends after the hour. The screen says which it will be.
+
+Changing `HOMELINE_AUTH_SECRET` breaks OAuth as well as the owner's sign-in, because the secret encrypts the keys that sign the tokens, while the public halves are stored in the clear. Access tokens already issued keep working until they expire (an hour at most); renewing one, and connecting any client, then fails, and each such failure is logged as one line that names the reset. Run `pnpm owner reset` and `pnpm owner create`: the reset also ends every connection and removes the signing keys, and each client connects again afterwards.
+
+Homeline takes plain bearer tokens only; neither discovery document advertises proof-of-possession (DPoP). An authorization that names no `resource` is taken to be for `/api/mcp`, the only resource there is; one that names any other is refused with `invalid_target`.
+
+The lockout on failed credentials treats access tokens with care, because a hosted assistant reaches Homeline from addresses it shares with its other users. A token that fails verification counts as a failed credential for the address. A correctly signed token for a connection that is ended, expired or no longer on the list is refused without counting. A valid token for a live connection is served even when its address is locked out: the token is its own proof, and a stolen one is stopped by **Disconnect**, not by the lockout. The authorization and token routes are not subject to the lockout either; the sign-in library limits them per address itself.
 
 Give the client only the MCP address, `https://homeline.example.com/api/mcp`. It finds the sign-in address and the rest by itself, from the answer to its first request.
 
