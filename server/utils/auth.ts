@@ -549,17 +549,29 @@ export function mcpChallenge(core: Core): string {
   return bearerChallenge(oauthResourceMetadata(core))
 }
 
+/** What a valid access token grants: the client it was issued to, its scopes, and its `iat` in seconds (null without one). */
+export interface VerifiedToken { ok: true; clientId: string; scopes: string[]; issuedAt: number | null }
 /**
- * What a valid access token grants: the client it was issued to and its scopes. The library's own verification checks
- * the signature against this instance's keys (read in-process, never over the network), the issuer, the audience
- * (the MCP resource, and nothing else), the expiry and the `azp` claim; `issuedAt` is its `iat`, in seconds. Null for
- * any token that fails, and when OAuth is off; it does not throw for a bad token. Whether the client's Homeline caller
- * still allows the call is for the caller to check.
+ * Why a token was not accepted: `invalid`, it did not verify (bad signature, another issuer or audience, expired,
+ * malformed, no client, or OAuth is off); `unavailable`, the server could not check it at all (its own key set could
+ * not be read). Only the first is a failed credential.
  */
-export async function verifyAccessToken(core: Core, token: string): Promise<{ clientId: string; scopes: string[]; issuedAt: number | null } | null> {
+export type TokenNotVerified = { ok: false; reason: 'invalid' | 'unavailable' }
+
+/**
+ * Verifies an access token with the library's own verification: the signature against this instance's keys (read
+ * in-process, never over the network), the issuer, the audience (the MCP resource, and nothing else), the expiry and
+ * the `azp` claim. The library answers a token that fails any of these with a challenge (@better-auth/core
+ * oauth2/verify.mjs:274-290, `invalidTokenError`; @better-auth/mcp index.mjs:80-87); a failure of the key set itself
+ * (jose's JWKS infrastructure errors, or the key read failing) is thrown instead (verify.mjs:287 and 289; mcp
+ * index.mjs:27-28), which is `unavailable` here. It does not throw. Whether the client's Homeline caller still allows
+ * the call is for the caller to check.
+ */
+export async function verifyAccessToken(core: Core, token: string): Promise<VerifiedToken | TokenNotVerified> {
+  const invalid: TokenNotVerified = { ok: false, reason: 'invalid' }
   const resource = oauthResource(core)
   const auth = getAuth(core)
-  if (resource === null || auth === null || token.length > MAX_ACCESS_TOKEN_LENGTH || !TOKEN_CHARACTERS.test(token)) return null
+  if (resource === null || auth === null || token.length > MAX_ACCESS_TOKEN_LENGTH || !TOKEN_CHARACTERS.test(token)) return invalid
   const verified: { claims?: { azp?: unknown; scope?: unknown; aud?: unknown; iat?: unknown } } = {}
   try {
     const verify = requireMcpAuth(auth, async (_request, claims) => {
@@ -567,19 +579,20 @@ export async function verifyAccessToken(core: Core, token: string): Promise<{ cl
       return new Response(null, { status: 204 })
     }, { resource })
     const answer = await verify(new Request(resource, { method: 'POST', headers: { authorization: `Bearer ${token}` } }))
-    if (answer.status !== 204) return null
+    if (answer.status !== 204) return invalid
   }
   catch (error) {
     // Not a bad token (those are answered with a challenge) but a failure to verify at all; named, never quoted.
     printAuthLine('error', `access token verification failed: ${error instanceof Error ? error.name : 'unknown error'}`)
-    return null
+    return { ok: false, reason: 'unavailable' }
   }
   const { azp, scope, aud, iat } = verified.claims ?? {}
-  if (typeof azp !== 'string' || azp === '') return null
+  if (typeof azp !== 'string' || azp === '') return invalid
   // The library accepts a token whose audience includes the resource among others; a token for the resource must be
   // for it alone, or whatever else it names could replay it here.
-  if (!(aud === resource || (Array.isArray(aud) && aud.length === 1 && aud[0] === resource))) return null
+  if (!(aud === resource || (Array.isArray(aud) && aud.length === 1 && aud[0] === resource))) return invalid
   return {
+    ok: true,
     clientId: azp,
     scopes: typeof scope === 'string' ? scope.split(' ').filter(Boolean) : [],
     // When the token was issued, in seconds: a token from before its connection was last ended is refused.

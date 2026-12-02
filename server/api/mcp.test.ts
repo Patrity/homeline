@@ -401,8 +401,10 @@ describe('the MCP endpoint', async () => {
     })
 
     // A token signed with the server's own key but for another audience, one that has expired, and one altered in
-    // transit are all refused alike; each counts as a failed credential, and ten lock the address out.
-    it('refuses a token for another audience, an expired one and a tampered one, and ten of them lock the address out', async () => {
+    // transit are all refused alike; each counts as a failed credential, and ten lock the address out for keys and for
+    // further bad tokens. A token for a live connection is still served from it: a hosted client's address may be
+    // shared with strangers, and the token is its own proof.
+    it('refuses a token for another audience, an expired one and a tampered one; ten lock the address out for those and for keys, not for a valid token', async () => {
       const own = createAuth(core)
       const claims = claimsOf(tokens.main!)
       const now = Math.floor(Date.now() / 1000)
@@ -420,15 +422,43 @@ describe('the MCP endpoint', async () => {
         expect(res.status, `attempt ${i + 1}`).toBe(401)
         expect(res.headers.get('www-authenticate')).toBe(INVALID_TOKEN)
       }
-      // Locked out: even a valid token and a valid key are refused from that address, and not by the route.
-      for (const credential of [tokens.main!, keys.poster!]) {
+      // Locked out: a valid key and an eleventh bad token are refused from that address.
+      for (const credential of [keys.poster!, tampered]) {
         const locked = await rawPost(whoamiCall, bearer(credential, '192.0.2.41'))
         expect(locked.status).toBe(429)
         expect(locked.headers.get('retry-after')).toMatch(/^\d+$/)
         expect((await locked.json()).error.code).toBe('rate_limited')
       }
+      // A valid token is served from it.
+      const served = await rawPost(whoamiCall, bearer(tokens.main!, '192.0.2.41'))
+      expect(served.status).toBe(200)
       // Another address is not affected.
       expect((await rawPost(whoamiCall, bearer(tokens.main!, '192.0.2.42'))).status).toBe(200)
+    })
+
+    // The server's own token for a connection that cannot be used is not a guess: refused, never counted.
+    it('refuses a correctly signed token for a disconnected connection without counting it against the address', async () => {
+      revokeCaller(core, callerIds.revoked!)
+      for (let i = 0; i < 12; i++) {
+        const res = await rawPost(whoamiCall, bearer(tokens.revoked!, '192.0.2.49'))
+        expect(res.status, `attempt ${i + 1}`).toBe(401)
+        expect(res.headers.get('www-authenticate')).toBe(INVALID_TOKEN)
+      }
+      expect((await rawPost(whoamiCall, bearer(keys.poster!, '192.0.2.49'))).status).toBe(200)
+    })
+
+    // The library limits its token route per address itself; the gate's lockout, which strangers sharing a client's
+    // address could trigger, does not apply there.
+    it('answers the token route from a locked-out address with the library\'s own answer, not the lockout', async () => {
+      for (let i = 0; i < 10; i++) expect((await rawPost(whoamiCall, bearer('junk.junk.junk', '192.0.2.38'))).status).toBe(401)
+      expect((await rawPost(whoamiCall, bearer(keys.poster!, '192.0.2.38'))).status).toBe(429)
+      const res = await fetch('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '192.0.2.38' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', code: 'not-a-code', code_verifier: 'x'.repeat(43), redirect_uri: CLIENTS.main.redirectUri, client_id: CLIENTS.main.id, resource: `${BASE_URL}/api/mcp` }).toString(),
+      })
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({ error: 'invalid_grant' })
     })
 
     it('still takes a service key, which whoami reports as a key', async () => {

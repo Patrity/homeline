@@ -306,34 +306,37 @@ export function runGate(req: GateRequest, deps: GateDeps): GateOutcome {
     return reject(401, 'unauthenticated', 'An Authorization header with a Bearer key is required.', { 'www-authenticate': 'Bearer' })
   }
 
-  // 6. An address locked out by failed credentials is refused without being counted again.
+  // 6. On /api/mcp with OAuth on, a bearer that is not a key is an access token: it is not looked up as a key, not
+  // counted here, and not refused for the address's lockout. Verifying it is asynchronous, which the gate is not, so it
+  // is the route's job, as are the lockout and counting a failure for a token that does not verify, and the request
+  // limit and the JSON rule for the caller it resolves to; a route that does not verify it refuses the request, as there
+  // is no caller. A hosted client's address may be shared with strangers, so a locked-out address must not cut off a
+  // token that verifies.
+  const token = BEARER.exec(authorization.trim())?.[1]
+  if (oauth && token !== undefined && !token.startsWith(KEY_PREFIX)) return { action: 'pass', bearer: token }
+
+  // 7. An address locked out by failed credentials is refused without being counted again.
   const client = req.client ?? UNKNOWN_CLIENT
   const locked = lockoutRefusal(deps.failures, client)
   if (locked) return locked
 
-  // 7. The credential itself.
-  const token = BEARER.exec(authorization.trim())?.[1]
-  // 7a. On /api/mcp with OAuth on, a bearer that is not a key is an access token: it is not looked up as a key and not
-  // counted here. Verifying it is asynchronous, which the gate is not, so it is the route's job, as are counting a
-  // failure and applying the request limit and the JSON rule to the caller it resolves to; a route that does not
-  // verify it refuses the request, as there is no caller.
-  if (oauth && token !== undefined && !token.startsWith(KEY_PREFIX)) return { action: 'pass', bearer: token }
+  // 8. The key itself.
   const caller = token === undefined ? null : deps.authenticate(token)
   if (!caller) {
     deps.failures.fail(client)
     return reject(401, 'unauthenticated', 'The key is not valid.', { 'www-authenticate': 'Bearer' })
   }
 
-  // 8. A request limit per caller. Only a request that got this far, with a valid key, is counted. Only the first refusal
+  // 9. A request limit per caller. Only a request that got this far, with a valid key, is counted. Only the first refusal
   // of a window is reported, so a caller that keeps going cannot grow the audit log.
   const limited = requestLimitRefusal(caller, deps)
   if (limited) return limited
 
-  // 9. A POST body must be JSON.
+  // 10. A POST body must be JSON.
   const notJson = jsonBodyRefusal(method, req.headers)
   if (notJson) return notJson
 
-  // 10.
+  // 11.
   return { action: 'pass', caller }
 }
 
@@ -349,11 +352,17 @@ function webAppGate(req: GateRequest, method: string, path: string, family: 'aut
   const client = req.client ?? UNKNOWN_CLIENT
   const lockedOut = (): GateOutcome | null => lockoutRefusal(deps.failures, client)
 
-  // 3. The sign-in routes and the OAuth routes: better-auth applies its own limit and origin check. The token route takes
-  // a form-encoded body (RFC 6749 section 4.1.3) and nothing else.
+  // 3. The sign-in routes and the OAuth routes: better-auth applies its own limit and origin check. The sign-in routes
+  // are refused for a locked-out address. The OAuth routes are not: their callers are the applications the owner
+  // connected, whose addresses may be shared with strangers, and the library limits each route per address itself
+  // (oauth-provider: 20 a minute on the token route, 30 on the authorization route; the jwks route under the general
+  // 120). The token route takes a form-encoded body (RFC 6749 section 4.1.3) and nothing else.
   if (family === 'auth') {
-    const locked = lockedOut()
-    if (locked) return locked
+    const oauthRoute = OAUTH_ROUTES.some(r => r.method === method && r.path === path)
+    if (!oauthRoute) {
+      const locked = lockedOut()
+      if (locked) return locked
+    }
     if (path === TOKEN_ROUTE && mediaType(req.headers) !== FORM_TYPE) return reject(415, 'invalid', `The request body must be ${FORM_TYPE}.`)
     return { action: 'pass' }
   }

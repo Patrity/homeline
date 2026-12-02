@@ -5,7 +5,9 @@ import { loadConfig } from '../../core/config'
 import { createCore } from '../../core/index'
 import { createTestCore, person } from '../../core/testing'
 import type { Permission } from '../../core/types'
-import { callerForToken } from './bearer'
+import { createFailureLimiter } from '../utils/failures'
+import { createRequestLimiter } from '../utils/requests'
+import { admitAccessToken, callerForToken } from './bearer'
 
 const CLIENT = 'https://client.example.com/metadata.json'
 const OTHER = 'https://client.example.com/other.json'
@@ -20,7 +22,7 @@ function listedCore(opts: { now?: Date } = {}) {
 
 /** A verifier that accepts only TOKEN, as issued to `clientId` with `scopes`. */
 function verifier(clientId: string, scopes: string[], issuedAt: number | null = Math.floor(Date.now() / 1000)) {
-  return vi.fn(async (_core: Core, token: string) => (token === TOKEN ? { clientId, scopes, issuedAt } : null))
+  return vi.fn(async (_core: Core, token: string) => (token === TOKEN ? { ok: true as const, clientId, scopes, issuedAt } : { ok: false as const, reason: 'invalid' as const }))
 }
 
 function connection(core: ReturnType<typeof createTestCore>, permissions: Permission[], extra: { expiresAt?: Date } = {}) {
@@ -164,5 +166,82 @@ describe('callerForToken', () => {
     // Nothing about the connection changed: it is the list that refuses it.
     expect(getCaller(unlisted, record.id)!.revokedAt).toBeNull()
     expect((await callerForToken(listed, TOKEN, { verify })).ok).toBe(true)
+  })
+
+  it('tells a token the server could not check from one that did not verify', async () => {
+    const core = listedCore()
+    connection(core, ['send'])
+    const verify = vi.fn(async () => ({ ok: false as const, reason: 'unavailable' as const }))
+    expect(await callerForToken(core, TOKEN, { verify })).toEqual({ ok: false, reason: 'unavailable' })
+  })
+})
+
+// The address lockout, as the route applies it to an access token: a stranger's guesses count and lock the address
+// out, but they never cut off a client whose token verifies, and the server's own tokens are not guesses.
+describe('admitAccessToken', () => {
+  const ADDRESS = '192.0.2.60'
+  const JUNK = 'junk.junk.junk'
+  const request = (client: string | null = ADDRESS) => ({ client, method: 'POST', headers: new Headers({ 'content-type': 'application/json', 'content-length': '2' }) })
+
+  function setup() {
+    const core = listedCore()
+    const record = connection(core, ['send'])
+    const failures = createFailureLimiter(core.clock)
+    const deps = { verify: verifier(CLIENT, ['send']), failures, requests: createRequestLimiter(), now: core.clock().getTime(), onLimited: () => {} }
+    return { core, record, failures, deps }
+  }
+
+  it('counts a token that does not verify, and once the address is locked out refuses it 429 without counting it again', async () => {
+    const { core, failures, deps } = setup()
+    for (let i = 0; i < 10; i++) {
+      const refused = await admitAccessToken(core, JUNK, request(), deps)
+      expect(refused, `attempt ${i + 1}`).toMatchObject({ ok: false, refusal: { status: 401, body: { error: { code: 'unauthenticated' } } } })
+      expect((refused as { refusal: { headers: Record<string, string> } }).refusal.headers['www-authenticate']).toMatch(/^Bearer error="invalid_token", resource_metadata="/)
+    }
+    expect(failures.check(ADDRESS).ok).toBe(false)
+    const eleventh = await admitAccessToken(core, JUNK, request(), deps)
+    expect(eleventh).toMatchObject({ ok: false, refusal: { status: 429, body: { error: { code: 'rate_limited' } } } })
+    expect(Number((eleventh as { refusal: { headers: Record<string, string> } }).refusal.headers['retry-after'])).toBeGreaterThan(0)
+  })
+
+  it('serves a token for a live connection from a locked-out address', async () => {
+    const { core, record, failures, deps } = setup()
+    for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
+    const served = await admitAccessToken(core, TOKEN, request(), deps)
+    expect(served).toMatchObject({ ok: true, caller: { id: record.id } })
+  })
+
+  it('refuses a verified token for an ended, expired or unlisted connection 401 without counting it', async () => {
+    const { core, record, failures, deps } = setup()
+    revokeCaller(core, record.id)
+    const unlisted = createCore({ config: loadConfig({ ...LISTED, HOMELINE_BACKEND: 'fake', HOMELINE_OAUTH_CLIENTS: OTHER }), db: core.db, clock: core.clock, backend: core.backend })
+    for (let i = 0; i < 20; i++) {
+      for (const c of [core, unlisted]) {
+        const refused = await admitAccessToken(c, TOKEN, request(), deps)
+        expect(refused).toMatchObject({ ok: false, refusal: { status: 401, body: { error: { code: 'unauthenticated', message: 'The access token is not valid.' } } } })
+      }
+    }
+    expect(failures.check(ADDRESS).ok).toBe(true)
+    expect(failures.stats().buckets).toBe(0)
+  })
+
+  it('answers 503 and counts nothing when the server cannot check the token', async () => {
+    const { core, failures, deps } = setup()
+    const unavailable = { ...deps, verify: vi.fn(async () => ({ ok: false as const, reason: 'unavailable' as const })) }
+    for (let i = 0; i < 20; i++) {
+      expect(await admitAccessToken(core, TOKEN, request(), unavailable)).toMatchObject({ ok: false, refusal: { status: 503, body: { error: { code: 'unavailable' } } } })
+    }
+    expect(failures.stats().buckets).toBe(0)
+  })
+
+  it('applies the request limit and the JSON rule to a served token', async () => {
+    const { core, deps } = setup()
+    const limited: string[] = []
+    const one = { ...deps, requests: createRequestLimiter({ perMinute: 1 }), onLimited: (c: { name: string }) => { limited.push(c.name) } }
+    expect((await admitAccessToken(core, TOKEN, request(), one)).ok).toBe(true)
+    expect(await admitAccessToken(core, TOKEN, request(), one)).toMatchObject({ ok: false, refusal: { status: 429, body: { error: { code: 'too_many_requests' } } } })
+    expect(limited).toEqual(['client.example.com'])
+    const text = { client: ADDRESS, method: 'POST', headers: new Headers({ 'content-type': 'text/plain', 'content-length': '2' }) }
+    expect(await admitAccessToken(core, TOKEN, text, deps)).toMatchObject({ ok: false, refusal: { status: 415 } })
   })
 })

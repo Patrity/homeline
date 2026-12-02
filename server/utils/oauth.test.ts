@@ -15,6 +15,8 @@ const REDIRECT = 'https://client.example.com/callback'
 const EMAIL = 'owner@example.com'
 const PASSWORD = 'correct horse battery staple'
 const ALL_SCOPES = 'send react presence read events offline_access'
+/** verifyAccessToken's answer for a token that did not verify. */
+const INVALID = { ok: false, reason: 'invalid' }
 
 const METADATA_DOCUMENT = {
   client_id: CLIENT,
@@ -634,18 +636,18 @@ describe('a full authorization', () => {
     // The code cannot be used twice.
     expect((await exchange(auth, callback.searchParams.get('code')!, verifier, address)).status).toBe(400)
 
-    expect(await verifyAccessToken(core, tokens.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claims.iat) })
-    expect((await verifyAccessToken(core, tokens.access_token))!.scopes).toHaveLength(3)
+    expect(await verifyAccessToken(core, tokens.access_token)).toEqual({ ok: true, clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claims.iat) })
+    expect((await verifyAccessToken(core, tokens.access_token) as { scopes: string[] }).scopes).toHaveLength(3)
 
     // One character changed, anywhere in the token, is refused.
     for (const at of [10, tokens.access_token.indexOf('.') + 5, tokens.access_token.length - 3]) {
       const changed = tokens.access_token.slice(0, at) + (tokens.access_token[at] === 'A' ? 'B' : 'A') + tokens.access_token.slice(at + 1)
-      expect(await verifyAccessToken(core, changed), `changed at ${at}`).toBeNull()
+      expect(await verifyAccessToken(core, changed), `changed at ${at}`).toEqual(INVALID)
     }
     // Nothing a stranger sends as a token is printed, or makes verification fail noisily.
     const printed = await printedDuring(async () => {
       for (const bad of ['', 'not a token', 'a.b.c', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.', 'x'.repeat(10_000), `${tokens.access_token}\nx`, `${tokens.access_token} x`]) {
-        expect(await verifyAccessToken(core, bad), bad.slice(0, 40)).toBeNull()
+        expect(await verifyAccessToken(core, bad), bad.slice(0, 40)).toEqual(INVALID)
       }
     })
     expect(printed).toEqual([])
@@ -654,32 +656,55 @@ describe('a full authorization', () => {
     const other = oauthCore()
     const { token: foreign } = await getAuth(other)!.api.signJWT({ body: { payload: { ...claims } } })
     expect(claimsOf(foreign)).toMatchObject({ aud: claims.aud, iss: ISSUER, azp: CLIENT })
-    expect(await verifyAccessToken(other, foreign)).not.toBeNull()
-    expect(await verifyAccessToken(core, foreign)).toBeNull()
+    expect(await verifyAccessToken(other, foreign)).toMatchObject({ ok: true })
+    expect(await verifyAccessToken(core, foreign)).toEqual(INVALID)
 
     // Signed with this instance's own key, but for another resource, by another issuer, or for no client.
     const own = getAuth(core)!
     for (const payload of [{ ...claims, aud: `${BASE_URL}/api/v1` }, { ...claims, iss: 'https://homeline.example.com/api/auth' }, { ...claims, azp: undefined }]) {
       const { token } = await own.api.signJWT({ body: { payload } })
-      expect(await verifyAccessToken(core, token), JSON.stringify(payload)).toBeNull()
+      expect(await verifyAccessToken(core, token), JSON.stringify(payload)).toEqual(INVALID)
     }
     const { token: resigned } = await own.api.signJWT({ body: { payload: { ...claims } } })
-    expect(await verifyAccessToken(core, resigned)).not.toBeNull()
+    expect(await verifyAccessToken(core, resigned)).toMatchObject({ ok: true })
 
     // A token for the resource and something else as well is not a token for the resource alone: it could be replayed
     // here by the other audience. A one-value array naming only the resource is the same as the string.
     for (const aud of [[RESOURCE, `${BASE_URL}/api/v1`], [`${BASE_URL}/api/v1`, RESOURCE], [RESOURCE, RESOURCE], []]) {
       const { token } = await own.api.signJWT({ body: { payload: { ...claims, aud } } })
       expect(claimsOf(token).aud, JSON.stringify(aud)).toEqual(aud)
-      expect(await verifyAccessToken(core, token), JSON.stringify(aud)).toBeNull()
+      expect(await verifyAccessToken(core, token), JSON.stringify(aud)).toEqual(INVALID)
     }
     const { token: single } = await own.api.signJWT({ body: { payload: { ...claims, aud: [RESOURCE] } } })
-    expect(await verifyAccessToken(core, single)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read']), issuedAt: expect.any(Number) })
+    expect(await verifyAccessToken(core, single)).toEqual({ ok: true, clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read']), issuedAt: expect.any(Number) })
 
     // Expired: an hour and a second later.
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.now() + 3601 * 1000)
-    expect(await verifyAccessToken(core, tokens.access_token)).toBeNull()
+    expect(await verifyAccessToken(core, tokens.access_token)).toEqual(INVALID)
+  })
+
+  // A failure of the server's own key set is not the client's failed credential: the route answers 503 and counts it
+  // nowhere, so a broken server cannot lock its own clients out.
+  it('answers unavailable, not invalid, when the key set cannot be read, and says so in one line', async () => {
+    const core = oauthCore()
+    const { auth } = oauthAuth(core)
+    const address = '192.0.2.160'
+    const owner = await totpOwner(core, auth, address)
+    const { verifier, challenge } = pkce()
+    const { consentUrl, session } = await toConsentPage(auth, owner.uri, address, challenge)
+    const callback = await consent(auth, session, consentUrl, 'send')
+    const tokens = await (await exchange(auth, callback.searchParams.get('code')!, verifier, address)).json() as { access_token: string }
+    // Before any token has been verified on this core, so the key set is not cached yet.
+    core.db.$client.exec('alter table jwks rename to jwks_away')
+    let answer: unknown
+    const printed = await printedDuring(async () => {
+      answer = await verifyAccessToken(core, tokens.access_token)
+    })
+    expect(answer).toEqual({ ok: false, reason: 'unavailable' })
+    expect(printed).toHaveLength(1)
+    expect(printed[0]).toMatch(/^\[homeline\] auth error: access token verification failed: \w+$/)
+    core.db.$client.exec('alter table jwks_away rename to jwks')
   })
 })
 
@@ -709,7 +734,7 @@ describe('the refresh grant', () => {
     expect(next.expires_in).toBe(3600)
     expect(next.scope.split(' ').sort()).toEqual(['offline_access', 'read', 'send'])
     expect([claimsOf(next.access_token).aud].flat()).toEqual([RESOURCE])
-    expect(await verifyAccessToken(core, next.access_token)).toEqual({ clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claimsOf(next.access_token).iat) })
+    expect(await verifyAccessToken(core, next.access_token)).toEqual({ ok: true, clientId: CLIENT, scopes: expect.arrayContaining(['send', 'read', 'offline_access']), issuedAt: Number(claimsOf(next.access_token).iat) })
     // The new refresh token works in turn.
     expect((await refresh(auth, next.refresh_token, '192.0.2.91')).status).toBe(200)
   })
@@ -747,7 +772,7 @@ describe('the refresh grant', () => {
     expect(await current.json()).toMatchObject({ error: 'invalid_grant' })
     // The access tokens are signed JWTs, not rows: ending the family does not reach one already issued. It lasts its
     // hour unless Homeline's caller record is revoked.
-    expect(await verifyAccessToken(core, first.access_token)).not.toBeNull()
+    expect(await verifyAccessToken(core, first.access_token)).toMatchObject({ ok: true })
   })
 
   it('issues no refresh token when offline_access was not granted', async () => {
@@ -794,7 +819,7 @@ describe('the jwt plugin', () => {
     expect(response.status).toBe(200)
     const { token } = await response.json() as { token: string }
     expect(token.split('.')).toHaveLength(3)
-    expect(await verifyAccessToken(core, token)).toBeNull()
+    expect(await verifyAccessToken(core, token)).toEqual(INVALID)
   })
 })
 
@@ -807,7 +832,7 @@ describe('with OAuth off', () => {
       expect((await auth.handler(get(path, { address: '192.0.2.87' }))).status, path).toBe(404)
     }
     expect(oauthResource(core)).toBeNull()
-    expect(await verifyAccessToken(core, 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.')).toBeNull()
+    expect(await verifyAccessToken(core, 'eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.')).toEqual(INVALID)
   })
   // Switching OAuth off ends every connection at once, though the tokens already issued have not expired: with it off
   // there is no resource to verify a token for, and the gate passes no token to the route at all.
@@ -815,16 +840,16 @@ describe('with OAuth off', () => {
     const secret = randomBytes(32).toString('base64')
     const core = oauthCore(secret)
     const { auth } = oauthAuth(core)
-    const address = '192.0.2.89'
+    const address = '192.0.2.161'
     const owner = await totpOwner(core, auth, address)
     const { verifier, challenge } = pkce()
     const { consentUrl, session } = await toConsentPage(auth, owner.uri, address, challenge)
     const callback = await consent(auth, session, consentUrl, 'send')
     const tokens = await (await exchange(auth, callback.searchParams.get('code')!, verifier, address)).json() as { access_token: string }
-    expect(await verifyAccessToken(core, tokens.access_token)).not.toBeNull()
+    expect(await verifyAccessToken(core, tokens.access_token)).toMatchObject({ ok: true })
     // The same database and secret, with no client listed.
     const off = createCore({ config: loadConfig({ HOMELINE_BACKEND: 'fake', HOMELINE_BASE_URL: BASE_URL, HOMELINE_AUTH_SECRET: secret }), db: core.db, clock: core.clock, backend: core.backend })
-    expect(await verifyAccessToken(off, tokens.access_token)).toBeNull()
+    expect(await verifyAccessToken(off, tokens.access_token)).toEqual(INVALID)
   })
 })
 

@@ -753,14 +753,14 @@ describe('OAuth for MCP clients', () => {
     rejected(run('POST', '/api/auth/oauth2/token', { ...FORM, 'content-length': String(MAX_BODY_BYTES + 1) }), 413, 'too_large')
     rejected(run('POST', '/api/auth/oauth2/token', { 'content-type': FORM['content-type'], 'transfer-encoding': 'chunked' }), 411, 'length_required')
   })
-  it('refuses a locked-out address on all three with 429', () => {
+  // Their callers are the connected applications, whose addresses strangers may share; the library limits each of
+  // these routes per address itself. The sign-in routes stay refused.
+  it('passes all three from a locked-out address, which is still refused on the sign-in routes', () => {
     for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
-    for (const r of OAUTH_ROUTES) {
-      const o = run(r.method, r.path, sent(r))
-      rejected(o, 429, 'rate_limited')
-      expect(Number(headersOf(o)['retry-after'])).toBeGreaterThan(0)
-      pass(run(r.method, r.path, sent(r), { client: '192.0.2.51' }))
-    }
+    for (const r of OAUTH_ROUTES) expect(run(r.method, r.path, sent(r)), `${r.method} ${r.path}`).toEqual({ action: 'pass' })
+    const signIn = run('POST', '/api/auth/sign-in/email')
+    rejected(signIn, 429, 'rate_limited')
+    expect(Number(headersOf(signIn)['retry-after'])).toBeGreaterThan(0)
   })
   // An authorization request is a browser navigation with its parameters in the query; none of the names the
   // protocol or the library's signed query uses is taken for a credential, and the rule still holds for the rest.
@@ -854,9 +854,15 @@ describe('OAuth for MCP clients', () => {
       // The token took nothing from the request limit: the one request a minute is still there for a key.
       pass(run('GET', '/api/mcp', { authorization: `Bearer ${goodKey}` }))
     })
-    it('refuses a locked-out address before it passes a token', () => {
+    // The route applies the lockout to a token that does not verify, and serves one that does: an address a hosted
+    // client shares with strangers must not cut the owner's connection off. A key is refused as on every route.
+    it('passes a token from a locked-out address, and refuses a key or any other credential from it', () => {
       for (let i = 0; i < 10; i++) failures.fail(ADDRESS)
-      rejected(run('POST', '/api/mcp', { authorization: `Bearer ${ACCESS_TOKEN}` }), 429, 'rate_limited')
+      expect(run('POST', '/api/mcp', { authorization: `Bearer ${ACCESS_TOKEN}` })).toEqual({ action: 'pass', bearer: ACCESS_TOKEN })
+      rejected(run('POST', '/api/mcp', { authorization: `Bearer ${goodKey}` }), 429, 'rate_limited')
+      rejected(run('POST', '/api/mcp', { authorization: 'Basic eDp5' }), 429, 'rate_limited')
+      rejected(run('POST', '/api/mcp', { authorization: `Bearer ${ACCESS_TOKEN}` }, { on: false }), 429, 'rate_limited')
+      expect(failures.failed).toHaveLength(10)
     })
     it('handles a key exactly as with OAuth off', () => {
       expect(run('POST', '/api/mcp', { authorization: `Bearer ${goodKey}` })).toMatchObject({ action: 'pass', caller: { name: 'alerts' } })

@@ -4,14 +4,19 @@ import type { Core } from '../../core/index'
 import { READING_PERMISSIONS, SENDING_PERMISSIONS, type Caller, type Permission } from '../../core/types'
 import { mcpChallenge, oauthResourceMetadata, verifyAccessToken } from '../utils/auth'
 import { useCore } from '../utils/core'
-import { failureLimiter } from '../utils/failures'
+import { failureLimiter, type FailureLimiter } from '../utils/failures'
 import { bearerChallenge, jsonBodyRefusal, lockoutRefusal, requestLimitRefusal, UNKNOWN_CLIENT, type GateOutcome } from '../utils/gate'
-import { recordRequestLimited, requestLimiter } from '../utils/requests'
+import { recordRequestLimited, requestLimiter, type RequestLimiter } from '../utils/requests'
 import { errorBody, internalError } from '../utils/respond'
 
 const PERMISSIONS: readonly Permission[] = [...SENDING_PERMISSIONS, ...READING_PERMISSIONS]
 
-export type TokenRefusal = 'invalid_token' | 'not_listed' | 'no_connection' | 'revoked' | 'expired'
+/**
+ * Why a token gives no caller. `invalid_token`: it did not verify, a failed credential. `unavailable`: the server could
+ * not check it. Every other reason is a token that verified, so is the server's own, for a connection that cannot be
+ * used now: it is not a guess.
+ */
+export type TokenRefusal = 'invalid_token' | 'unavailable' | 'not_listed' | 'no_connection' | 'revoked' | 'expired'
 
 /**
  * The caller an access token acts as. The token proves only which client it was issued to and which scopes it
@@ -33,7 +38,7 @@ export async function callerForToken(
   deps: { verify: typeof verifyAccessToken },
 ): Promise<{ ok: true; caller: Caller } | { ok: false; reason: TokenRefusal }> {
   const verified = await deps.verify(core, token)
-  if (verified === null) return { ok: false, reason: 'invalid_token' }
+  if (!verified.ok) return { ok: false, reason: verified.reason === 'unavailable' ? 'unavailable' : 'invalid_token' }
   if (!core.config.oauthClients.includes(verified.clientId)) return { ok: false, reason: 'not_listed' }
   const record = getCallerByOAuthClient(core, verified.clientId)
   if (record === null) return { ok: false, reason: 'no_connection' }
@@ -46,26 +51,46 @@ export async function callerForToken(
   return { ok: true, caller: { ...record, permissions, lastUsedAt: markCallerUsed(core, record.id) } }
 }
 
-type Refusal = { status: number; headers: Record<string, string>; body: ReturnType<typeof errorBody> }
+export type Refusal = { status: number; headers: Record<string, string>; body: ReturnType<typeof errorBody> }
 
 function refusal(outcome: Extract<GateOutcome, { action: 'reject' }>): Refusal {
   return { status: outcome.status, headers: outcome.headers ?? {}, body: errorBody(outcome.code, outcome.message) }
 }
 
-/**
- * What the gate does for a key, done here for an access token, whose verification is asynchronous. In order: the
- * address is not locked out (the gate checked it before passing the token on; checked again so that requests already
- * in flight cannot add guesses); the token names a usable connection, or the request is a failed credential for the
- * address, answered 401 alike whatever the reason; the caller's request limit; for POST, the JSON rule.
- */
-async function acceptAccessToken(event: H3Event, core: Core, token: string): Promise<{ ok: true; caller: Caller } | { ok: false; refusal: Refusal }> {
-  const client = event.context.clientAddress ?? null
-  const locked = lockoutRefusal(failureLimiter, client)
-  if (locked?.action === 'reject') return { ok: false, refusal: refusal(locked) }
+/** The request an access token came with, as admitAccessToken reads it. */
+export interface TokenRequest { client: string | null; method: string; headers: Headers }
 
-  const found = await callerForToken(core, token, { verify: verifyAccessToken })
+/** What admitAccessToken needs besides the request: the verifier, both limiters, the time, and a hook for the first refusal of a window. */
+export interface TokenDeps {
+  verify: typeof verifyAccessToken
+  failures: FailureLimiter
+  requests: RequestLimiter
+  now: number
+  onLimited(caller: Caller): void
+}
+
+/**
+ * What the gate does for a key, done here for an access token, whose verification is asynchronous. The gate passes a
+ * token on without applying the address lockout: a hosted client's address may be shared with strangers, and a
+ * signed token is its own proof. In order:
+ * - the token is verified, and becomes a caller (callerForToken);
+ * - one that did not verify is a failed credential: from a locked-out address it is refused 429 as the gate would
+ *   refuse it, otherwise it is counted against the address and refused 401;
+ * - one the server could not check is answered 503 and counted nowhere;
+ * - one that verified but names no usable connection (not listed, none, revoked, expired, ended) is refused 401 like
+ *   an invalid one and not counted: it is the server's own token, not a guess;
+ * - one that names a live connection is served whatever the address's lockout state; then the caller's request limit,
+ *   and for POST the JSON rule.
+ */
+export async function admitAccessToken(core: Core, token: string, req: TokenRequest, deps: TokenDeps): Promise<{ ok: true; caller: Caller } | { ok: false; refusal: Refusal }> {
+  const found = await callerForToken(core, token, { verify: deps.verify })
   if (!found.ok) {
-    failureLimiter.fail(client ?? UNKNOWN_CLIENT)
+    if (found.reason === 'unavailable') return { ok: false, refusal: { status: 503, headers: {}, body: errorBody('unavailable', 'Homeline is not available.') } }
+    if (found.reason === 'invalid_token') {
+      const locked = lockoutRefusal(deps.failures, req.client)
+      if (locked?.action === 'reject') return { ok: false, refusal: refusal(locked) }
+      deps.failures.fail(req.client ?? UNKNOWN_CLIENT)
+    }
     return {
       ok: false,
       refusal: {
@@ -76,17 +101,25 @@ async function acceptAccessToken(event: H3Event, core: Core, token: string): Pro
     }
   }
 
-  const limited = requestLimitRefusal(found.caller, {
+  const limited = requestLimitRefusal(found.caller, deps)
+  if (limited?.action === 'reject') return { ok: false, refusal: refusal(limited) }
+
+  const notJson = jsonBodyRefusal(req.method, req.headers)
+  if (notJson?.action === 'reject') return { ok: false, refusal: refusal(notJson) }
+
+  return { ok: true, caller: found.caller }
+}
+
+/** admitAccessToken for an /api/mcp request, with the process's limiters. */
+function acceptAccessToken(event: H3Event, core: Core, token: string) {
+  const client = event.context.clientAddress ?? null
+  return admitAccessToken(core, token, { client, method: event.method, headers: event.headers }, {
+    verify: verifyAccessToken,
+    failures: failureLimiter,
     requests: requestLimiter,
     now: Date.now(),
     onLimited: caller => recordRequestLimited(core, caller, client),
   })
-  if (limited?.action === 'reject') return { ok: false, refusal: refusal(limited) }
-
-  const notJson = jsonBodyRefusal(event.method, event.headers)
-  if (notJson?.action === 'reject') return { ok: false, refusal: refusal(notJson) }
-
-  return { ok: true, caller: found.caller }
 }
 
 /**
