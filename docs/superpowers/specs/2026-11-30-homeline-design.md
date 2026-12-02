@@ -746,6 +746,8 @@ Decided by the maintainer on 2026-12-01, after the first step was built and runn
 | C. Web app | Sign-in with TOTP, keys and connections, the audit log, a status page | Keys are managed in a browser |
 | D. MCP and exposure | MCP with a service key, then OAuth for browser-based connectors | Agents can use it |
 
+**All four steps are built (2026-12-02).** What each one changed from the text above is in its "Amendments" section. Still unproven: no real MCP client has completed the browser sign-in against a deployed Homeline (see "Not yet proven" in the OAuth amendments).
+
 Cut from the first version, to be added when something needs them:
 
 - **Attachments**, sending and downloading.
