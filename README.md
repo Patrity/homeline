@@ -8,6 +8,15 @@ Homeline is a small self-hosted service that sits next to [BlueBubbles Server](h
 - a web app to manage those keys and read what Homeline has done
 - an MCP endpoint so agents such as Claude Code can use it, with the same keys and limits
 
+## Requirements
+
+- A Mac running [BlueBubbles Server](https://github.com/BlueBubblesApp/bluebubbles-server) 1.9.12 or later, signed in to iMessage.
+- **BlueBubbles' Private API, enabled and connected.** Homeline sends every message through it, and uses it for tapbacks, typing and read receipts. The Private API needs System Integrity Protection turned off, and at the time of writing it does not work on macOS 26 or later ([BlueBubbles issue #776](https://github.com/BlueBubblesApp/bluebubbles-server/issues/776)). Read BlueBubbles' own documentation before you change either.
+- Node.js 22 or later, and `pnpm` to build.
+- **Keep BlueBubbles off the network.** Homeline is meant to be the only thing that talks to BlueBubbles, on the same Mac. BlueBubbles' own API takes its password in the URL, and its Private API helper listens without any password ([BlueBubbles issue #864](https://github.com/BlueBubblesApp/bluebubbles-server/issues/864)). Do not forward their ports, do not publish BlueBubbles through a proxy or tunnel, and turn on the macOS firewall if other machines can reach the Mac.
+
+Homeline was built for one person's own use and is shared as it is. There is no installer: you build it, set its environment variables and run it under launchd or a process manager of your choice. Security reports: see [SECURITY.md](SECURITY.md).
+
 ## Development
 
 ```sh
